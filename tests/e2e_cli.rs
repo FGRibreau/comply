@@ -79,33 +79,35 @@ fn empty_directory_returns_clean() {
     common::comply().arg(dir.path()).assert().success();
 }
 
-// Regression for #5941: type-aware is on by default, but a project with no
-// tsconfig.json has nothing to type-check — that must stay a graceful skip,
-// never a hard failure. Only an explicit toolchain-config gap (missing node /
-// the typescript-go API) fails loud.
-//
-// The graceful no-tsconfig skip is only reached after the node-availability
-// check passes, so the contract has a node precondition: with `node` on PATH
-// the run prints the graceful no-tsconfig skip; without it, fail-loud
-// correctly bails with a message that names the node gap. Asserting on either
-// stderr message keeps the test robust to node-absence while still surfacing a
-// real regression (a no-tsconfig run failing for some *other* reason).
+// Type-aware rules need a program from a tsconfig.json.
+// Without one, they did not run: no "all clear".
+// The fixture keeps them on; `write_ts_file` turns them off.
 #[test]
-fn no_tsconfig_does_not_fail_type_aware() {
-    let (_dir, path) = write_ts_file(
-        "no_tsconfig.ts",
+fn no_tsconfig_is_refused_not_silently_skipped() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let path = dir.path().join("no_tsconfig.ts");
+    std::fs::write(
+        &path,
         "// comply-ignore: dead-export — isolated test file\n\
          export const GREETING = \"hello\";\n",
-    );
+    )
+    .unwrap();
     std::fs::write(
         path.with_file_name("no_tsconfig.test.ts"),
         "test('ok', () => {});\n",
     )
     .unwrap();
-    common::comply().arg(&path).assert().stderr(
-        predicate::str::contains("no tsconfig.json found")
-            .or(predicate::str::contains("needs Node.js on PATH")),
-    );
+    common::comply()
+        .arg(&path)
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("all clear").not())
+        .stderr(
+            predicate::str::contains("no tsconfig.json above them")
+                .and(predicate::str::contains("no_tsconfig.ts"))
+                .and(predicate::str::contains("Add a tsconfig.json"))
+                .and(predicate::str::contains(".complyignore")),
+        );
 }
 
 #[test]

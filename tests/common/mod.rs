@@ -40,6 +40,7 @@ pub fn config_without_type_aware_rules(dir: &Path, own_config: &str) {
 /// The TempDir must be held by the caller — its Drop deletes the directory.
 pub fn write_ts_file(name: &str, content: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("failed to create temp dir");
+    without_type_aware_rules(dir.path());
     let path = dir.path().join(name);
     fs::write(&path, content).expect("failed to write fixture");
     (dir, path)

@@ -20,17 +20,18 @@
 //! dominates the run, so a project that disables them all skips the phase
 //! entirely and keeps the AstCheck-only budget.
 //!
-//! Failure handling splits by cause, because silently skipping the phase makes
-//! a clean exit indistinguishable from "the toolchain wasn't there". A
-//! *toolchain* failure — `node` absent, none of `typescript` >= 7,
-//! `@typescript/native` or `@typescript/native-preview` resolvable anywhere, the checker API failing to
-//! initialize, or the program snapshot failing — is a hard `ToolchainError`:
-//! non-zero exit, and the remedy comply knows. A missing tsconfig (nothing to type-check) and a sidecar timeout (a
-//! hang, not a toolchain gap) stay graceful: a one-line stderr notice and no
-//! diagnostics.
+//! Every failure is a hard `ToolchainError`, with its remedy.
+//! A skipped phase would read as checked code.
+//! The failures:
+//! - `node` absent from PATH.
+//! - No typescript-go package resolvable anywhere.
+//! - The checker API or program snapshot failing.
+//! - No `tsconfig.json` above the TypeScript files.
+//! - A file no program holds.
+//! - A sidecar that hangs past its ceiling.
 //!
-//! A file no TypeScript program holds is refused.
-//! Skipping it would pass code nothing type-checked.
+//! JavaScript alone is no failure.
+//! It carries no type annotation to analyze.
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -138,7 +139,15 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
     }
 
     let Some(tsconfig) = find_tsconfig(files) else {
-        eprintln!("comply: no tsconfig.json found — skipping type-aware rules.");
+        // JavaScript alone gives these rules nothing to check.
+        // The TS-family grouping only brought it here.
+        if files
+            .iter()
+            .all(|f| crate::files::is_javascript_source(&f.path))
+        {
+            return Ok(vec![]);
+        }
+        no_tsconfig(files, &enabled)?;
         return Ok(vec![]);
     };
     let project_dir = tsconfig
@@ -183,9 +192,7 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         .to_string()
     };
 
-    let Some(mut response) = run_sidecar(&project_dir, &build_request(&[]))? else {
-        return Ok(vec![]);
-    };
+    let mut response = run_sidecar(&project_dir, &build_request(&[]))?;
 
     // The project is asked alone first.
     // Resolution fails before any program is built.
@@ -193,10 +200,7 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
     if response.error.as_deref() == Some(PACKAGE_NOT_FOUND) {
         let global_roots = global_module_roots();
         if !global_roots.is_empty() {
-            let Some(retried) = run_sidecar(&project_dir, &build_request(&global_roots))? else {
-                return Ok(vec![]);
-            };
-            response = retried;
+            response = run_sidecar(&project_dir, &build_request(&global_roots))?;
         }
         if response.error.as_deref() == Some(PACKAGE_NOT_FOUND) {
             return Err(package_not_found(&global_roots).into());
@@ -214,6 +218,38 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         &enabled,
         &canon_to_orig,
     ))
+}
+
+/// The rule ids the refusal names before a count.
+const QUOTED_RULES: usize = 5;
+
+/// Refuse `files`: no `tsconfig.json` above them builds a program.
+/// Only TypeScript is named; JavaScript has no types to check.
+/// The rules in `enabled` did not run on them.
+fn no_tsconfig(
+    files: &[&SourceFile],
+    enabled: &[&'static crate::rules::meta::RuleMeta],
+) -> Result<()> {
+    let typescript: Vec<&SourceFile> = files
+        .iter()
+        .copied()
+        .filter(|file| !crate::files::is_javascript_source(&file.path))
+        .collect();
+    let named: Vec<&str> = enabled.iter().take(QUOTED_RULES).map(|m| m.id).collect();
+    let hidden = enabled.len().saturating_sub(named.len());
+    let rest = if hidden > 0 {
+        format!(", and {hidden} more")
+    } else {
+        String::new()
+    };
+    let why = format!(
+        "There is no tsconfig.json above them, so the {} type-aware rule(s) \
+         had no TypeScript program to run on ({}{rest}). Add a tsconfig.json \
+         above them, or list them in .complyignore to leave them out of the scope",
+        enabled.len(),
+        named.join(", ")
+    );
+    crate::toolchain::report_unanalyzed(&why, &typescript, crate::toolchain::Unanalyzed::Refuse)
 }
 
 /// Whether `node` is on PATH. Cached for the process lifetime.
@@ -341,10 +377,20 @@ fn find_tsconfig(files: &[&SourceFile]) -> Option<PathBuf> {
     })
 }
 
-/// Write the sidecar to a temp file, run it with the request on stdin, and
-/// parse its JSON response. Returns `None` (with a stderr notice) on spawn
-/// failure or timeout.
-fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarResponse>> {
+/// Run the sidecar on `request` and parse its JSON response.
+/// A sidecar that never answers is an error.
+/// The rules it was asked to run did not run.
+fn run_sidecar(project_dir: &Path, request: &str) -> Result<SidecarResponse> {
+    run_sidecar_within(project_dir, request, SIDECAR_TIMEOUT)
+}
+
+/// `run_sidecar` with its ceiling as a parameter.
+/// A test cannot wait the real one.
+fn run_sidecar_within(
+    project_dir: &Path,
+    request: &str,
+    timeout: Duration,
+) -> Result<SidecarResponse> {
     let sidecar_path =
         std::env::temp_dir().join(format!("comply-typeaware-{}.mjs", std::process::id()));
     std::fs::write(&sidecar_path, SIDECAR_SRC)
@@ -382,16 +428,20 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarRespon
         .context("failed to send request to the type-aware sidecar")?;
 
     let Some(_status) = child
-        .wait_timeout(SIDECAR_TIMEOUT)
+        .wait_timeout(timeout)
         .context("failed to wait for the type-aware sidecar")?
     else {
         let _ = child.kill();
         let _ = child.wait();
-        eprintln!(
-            "comply: type-aware sidecar timed out after {}s — skipping type-aware rules.",
-            SIDECAR_TIMEOUT.as_secs()
-        );
-        return Ok(None);
+        return Err(ToolchainError::Unusable {
+            what: format!(
+                "the type-aware sidecar did not answer within {}s and was killed, so no \
+                 type-aware rule ran. A loaded machine or a huge generated file is the usual \
+                 cause: rerun once the load drops, or list that file in .complyignore",
+                timeout.as_secs()
+            ),
+        }
+        .into());
     };
 
     let stdout = out_reader
@@ -403,7 +453,7 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<Option<SidecarRespon
         let stderr = err_reader.join().unwrap_or_default();
         format!("failed to parse type-aware sidecar output. sidecar stderr: {stderr}")
     })?;
-    Ok(Some(response))
+    Ok(response)
 }
 
 /// The hard error for a sidecar-reported toolchain failure.
@@ -732,6 +782,47 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("api-init-failed: boom"), "{msg}");
         assert!(msg.contains("toolchain"), "{msg}");
+    }
+
+    /// A project whose typescript-go never returns from its API.
+    fn hung_project() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let package = dir.path().join("node_modules/@typescript/native-preview");
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = "{\"name\":\"@typescript/native-preview\",\"version\":\"7.0.0\",\
+             \"exports\":{\"./unstable/sync\":\"./sync.mjs\",\"./unstable/ast\":\"./ast.mjs\"}}\n";
+        std::fs::write(package.join("package.json"), manifest).unwrap();
+        // The constructor blocks its thread for good.
+        let sync = "export const TypeFlags = {};\nexport class API {\n  \
+             constructor() { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }\n}\n";
+        std::fs::write(package.join("sync.mjs"), sync).unwrap();
+        let ast = "export const SyntaxKind = {};\nexport const computeLineStarts = () => [0];\n\
+             export const getTokenPosOfNode = () => 0;\n";
+        std::fs::write(package.join("ast.mjs"), ast).unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), "{}\n").unwrap();
+        std::fs::write(dir.path().join("a.ts"), "export const A = 1;\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_sidecar_past_its_ceiling_is_refused_with_its_remedy() {
+        let dir = hung_project();
+        let request = serde_json::json!({
+            "tsconfig": dir.path().join("tsconfig.json").to_string_lossy(),
+            "files": [dir.path().join("a.ts").to_string_lossy()],
+            "rules": [REDUNDANT_NULLISH],
+            "config": { "no-duplicate-type-definition": { "min_properties": 3 } },
+            "globalRoots": [],
+        })
+        .to_string();
+        let ceiling = Duration::from_secs(2);
+        let Err(error) = run_sidecar_within(dir.path(), &request, ceiling) else {
+            panic!("a sidecar that never answered passed");
+        };
+        let message = error.to_string();
+        assert!(message.contains("did not answer within 2s"), "{message}");
+        assert!(message.contains("rerun once the load drops"), "{message}");
+        assert!(message.contains(".complyignore"), "{message}");
     }
 
     /// The custom type-aware rules are registered with `Backend::TypeAware` so
