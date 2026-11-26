@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Command, ConfigAction, ScanMode};
+use clippy::canonicalize_or_self as canonical;
 use config::Config;
 use diagnostic::Diagnostic;
 use files::{Language, SourceFile};
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn type_programs_cover_every_root_up_to_the_bound() {
-        for count in [TYPE_PROGRAM_ROOTS.saturating_sub(1), TYPE_PROGRAM_ROOTS] {
+        for count in [PACKAGE_ROOTS.saturating_sub(1), PACKAGE_ROOTS] {
             let dir = tempfile::TempDir::new().unwrap();
             let files = changed_packages(&dir, count);
             let changed: Vec<&SourceFile> = files.iter().collect();
@@ -150,14 +151,63 @@ mod tests {
     #[test]
     fn type_programs_past_the_bound_name_it() {
         let dir = tempfile::TempDir::new().unwrap();
-        let over = TYPE_PROGRAM_ROOTS.saturating_add(1);
+        let over = PACKAGE_ROOTS.saturating_add(1);
         let files = changed_packages(&dir, over);
         let changed: Vec<&SourceFile> = files.iter().collect();
         let Err(error) = type_programs(&changed, dir.path()) else {
             panic!("{over} package roots were accepted");
         };
-        let bound = format!("at most {TYPE_PROGRAM_ROOTS}");
+        let bound = format!("at most {PACKAGE_ROOTS}");
         assert!(error.to_string().contains(&bound), "{error}");
+    }
+
+    #[test]
+    fn the_index_covers_every_root_up_to_the_bound() {
+        for count in [PACKAGE_ROOTS.saturating_sub(1), PACKAGE_ROOTS] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let files = changed_packages(&dir, count);
+            for package in 0..count {
+                let unchanged = dir.path().join(format!("pkg-{package}/b.ts"));
+                std::fs::write(unchanged, "export const B = 1;\n").unwrap();
+            }
+            let indexed = index_files(&files, dir.path()).unwrap();
+            let unchanged = indexed
+                .iter()
+                .filter(|file| file.path.ends_with("b.ts"))
+                .count();
+            assert_eq!(unchanged, count);
+        }
+    }
+
+    #[test]
+    fn the_index_past_the_bound_names_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let over = PACKAGE_ROOTS.saturating_add(1);
+        let files = changed_packages(&dir, over);
+        let Err(error) = index_files(&files, dir.path()) else {
+            panic!("{over} package roots were indexed");
+        };
+        let bound = format!("at most {PACKAGE_ROOTS}");
+        assert!(error.to_string().contains(&bound), "{error}");
+    }
+
+    #[test]
+    fn nested_roots_index_a_file_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let mut files = changed_packages(&dir, 1);
+        let top = dir.path().join("top.css");
+        std::fs::write(&top, ".a { margin: 0; }\n").unwrap();
+        files.push(SourceFile {
+            path: top,
+            language: Language::Css,
+        });
+        let indexed = index_files(&files, dir.path()).unwrap();
+        let nested = indexed
+            .iter()
+            .filter(|file| file.path.ends_with("pkg-0/a.ts"))
+            .count();
+        assert_eq!(nested, 1);
     }
 
     #[test]
@@ -891,9 +941,62 @@ fn package_root(start: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// The most package roots one partial scan type-checks.
-/// Each costs a tsgolint run over its whole package.
-const TYPE_PROGRAM_ROOTS: usize = 16;
+/// The most package roots one partial scan covers.
+/// Each costs a walk of its whole package.
+/// A TypeScript root also costs a tsgolint run.
+const PACKAGE_ROOTS: usize = 16;
+
+/// A package root, and the path it was found as.
+struct PackageRoot<'a> {
+    found_as: std::path::PathBuf,
+    files: Vec<&'a SourceFile>,
+}
+
+/// The package roots of `files`, keyed by canonical path.
+/// Past [`PACKAGE_ROOTS`] roots, the scan is refused.
+/// An uncovered root would pass unjudged.
+fn package_roots<'a>(
+    files: &[&'a SourceFile],
+    cwd: &std::path::Path,
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, PackageRoot<'a>>> {
+    let mut roots: std::collections::BTreeMap<std::path::PathBuf, PackageRoot<'a>> =
+        std::collections::BTreeMap::new();
+    for file in files {
+        let found_as = package_root(walk_start(&file.path, cwd));
+        roots
+            .entry(canonical(&found_as))
+            .or_insert_with(|| PackageRoot {
+                found_as,
+                files: Vec::new(),
+            })
+            .files
+            .push(file);
+    }
+    if roots.len() > PACKAGE_ROOTS {
+        let what = format!(
+            "this change spans {} package roots, and a partial scan covers at most \
+             {PACKAGE_ROOTS}. Commit the packages in smaller sets, or scan the tree with \
+             `comply .`",
+            roots.len()
+        );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    }
+    Ok(roots)
+}
+
+/// The files of each `changed` file's package root.
+/// Cross-file rules judge a change against its own package.
+fn index_files(changed: &[SourceFile], cwd: &std::path::Path) -> Result<Vec<SourceFile>> {
+    let changed: Vec<&SourceFile> = changed.iter().collect();
+    let mut seen: FxHashSet<std::path::PathBuf> = FxHashSet::default();
+    let mut indexed = Vec::new();
+    for root in package_roots(&changed, cwd)?.into_values() {
+        // Nested roots overlap; a file joins once.
+        let walked = files::discover(&cli::ScanMode::All(root.found_as))?;
+        indexed.extend(walked.into_iter().filter(|file| seen.insert(canonical(&file.path))));
+    }
+    Ok(indexed)
+}
 
 /// One type program per package root of the `changed` files.
 /// Each holds its changed files first, then its root's files.
@@ -902,26 +1005,9 @@ fn type_programs(
     changed: &[&SourceFile],
     cwd: &std::path::Path,
 ) -> Result<Vec<oxlint::TypeProgram>> {
-    let canonical =
-        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut by_root: std::collections::BTreeMap<std::path::PathBuf, Vec<&SourceFile>> =
-        std::collections::BTreeMap::new();
-    for file in changed {
-        let root = canonical(&package_root(walk_start(&file.path, cwd)));
-        by_root.entry(root).or_default().push(file);
-    }
-    if by_root.len() > TYPE_PROGRAM_ROOTS {
-        let what = format!(
-            "this change spans {} package roots with TypeScript files, and a partial scan \
-             type-checks at most {TYPE_PROGRAM_ROOTS}. Commit the packages in smaller sets, \
-             or scan the tree with `comply .`",
-            by_root.len()
-        );
-        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
-    }
-    by_root
+    package_roots(changed, cwd)?
         .into_iter()
-        .map(|(root, owned)| {
+        .map(|(root, PackageRoot { files: owned, .. })| {
             let held: FxHashSet<std::path::PathBuf> =
                 owned.iter().map(|file| canonical(&file.path)).collect();
             let others = files::discover(&cli::ScanMode::All(root))?
@@ -962,11 +1048,7 @@ fn collect_all_diagnostics(
     let full_project_files: Vec<SourceFile>;
     let cwd = std::env::current_dir().unwrap_or_default();
     let index_refs: Vec<&SourceFile> = if is_partial {
-        let start = discovered
-            .first()
-            .map_or(cwd.as_path(), |f| walk_start(&f.path, &cwd));
-        let root = package_root(start);
-        full_project_files = files::discover(&cli::ScanMode::All(root))?;
+        full_project_files = index_files(discovered, &cwd)?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();

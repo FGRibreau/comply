@@ -20,6 +20,15 @@
 //! 3. A file without a Cargo.toml joins a crate whose `mod` reaches it.
 //!    The passes' dep-info then shows whether rustc read each file.
 //!    A file none read is named as not analyzed.
+//!    A file read only as `include_str!` text is no module either.
+//!    Known limits of that module check:
+//!    - A package with no indexed root is presumed a module.
+//!      Its text then passes as linted.
+//!      That misses a finding, never invents one.
+//!    - `include!` of a `.rs` from another directory is not followed.
+//!      A partial scan refuses that file as not analyzed.
+//!    - A run on explicit paths may note such a file wrongly.
+//!      rust-orphan-module shares that limit.
 //!
 //! Performance note: clippy compiles the workspace, so the first run on
 //! a large project takes seconds-to-minutes. Subsequent runs are
@@ -933,7 +942,7 @@ fn is_lint_level_note(message: &str) -> bool {
 /// Canonicalize the path if possible, otherwise return it as-is.
 /// We need canonical paths so that filter matches work even when the
 /// user passed a relative path on the CLI but cargo emits absolute.
-fn canonicalize_or_self(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 

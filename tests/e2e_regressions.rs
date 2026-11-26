@@ -2692,6 +2692,76 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
     }
 }
 
+/// A git repository with one `package.json` per named package.
+fn repo_of_packages(packages: &[&str]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    common::without_type_aware_rules(root);
+    for package in packages {
+        fs::create_dir_all(root.join(package)).unwrap();
+        fs::write(root.join(package).join("package.json"), "{}\n").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_change_is_compared_against_its_own_package_not_the_first_one() {
+    // The index walked only the first changed file's package.
+    // A copy in a later package met nothing to compare.
+    let dir = repo_of_packages(&["pkg-a", "pkg-b"]);
+    let root = dir.path();
+    fs::write(root.join("pkg-b/a.ts"), duplicated_module_8611()).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(root.join("pkg-a/x.ts"), "export const X = 1;\n").unwrap();
+    fs::write(root.join("pkg-b/b.ts"), duplicated_module_8611()).unwrap();
+    git(root, &["add", "-A"]);
+
+    let on_b_naming_a = |rule: &str| {
+        predicate::str::is_match(format!(r"pkg-b/b\.ts:\d+:\d+: error \[{rule}\][^\n]*a\.ts"))
+            .unwrap()
+    };
+    common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .assert()
+        .failure()
+        .stdout(on_b_naming_a("no-duplicate-function"))
+        .stdout(on_b_naming_a("no-clones"));
+}
+
+#[test]
+fn a_change_past_the_package_root_bound_is_refused_with_its_remedy() {
+    // Each package root costs a walk of its package.
+    // Past the bound, an unindexed root would pass unjudged.
+    // CSS keeps the TypeScript program bound out of it.
+    let packages: Vec<String> = (0..17).map(|index| format!("pkg-{index}")).collect();
+    let names: Vec<&str> = packages.iter().map(String::as_str).collect();
+    let dir = repo_of_packages(&names);
+    let root = dir.path();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    for package in &packages {
+        fs::write(root.join(package).join("a.css"), ".a { margin: 0; }\n").unwrap();
+    }
+    git(root, &["add", "-A"]);
+
+    common::comply()
+        .current_dir(root)
+        .arg("--staged")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("all clear").not())
+        .stderr(
+            predicate::str::contains("spans 17 package roots")
+                .and(predicate::str::contains("at most 16"))
+                .and(predicate::str::contains("comply .")),
+        );
+}
+
 /// A one-crate workspace holding `files` (path, content).
 fn rust_crate(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
