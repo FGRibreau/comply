@@ -188,6 +188,28 @@ mod tests {
     }
 
     #[test]
+    fn a_file_a_literal_include_loads_is_code_wherever_the_call_stands() {
+        let in_body = orphans(&[
+            ("src/lib.rs", "pub fn table() -> u8 {\n    include!(\"table.rs\")\n}"),
+            ("src/table.rs", "1"),
+        ]);
+        assert!(in_body.is_empty(), "{in_body:?}");
+        let elsewhere = orphans(&[
+            ("src/lib.rs", "pub mod a;"),
+            ("src/a.rs", "include!(\"gen/consts.rs\");"),
+            ("src/a/gen/consts.rs", ""),
+        ]);
+        assert_eq!(elsewhere, ["src/a/gen/consts.rs"]);
+        let beside = orphans(&[
+            ("src/lib.rs", "pub mod a;"),
+            ("src/a.rs", "pub mod b;"),
+            ("src/a/b.rs", "include!(\"../shared/consts.rs\");"),
+            ("src/shared/consts.rs", ""),
+        ]);
+        assert!(beside.is_empty(), "{beside:?}");
+    }
+
+    #[test]
     fn leaves_a_file_named_by_an_unresolved_mod_alone() {
         let flagged = orphans(&[("src/lib.rs", "mod outer {\n    mod inner;\n}"), ("src/outer/inner.rs", "")]);
         assert!(flagged.is_empty());

@@ -1,4 +1,8 @@
 //! sql-no-select-then-insert-race
+//!
+//! A read and a write pair only inside one function.
+//! A race split across two functions is not flagged.
+//! A module `const` or `static` joins each function citing it.
 
 mod rust;
 mod oxc_typescript;
@@ -11,7 +15,8 @@ use crate::rules::meta::RuleMeta;
 
 pub const META: RuleMeta = RuleMeta {
     id: "sql-no-select-then-insert-race",
-    description: "Sequential SELECT + INSERT on the same key is a TOCTOU race.",
+    description: "Sequential SELECT + INSERT on the same key is a TOCTOU race. Both must \
+                  sit in one function: a race split across two functions is not flagged.",
     remediation: "Use `INSERT ... ON CONFLICT (key) DO NOTHING` (or `DO UPDATE`) in a single statement. Two round-trips let concurrent writers insert between the SELECT and INSERT.",
     severity: Severity::Error,
     doc_url: None,
@@ -51,7 +56,7 @@ pub fn register() -> RuleDef {
 /// tolerated.
 ///
 /// The name keeps its schema, without quotes: `"app" . "users"` is `APP.USERS`.
-/// A Rust literal's escapes go too: `\"app\"` is `APP`.
+/// `upper` holds the literal's value, its escapes decoded.
 fn extract_table_after(upper: &str, keyword: &str) -> Option<String> {
     let idx = upper.find(keyword)?;
     let after = upper[idx + keyword.len()..].trim_start();
@@ -59,7 +64,7 @@ fn extract_table_after(upper: &str, keyword: &str) -> Option<String> {
     if token.contains('{') {
         return None;
     }
-    let unquoted = after.replace(['"', '`', '[', ']', '\\'], "");
+    let unquoted = after.replace(['"', '`', '[', ']'], "");
     let qualified = unquoted
         .split('.')
         .map(str::trim)

@@ -25,8 +25,8 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tree_sitter::Parser;
 
@@ -244,6 +244,7 @@ pub fn lint_files_with_project(
                 && Instant::now() > deadline
             {
                 timed_out.store(true, Ordering::Relaxed);
+                project.note_unlinted(&file.path, "past the engine time budget");
                 return Ok(Vec::new());
             }
             let Some(ld) = lang_dispatches.get(&file.language) else {
@@ -396,15 +397,24 @@ fn dispatch_with_lang(
 
     let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
     if line_count > ENGINE_MAX_FILE_LINES {
+        static TOO_LONG: OnceLock<String> = OnceLock::new();
+        let why = TOO_LONG.get_or_init(|| format!("over {ENGINE_MAX_FILE_LINES} lines"));
+        project.note_unlinted(path, why);
         return Vec::new();
     }
 
     let file_ctx = FileCtx::build(path, source, file.language, project);
-    if file_ctx.is_generated
-        || file_ctx.is_minified
-        || file_ctx.path_segments.is_vendored
-        || file_ctx.path_segments.is_linter_spec_fixture
-    {
+    // A file held back is named in the run's output.
+    let held_as = [
+        (file_ctx.is_generated, "held as generated"),
+        (file_ctx.is_minified, "held as minified"),
+        (
+            file_ctx.path_segments.is_linter_spec_fixture,
+            "held as linter test fixtures",
+        ),
+    ];
+    if let Some((_, why)) = held_as.into_iter().find(|(is_held, _)| *is_held) {
+        project.note_unlinted(path, why);
         return Vec::new();
     }
 
@@ -564,7 +574,7 @@ fn hides_findings(kind: ErrorKind, file: &SourceFile, ld: &LangDispatch) -> bool
         kind,
         ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
     );
-    is_file && !ld.applicable.is_empty() && !path.is_vendored && !path.is_linter_spec_fixture
+    is_file && !ld.applicable.is_empty() && !path.is_linter_spec_fixture
 }
 
 /// Where a masked finding sits in `source`, counted in characters.

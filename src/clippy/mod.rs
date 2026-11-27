@@ -1,39 +1,6 @@
-//! @generated — cargo clippy subprocess — runs clippy on Rust files and converts the
-//! `--message-format=json` stream into unified Diagnostic structs.
-//!
-//! How it works:
-//! 1. `is_available()` checks `cargo clippy --version` works. Cached in a
-//!    `OnceLock` so we don't fork cargo on every invocation.
-//! 2. `lint_files()` collects every `Backend::Clippy` binding from the
-//!    rule registry, groups the input files by their containing Cargo
-//!    workspace root, and for each workspace runs:
-//!
-//!        cargo clippy <--workspace | -p <owning package>...> \
-//!            --all-targets --keep-going --message-format=json --quiet \
-//!            --manifest-path <workspace>/Cargo.toml \
-//!            -- -W clippy::lint1 -W clippy::lint2 ...
-//!
-//!    Cargo emits one JSON object per line. We parse the stream,
-//!    keep only `compiler-message` rows, filter to spans inside the
-//!    requested files, and remap each lint code to its comply RuleMeta.
-//!    A run stopped by a denied lint gets two more (see [`Pass`]).
-//! 3. A file without a Cargo.toml joins a crate whose `mod` reaches it.
-//!    The passes' dep-info then shows whether rustc read each file.
-//!    A file none read is named as not analyzed.
-//!    A file read only as `include_str!` text is no module either.
-//!    Known limits of that module check:
-//!    - A package with no indexed root is presumed a module.
-//!      Its text then passes as linted.
-//!      That misses a finding, never invents one.
-//!    - `include!` of a `.rs` from another directory is not followed.
-//!      A partial scan refuses that file as not analyzed.
-//!    - A run on explicit paths may note such a file wrongly.
-//!      rust-orphan-module shares that limit.
-//!
-//! Performance note: clippy compiles the workspace, so the first run on
-//! a large project takes seconds-to-minutes. Subsequent runs are
-//! incremental (cargo's normal cache). This is unavoidable — clippy
-//! has no per-file mode.
+//! Runs cargo clippy and maps its JSON to comply diagnostics.
+//! A file joins a crate through `mod` or `include!`.
+//! Files no pass compiles as code are named, not passed.
 
 mod all_args;
 mod all_lints;
@@ -54,46 +21,46 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::import_index::{ImportIndex, is_conventional_rust_crate_root};
 use crate::rules::meta::RuleMeta;
+use crate::toolchain::{Unanalyzed, refuse_or_note, unanalyzed_message};
 use schema::{CargoMessage, RustcDiagnostic, RustcSpan};
 
-/// Cached availability probe for `cargo clippy`. Rust toolchains usually
-/// ship clippy via rustup, but in container builds it can be missing.
+/// The manifest file of a cargo package.
+const MANIFEST: &str = "Cargo.toml";
+
+/// How long the `cargo clippy --version` probe may run.
+/// A rustup proxy may first install a pinned toolchain.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether `cargo clippy` runs, probed once per process.
 pub fn is_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        Command::new("cargo")
+        let probe = Command::new("cargo")
             .args(["clippy", "--version"])
-            .output()
-            .is_ok_and(|o| o.status.success())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        probe
+            .ok()
+            .and_then(|child| {
+                crate::oxlint::drain_and_wait(child, PROBE_TIMEOUT, "cargo clippy --version")
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|output| output.status.success())
     })
 }
 
-/// Run clippy on every workspace touched by `files` and return the
-/// remapped diagnostics.
-///
-/// `config` is the resolved per-project comply.toml. We use it to:
-///   - add `-W clippy::xxx` for any lint flagged `enabled = true`
-///     in `[rules."clippy::xxx"]` (most clippy lints default to
-///     `allow`, so this is how the user opts in to extra ones)
-///   - materialize a `clippy.toml` from per-lint thresholds and `[clippy]`
-///     (or the project's own clippy.toml), and point cargo at it via `CLIPPY_CONF_DIR`, so something like
-///     `[rules."clippy::too_many_lines"] threshold = 50` actually
-///     reaches clippy
+/// Clippy findings on `files`, remapped to comply rules.
+/// A git scope lints only the packages owning `files`.
+/// `index` places a file without a Cargo.toml in its crate.
 #[must_use = "diagnostics from clippy must be reported"]
-///
-/// `is_partial` (a git file scope) limits each run to the packages owning
-/// `files`; a plain path scan lints the whole workspace.
-///
-/// `index` names the crate whose `mod` reaches a file without a Cargo.toml.
-///
-/// A crate outside the workspace members is named.
-/// So is a file no compiled target reads.
-/// A git file scope refuses it; a path scan notes it.
 pub fn lint_files(
     files: &[&SourceFile],
     config: &Config,
     index: &ImportIndex,
-    is_partial: bool,
+    unanalyzed: Unanalyzed,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -103,7 +70,7 @@ pub fn lint_files(
     let lint_args = lint_args(&bindings, config);
 
     let mut groups = group_by_workspace(files);
-    // A file without a Cargo.toml joins a crate whose `mod` reaches it.
+    // A file outside packages joins the crate declaring it.
     let mut loose = Vec::new();
     for file in groups.remove(&None).unwrap_or_default() {
         match declaring_workspace(index, &file.path) {
@@ -130,16 +97,11 @@ pub fn lint_files(
         let members = workspace_members(&root)?;
         let (files_in_ws, outside) = split_by_membership(&root, &files_in_ws, &members);
         if !outside.is_empty() {
-            let what = outside_message(&root, &outside);
-            if is_partial {
-                return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
-            }
-            eprintln!("comply: {what}.");
+            refuse_or_note(outside_message(&root, &outside), unanalyzed)?;
         }
-        let packages = if is_partial {
-            crate::runner_helpers::cargo_package_args(&root, &files_in_ws)
-        } else {
-            vec!["--workspace".to_owned()]
+        let packages = match unanalyzed {
+            Unanalyzed::Refuse => crate::runner_helpers::cargo_package_args(&root, &files_in_ws),
+            Unanalyzed::Note => vec!["--workspace".to_owned()],
         };
         let run = |pass| invoke_clippy(&root, &packages, &lint_args, &clippy_conf.dir, pass);
         let mut output = run(Pass::Lint)?;
@@ -167,28 +129,27 @@ pub fn lint_files(
 
     // Any pass's dep-info vouches for a file, even across workspaces.
     // It also lists what `include_str!` reads: only a module counts.
-    let indexed_roots: Vec<&Path> = index
-        .indexed_paths()
-        .filter(|path| roots.contains(*path))
-        .collect();
-    let uncompiled: Vec<&SourceFile> = judged
+    let (read, uncompiled): (Vec<&SourceFile>, Vec<&SourceFile>) = judged
+        .into_iter()
+        .partition(|file| compiled.contains(&canonicalize_or_self(&file.path)));
+    let mut packages = FxHashMap::default();
+    let as_text: Vec<&SourceFile> = read
         .into_iter()
         .filter(|file| {
             let path = canonicalize_or_self(&file.path);
-            !compiled.contains(&path) || !is_module(index, &path, &roots, &indexed_roots)
+            !is_module(index, &path, &roots, &mut packages)
         })
         .collect();
-    if !uncompiled.is_empty() {
-        let unanalyzed = if is_partial {
-            crate::toolchain::Unanalyzed::Refuse
-        } else {
-            crate::toolchain::Unanalyzed::Note
-        };
-        crate::toolchain::report_unanalyzed(
-            &uncompiled_why(uncompiled.len()),
-            &uncompiled,
-            unanalyzed,
-        )?;
+    let gaps: Vec<String> = [
+        (uncompiled_why(uncompiled.len()), uncompiled),
+        (as_text_why(as_text.len()), as_text),
+    ]
+    .into_iter()
+    .filter(|(_, files)| !files.is_empty())
+    .map(|(why, files)| unanalyzed_message(&why, &files))
+    .collect();
+    if !gaps.is_empty() {
+        refuse_or_note(gaps.join("\n"), unanalyzed)?;
     }
 
     Ok(diagnostics)
@@ -221,37 +182,65 @@ fn target_roots(stdout: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
         .map(|root| canonicalize_or_self(Path::new(&root)))
 }
 
-/// True unless the index proves `path` is no module.
-/// Only an indexed root of its package rules it out.
-/// A file outside every package needs any indexed root.
+/// True when a root, `mod` or macro makes `path` code.
+/// Else it is judged on its package's files.
+/// `packages` caches each package's index.
 fn is_module(
     index: &ImportIndex,
     path: &Path,
     roots: &FxHashSet<PathBuf>,
-    indexed_roots: &[&Path],
+    packages: &mut FxHashMap<PathBuf, ImportIndex>,
 ) -> bool {
-    let is_root = roots.contains(path) || is_conventional_rust_crate_root(path);
-    if is_root || index.is_declared_rust_module(path) {
+    if roots.contains(path) || is_conventional_rust_crate_root(path) {
+        return true;
+    }
+    // A macro, or an `include!` path it builds, may declare it.
+    let name = crate::rules::rust_orphan_module::module_name(path);
+    let dir = crate::rules::rust_orphan_module::declaring_dir(path);
+    let declares = |index: &ImportIndex| {
+        index.is_declared_rust_module(path)
+            || index.has_unresolved_rust_mod(name)
+            || index.has_opaque_rust_mods_in(dir)
+    };
+    if declares(index) {
         return true;
     }
     let package = path
         .parent()
-        .and_then(|dir| crate::project::walk_up_finding(dir, "Cargo.toml"));
-    let indexes_its_root = indexed_roots.iter().any(|root| {
-        package
-            .as_ref()
-            .is_none_or(|package| root.starts_with(package))
-    });
-    if !indexes_its_root {
-        return true;
-    }
-    // A macro or an `include!` may declare it unseen.
-    let name = crate::rules::rust_orphan_module::module_name(path);
-    let dir = crate::rules::rust_orphan_module::declaring_dir(path);
-    index.has_unresolved_rust_mod(name) || index.has_opaque_rust_mods_in(dir)
+        .and_then(|dir| crate::project::walk_up_finding(dir, MANIFEST));
+    package.is_some_and(|package| {
+        declares(
+            packages
+                .entry(package)
+                .or_insert_with_key(|package| package_index(package)),
+        )
+    })
 }
 
-/// Why clippy analyzed none of `count` Rust files, with the remedies.
+/// Directories no crate declares a module in.
+const UNDECLARED_DIRS: [&str; 3] = ["target", "node_modules", ".git"];
+
+/// Every Rust file under `dir`, indexed, pruned directories included.
+fn package_index(dir: &Path) -> ImportIndex {
+    let files: Vec<SourceFile> = ignore::WalkBuilder::new(dir)
+        .standard_filters(false)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_str().unwrap_or_default();
+            !UNDECLARED_DIRS.contains(&name)
+        })
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "rs"))
+        .map(|entry| SourceFile {
+            path: entry.into_path(),
+            language: crate::files::Language::Rust,
+        })
+        .collect();
+    let refs: Vec<&SourceFile> = files.iter().collect();
+    ImportIndex::build(&refs)
+}
+
+/// Why clippy compiled none of `count` Rust files.
 fn uncompiled_why(count: usize) -> String {
     let (host, other) = if cfg!(target_os = "macos") {
         ("macos", "linux")
@@ -259,80 +248,61 @@ fn uncompiled_why(count: usize) -> String {
         (std::env::consts::OS, "macos")
     };
     format!(
-        "cargo clippy compiled {count} Rust file(s) as no crate's module. \
-         A file joins a crate only through a `mod` item; \
-         `include_str!` reads it as text, not code. \
-         A cfg off on this {host} host leaves it out, as \
+        "cargo clippy compiled none of these {count} Rust file(s): \
+         no `mod` item or `include!` of a built target reaches them. \
+         A cfg off on this {host} host leaves a file out, as \
          `#[cfg(target_os = \"{other}\")] pub mod {other};` does. \
          List a file no build of this host compiles in .complyignore"
     )
 }
 
-/// The `-W`/`-A` flags passed after `--`, shared by lint and `--fix`:
-/// clippy records them in each crate's fingerprint, so any difference
-/// between the two modes re-lints the workspace when one follows the other.
+/// Why rustc read `count` Rust files as text only.
+fn as_text_why(count: usize) -> String {
+    format!(
+        "rustc read these {count} Rust file(s), but no `mod` item or literal `include!` \
+         makes them code. `include_str!` and `include_bytes!` read a file as text; \
+         comply does not follow an `include!` whose path a macro builds. \
+         List a file read as text in .complyignore"
+    )
+}
+
+/// The `-W`/`-A` flags after `--`, shared by lint and `--fix`.
+/// Clippy fingerprints them, so a difference re-lints the workspace.
 pub(crate) fn lint_args(
     bindings: &[(&'static str, &'static RuleMeta, Severity)],
     config: &Config,
 ) -> Vec<String> {
     let mut args = build_lint_args(bindings);
-    extend_with_user_enabled(&mut args, config);
-    extend_with_user_disabled(&mut args, config);
+    let enabled = user_lints(config, |rule| rule.enabled == Some(true));
+    args.extend(enabled.map(|lint| format!("-W{lint}")));
+    let disabled = user_lints(config, |rule| rule.disabled == Some(true));
+    args.extend(disabled.map(|lint| format!("-A{lint}")));
     args
 }
 
-/// Append `-W clippy::xxx` for every clippy lint the user explicitly
-/// enabled in their `comply.toml`. We only flip on lints that exist
-/// in the `all_lints` registry, so a typo in the rule id becomes a
-/// silent no-op rather than a clippy crash.
-fn extend_with_user_enabled(args: &mut Vec<String>, config: &Config) {
-    for (rule_id, rule) in config.iter_rules() {
-        if rule.enabled != Some(true) {
-            continue;
-        }
-        if !rule_id.starts_with("clippy::") {
-            continue;
-        }
-        if !is_known_clippy_lint(rule_id) {
-            continue;
-        }
-        args.push(format!("-W{rule_id}"));
-    }
+/// The clippy lints of `comply.toml` that `is_picked` selects.
+/// A typo is dropped, never handed to clippy.
+fn user_lints(
+    config: &Config,
+    is_picked: fn(&crate::config::RuleConfig) -> bool,
+) -> impl Iterator<Item = &str> {
+    config
+        .iter_rules()
+        .filter(move |(_, rule)| is_picked(rule))
+        .map(|(lint, _)| lint)
+        .filter(|lint| is_known_clippy_lint(lint))
 }
 
-/// Append `-A clippy::xxx` for every clippy lint the user disabled in
-/// their `comply.toml`. This stops the lint from firing in the first
-/// place rather than relying on the post-filter — keeps clippy's
-/// output cleaner and saves cycles. The post-filter still runs as a
-/// safety net for diagnostics from non-clippy backends.
-fn extend_with_user_disabled(args: &mut Vec<String>, config: &Config) {
-    for (rule_id, rule) in config.iter_rules() {
-        if rule.disabled != Some(true) {
-            continue;
-        }
-        if !rule_id.starts_with("clippy::") {
-            continue;
-        }
-        if !is_known_clippy_lint(rule_id) {
-            continue;
-        }
-        args.push(format!("-A{rule_id}"));
-    }
-}
-
-/// True if `rule_id` matches a clippy lint we discovered via
-/// `cargo clippy -- -W help` and recorded in `all_lints.rs`. Used to
-/// drop typos before they become `error: unknown lint` crashes.
+/// True if `rule_id` names a lint of `all_lints.rs`.
+/// That list comes from `cargo clippy -- -W help`.
 fn is_known_clippy_lint(rule_id: &str) -> bool {
     all_lints::ALL_CLIPPY_LINTS
         .iter()
         .any(|(name, _)| *name == rule_id)
 }
 
-/// Build the `-W clippy::lint` flag list passed to clippy after `--`.
-/// Every lint is added as `-W` (warn), never `-D` (deny): the comply driver
-/// owns the final exit code, so clippy must not fail the run itself. The
-/// registry only collects lints we *want* enabled, so there's no `-A`.
+/// `-W` for each bound lint, never `-D`.
+/// The comply driver owns the exit code, not clippy.
 fn build_lint_args(bindings: &[(&'static str, &'static RuleMeta, Severity)]) -> Vec<String> {
     bindings
         .iter()
@@ -340,8 +310,8 @@ fn build_lint_args(bindings: &[(&'static str, &'static RuleMeta, Severity)]) -> 
         .collect()
 }
 
-/// Group files by their workspace root. Files outside any Cargo workspace
-/// land under the `None` key so the caller can warn the user.
+/// Files by workspace root.
+/// Those outside every workspace land under `None`.
 pub(crate) fn group_by_workspace<'a>(
     files: &[&'a SourceFile],
 ) -> FxHashMap<Option<PathBuf>, Vec<&'a SourceFile>> {
@@ -353,9 +323,9 @@ pub(crate) fn group_by_workspace<'a>(
     out
 }
 
-/// Build the `sqlx::query!` macros of `workspace` from its `.sqlx/` cache.
-/// They reach the database at build time; the cache answers them without
-/// one, as in a CI build. A `SQLX_OFFLINE` set by the caller wins.
+/// Builds `sqlx::query!` macros from the `.sqlx/` cache, as CI does.
+/// They would reach the database at build time otherwise.
+/// A `SQLX_OFFLINE` set by the caller wins.
 pub(crate) fn use_sqlx_query_cache(cmd: &mut Command, workspace: &Path) {
     if workspace.join(".sqlx").is_dir() && std::env::var_os("SQLX_OFFLINE").is_none() {
         cmd.env("SQLX_OFFLINE", "true");
@@ -378,16 +348,9 @@ enum Pass {
     Capped,
 }
 
-/// Spawn `cargo clippy` for one workspace and return the captured Output.
-/// We pass `--quiet` to suppress cargo's progress noise on stderr, and
-/// `--message-format=json` to get structured diagnostics on stdout.
-///
-/// `workspace` is the workspace root (resolved via `find_cargo_workspace_root`)
-/// and `packages` the selection (`--workspace` or `-p` flags), so a root that
-/// is itself a package still reaches the other members.
-///
-/// `clippy_conf_dir` holds comply's generated `clippy.toml` (`CLIPPY_CONF_DIR`),
-/// which carries the keys of any project `clippy.toml` it accepted.
+/// Runs one cargo pass over `workspace` and captures its output.
+/// `packages` holds `--workspace` or the `-p` flags.
+/// `clippy_conf_dir` holds comply's generated `clippy.toml`.
 fn invoke_clippy(
     workspace: &Path,
     packages: &[String],
@@ -395,7 +358,7 @@ fn invoke_clippy(
     clippy_conf_dir: &Path,
     pass: Pass,
 ) -> Result<std::process::Output> {
-    let manifest = workspace.join("Cargo.toml");
+    let manifest = workspace.join(MANIFEST);
     let mut cmd = Command::new("cargo");
     cmd.arg(if pass == Pass::Check {
         "check"
@@ -431,15 +394,15 @@ fn invoke_clippy(
         .output()
         .with_context(|| format!("failed to invoke `cargo clippy` for {}", manifest.display()))?;
 
-    // The exit code is not read here: clippy exits non-zero both when lints
-    // fired and when the build failed, which tells the two apart only in the
-    // JSON stream. `ensure_config_accepted` and `ensure_compiled` read it.
+    // The exit code is not read here.
+    // Clippy exits non-zero on findings and on build failures.
+    // Only the JSON stream tells them apart.
     Ok(output)
 }
 
-/// Refuse a run whose generated `clippy.toml` clippy rejected (unknown key,
-/// wrong type, duplicate): clippy then lints nothing. Each error names the
-/// line of the file the key came from, never the generated file in the cache.
+/// Refuses a run whose generated `clippy.toml` clippy rejected.
+/// Clippy then lints nothing.
+/// Each error names the line its key came from.
 fn ensure_config_accepted(conf: &config_writer::ClippyConf, stdout: &[u8]) -> Result<()> {
     let generated = canonicalize_or_self(&conf.dir.join("clippy.toml"));
     let mut rejections: Vec<String> = Vec::new();
@@ -482,14 +445,9 @@ fn ensure_config_accepted(conf: &config_writer::ClippyConf, stdout: &[u8]) -> Re
 /// How many build errors the refusal quotes.
 const QUOTED_BUILD_ERRORS: usize = 5;
 
-/// Refuse a clippy run that could not build the workspace.
-///
-/// rustc's own errors carry no `clippy::` code, so `parse_clippy_jsonl`
-/// drops them. A workspace that fails to compile therefore yielded zero
-/// diagnostics and comply printed "all clear" on code clippy never saw.
-/// Only a denied lint explains a failure without a build error.
-/// Any other is refused with cargo's stderr.
-/// Examples: a bad manifest, a build script that panics, a killed rustc.
+/// Refuses a run that could not build the workspace.
+/// Rustc errors carry no `clippy::` code, so findings drop them.
+/// A denied lint alone explains a failure without build errors.
 fn ensure_compiled(workspace: &Path, output: &std::process::Output) -> Result<()> {
     let errors = build_errors(&output.stdout);
     let is_explained = output.status.success()
@@ -543,7 +501,7 @@ const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120
 /// The manifests of `workspace`'s members, as cargo resolves them.
 /// Globs, path dependencies and `exclude` all count.
 fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
-    let manifest = workspace.join("Cargo.toml");
+    let manifest = workspace.join(MANIFEST);
     let child = Command::new("cargo")
         .args([
             "metadata",
@@ -654,7 +612,7 @@ fn ensure_packages_linted(
     .into())
 }
 
-/// The manifests of the packages clippy linted, one target at least.
+/// The packages clippy linted in part, by manifest.
 /// A denied lint proves it; so does an artifact.
 /// A build script proves nothing of the code it serves.
 fn linted_manifests(stdout: &[u8]) -> FxHashSet<PathBuf> {
@@ -718,7 +676,7 @@ fn compiled_sources(
 
 /// The dep-info files of the unit that wrote `artifact`.
 /// Each is named after the artifact, without its `lib` prefix.
-/// A stale unit's file may share the directory, in any layout.
+/// A stale unit's file may share the directory.
 fn dep_info_files(artifact: &Path) -> Vec<PathBuf> {
     let Some(dir) = artifact.parent() else {
         return Vec::new();
@@ -768,7 +726,7 @@ fn dep_info_sources(workspace: &Path, file: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// rustc errors that stopped the build, as rustc rendered them.
-/// A denied clippy lint is a finding, not a build error.
+/// A denied clippy lint counts as a finding.
 /// rustc's own panic has level `error: internal compiler error`.
 fn build_errors(stdout: &[u8]) -> Vec<String> {
     compiler_messages(stdout)
@@ -779,7 +737,7 @@ fn build_errors(stdout: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The clippy lints whose level the code raised to an error.
+/// The clippy lints the code denies.
 fn denied_lints(stdout: &[u8]) -> impl Iterator<Item = CargoMessage> + '_ {
     envelopes(stdout).filter(|envelope| {
         envelope
@@ -808,104 +766,63 @@ fn envelopes(stdout: &[u8]) -> impl Iterator<Item = CargoMessage> + '_ {
         .filter_map(|line| serde_json::from_str::<CargoMessage>(&line).ok())
 }
 
-/// Parse cargo's JSONL output stream and yield Diagnostic structs for
-/// every primary span that lives in `file_filter`.
-///
-/// We surface every clippy lint, not the ones with an explicit
-/// `Backend::Clippy` binding in comply's rule registry:
-///
-/// - If the lint code is in `remap`, the diagnostic is rewritten with
-///   the comply rule_id and remediation severity (this is the "branded"
-///   path — the user sees the comply name).
-/// - Otherwise, if the lint code starts with `clippy::`, we pass it
-///   through as-is. The rule_id stays as `clippy::needless_borrow`
-///   (etc.) and the message is clippy's verbatim message. The user
-///   doesn't lose the diagnostic because comply doesn't have a
-///   first-class binding for it.
-/// - Pure rustc warnings without a binding (`dead_code`, `unused_imports`,
-///   etc.) are skipped — those are the compiler's job, not comply's.
-///   Bind them explicitly via `Backend::Clippy { lint: "..." }` if you
-///   want comply to surface them.
-///
-/// `workspace_root` is the directory containing the `Cargo.toml` we
-/// invoked clippy with. Cargo emits span file_name as paths relative
-/// to that directory, so we resolve them against the root before
-/// matching the user's file filter.
+/// Comply diagnostics for the primary spans in `file_filter`.
+/// A bound lint takes its comply id.
+/// Another clippy lint keeps its own.
+/// Rustc's own lints are left to the compiler.
 fn parse_clippy_jsonl(
     stdout: &[u8],
     workspace_root: &Path,
     file_filter: &FxHashSet<PathBuf>,
     remap: &FxHashMap<String, &'static RuleMeta>,
 ) -> Vec<Diagnostic> {
-    let reader = BufReader::new(stdout);
-    let mut diagnostics = Vec::new();
-    // `--all-targets` builds a crate as lib and as test: one finding each.
+    // `--all-targets` reports a finding once per target.
     let mut seen = FxHashSet::default();
+    compiler_messages(stdout)
+        .filter_map(|diag| clippy_finding(diag, workspace_root, file_filter, remap))
+        .filter(|found| {
+            seen.insert((
+                found.path.clone(),
+                found.line,
+                found.column,
+                found.rule_id.clone(),
+                found.message.clone(),
+            ))
+        })
+        .collect()
+}
 
-    for line in reader.lines().map_while(Result::ok) {
-        let Ok(envelope) = serde_json::from_str::<CargoMessage>(&line) else {
-            continue;
-        };
-        if envelope.reason != "compiler-message" {
-            continue;
-        }
-        let Some(diag) = envelope.message else {
-            continue;
-        };
-        let Some(code) = diag.code.as_ref() else {
-            continue;
-        };
-
-        // Decide how to surface this lint:
-        //   - bound to a comply rule via remap → use the comply meta
-        //   - any other clippy::* lint → pass through with raw code
-        //   - anything else (rustc warnings without binding) → skip
-        let mapped_meta = remap.get(&code.code).copied();
-        if mapped_meta.is_none() && !code.code.starts_with("clippy::") {
-            continue;
-        }
-
-        let Some(span) = diag.spans.iter().find(|s| s.is_primary) else {
-            continue;
-        };
-
-        let span_path = span_path(span, workspace_root);
-        if !file_filter.contains(&span_path) {
-            continue;
-        }
-        let location = (
-            span_path.clone(),
-            span.line_start,
-            span.column_start,
-            code.code.clone(),
-        );
-        if !seen.insert(location) {
-            continue;
-        }
-
-        let severity = Severity::Error;
-
-        let rule_id = match mapped_meta {
-            Some(meta) => std::borrow::Cow::Borrowed(meta.id),
-            None => std::borrow::Cow::Owned(code.code.clone()),
-        };
-
-        diagnostics.push(Diagnostic {
-            path: std::sync::Arc::from(span_path.as_path()),
-            line: span.line_start.max(1),
-            column: span.column_start.max(1),
-            rule_id,
-            message: with_disallowed_reason(diag.message, &diag.children, &code.code),
-            severity,
-            span: None,
-        });
+/// The finding of `diag`, if comply surfaces it.
+fn clippy_finding(
+    diag: RustcDiagnostic,
+    workspace_root: &Path,
+    file_filter: &FxHashSet<PathBuf>,
+    remap: &FxHashMap<String, &'static RuleMeta>,
+) -> Option<Diagnostic> {
+    let code = diag.code.as_ref()?.code.clone();
+    let rule_id = match remap.get(&code) {
+        Some(meta) => std::borrow::Cow::Borrowed(meta.id),
+        None if code.starts_with("clippy::") => std::borrow::Cow::Owned(code.clone()),
+        None => return None,
+    };
+    let span = diag.spans.iter().find(|s| s.is_primary)?;
+    let span_path = span_path(span, workspace_root);
+    if !file_filter.contains(&span_path) {
+        return None;
     }
-
-    diagnostics
+    Some(Diagnostic {
+        path: std::sync::Arc::from(span_path.as_path()),
+        line: span.line_start.max(1),
+        column: span.column_start.max(1),
+        rule_id,
+        message: with_disallowed_reason(diag.message, &diag.children, &code),
+        severity: Severity::Error,
+        span: None,
+    })
 }
 
 /// The file of `span`, in the form `file_filter` holds.
-/// Cargo names it relative to the workspace root, or in full.
+/// Cargo names it in full or from the workspace root.
 fn span_path(span: &RustcSpan, workspace_root: &Path) -> PathBuf {
     canonicalize_or_self(&workspace_root.join(&span.file_name))
 }
@@ -939,9 +856,8 @@ fn is_lint_level_note(message: &str) -> bool {
     .any(|prefix| message.starts_with(prefix))
 }
 
-/// Canonicalize the path if possible, otherwise return it as-is.
-/// We need canonical paths so that filter matches work even when the
-/// user passed a relative path on the CLI but cargo emits absolute.
+/// The canonical path, or `path` itself if that fails.
+/// Cargo names files in full while the user may not.
 pub(crate) fn canonicalize_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
@@ -1005,7 +921,7 @@ mod tests {
     fn compiled_sources_reads_only_the_own_dep_info_of_member_units() {
         let dir = tempfile::TempDir::new().unwrap();
         let ws = canonicalize_or_self(dir.path());
-        let manifest = ws.join("Cargo.toml");
+        let manifest = ws.join(MANIFEST);
         let examples = ws.join("target/debug/examples");
         std::fs::create_dir_all(&examples).unwrap();
         // Flat layout: a stale example's dep-info shares the directory.
@@ -1024,7 +940,7 @@ mod tests {
     fn compiled_sources_counts_distinct_dep_info_files_up_to_its_bound() {
         let dir = tempfile::TempDir::new().unwrap();
         let ws = canonicalize_or_self(dir.path());
-        let manifest = ws.join("Cargo.toml");
+        let manifest = ws.join(MANIFEST);
         std::fs::create_dir_all(ws.join("deps")).unwrap();
         let over = DEP_INFO_FILES.saturating_add(1);
         let units: Vec<PathBuf> = (0..over).map(|n| ws.join(format!("deps/u-{n}"))).collect();
@@ -1126,7 +1042,7 @@ mod tests {
     fn judge_packages(files: &[&str], capped: &[&str]) -> Result<()> {
         let dir = tempfile::TempDir::new().unwrap();
         let root = canonicalize_or_self(dir.path());
-        let manifest = |name: &str| root.join(name).join("Cargo.toml");
+        let manifest = |name: &str| root.join(name).join(MANIFEST);
         for name in ["a", "b"] {
             std::fs::create_dir_all(root.join(name).join("src")).unwrap();
             let package = format!("[package]\nname = \"{name}\"\n");
@@ -1292,8 +1208,7 @@ mod tests {
 
     #[test]
     fn parse_clippy_jsonl_passes_through_unbound_clippy_lints() {
-        // No remap entry — but the lint code starts with `clippy::`,
-        // so we keep the diagnostic with its raw rule_id.
+        // Unbound, a `clippy::` lint keeps its raw id.
         let remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
         let json = br#"{"reason":"compiler-message","message":{"message":"needless borrow","code":{"code":"clippy::needless_borrow"},"level":"warning","spans":[{"file_name":"/abs/src/main.rs","line_start":4,"column_start":2,"is_primary":true}]}}"#;
         let mut filter = FxHashSet::default();
@@ -1308,8 +1223,7 @@ mod tests {
 
     #[test]
     fn parse_clippy_jsonl_skips_unbound_rustc_warnings() {
-        // `dead_code` is a rustc lint, not clippy, and it has no
-        // explicit binding — comply leaves it to the compiler.
+        // `dead_code` is an unbound rustc lint, left to the compiler.
         let remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
         let json = br#"{"reason":"compiler-message","message":{"message":"function `foo` is never used","code":{"code":"dead_code"},"level":"warning","spans":[{"file_name":"/abs/src/main.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#;
         let mut filter = FxHashSet::default();

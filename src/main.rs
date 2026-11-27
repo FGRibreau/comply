@@ -192,6 +192,25 @@ mod tests {
     }
 
     #[test]
+    fn manifests_past_the_bound_walk_no_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let files: Vec<SourceFile> = changed_packages(&dir, PACKAGE_ROOTS.saturating_add(1))
+            .into_iter()
+            .map(|file| SourceFile {
+                path: file.path.with_file_name("package.json"),
+                language: Language::Json,
+            })
+            .collect();
+        let indexed = index_files(&files, dir.path()).unwrap();
+        assert_eq!(indexed.len(), files.len());
+        assert!(
+            indexed
+                .iter()
+                .all(|file| file.path.ends_with("package.json"))
+        );
+    }
+
+    #[test]
     fn nested_roots_index_a_file_once() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -225,6 +244,47 @@ mod tests {
         assert_eq!(paths.len(), 2, "{paths:?}");
         assert_eq!(paths[0], pruned.path.as_path());
         assert!(paths[1].ends_with("b.ts"), "{paths:?}");
+    }
+
+    // The walk skips `vendor/`. A change there is judged with it.
+    #[test]
+    fn the_index_walks_the_pruned_directory_of_a_changed_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor/lib")).unwrap();
+        let changed = write_ts(&dir, "vendor/lib/a.ts", "export const A = 1;\n");
+        write_ts(&dir, "vendor/lib/b.ts", "export const B = 1;\n");
+        let indexed = index_files(&[changed], dir.path()).unwrap();
+        let sibling = indexed
+            .iter()
+            .filter(|file| file.path.ends_with("lib/b.ts"));
+        assert_eq!(sibling.count(), 1, "{indexed:?}");
+    }
+
+    /// `count` hidden directories, each with one changed file.
+    fn changed_hidden_dirs(dir: &tempfile::TempDir, count: usize) -> Vec<SourceFile> {
+        std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        (0..count)
+            .map(|index| {
+                std::fs::create_dir_all(dir.path().join(format!(".d{index}"))).unwrap();
+                write_ts(dir, &format!(".d{index}/a.ts"), "export const A = 1;\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pruned_directories_past_the_bound_name_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let files = changed_hidden_dirs(&dir, PACKAGE_ROOTS);
+        assert!(index_files(&files, dir.path()).is_ok());
+        let dir = tempfile::TempDir::new().unwrap();
+        let over = PACKAGE_ROOTS.saturating_add(1);
+        let files = changed_hidden_dirs(&dir, over);
+        let Err(error) = index_files(&files, dir.path()) else {
+            panic!("{over} pruned directories were walked");
+        };
+        let bound = format!("at most {PACKAGE_ROOTS}");
+        assert!(error.to_string().contains(&bound), "{error}");
     }
 
     #[test]
@@ -752,6 +812,7 @@ fn lint_with_rules(
         let mut diags =
             engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
         diags.extend(run_cross_file_rules(filter, &all_refs, &config));
+        report_unlinted(&project);
         (diags, project.clean_files_snapshot())
     };
 
@@ -986,15 +1047,56 @@ fn package_roots<'a>(
 
 /// The files of each `changed` file's package root.
 /// Cross-file rules judge a change against its own package.
+/// Only a file they judge has its root walked.
 fn index_files(changed: &[SourceFile], cwd: &std::path::Path) -> Result<Vec<SourceFile>> {
-    let changed: Vec<&SourceFile> = changed.iter().collect();
+    let judged: Vec<&SourceFile> = changed
+        .iter()
+        .filter(|file| file.language.is_judged_across_files())
+        .collect();
     let mut seen: FxHashSet<std::path::PathBuf> = FxHashSet::default();
     let mut indexed = Vec::new();
-    for root in package_roots(&changed, cwd)?.into_values() {
+    let mut pruned = std::collections::BTreeSet::new();
+    for root in package_roots(&judged, cwd)?.into_values() {
+        let top = canonical(&root.found_as);
+        let ancestors = root
+            .files
+            .iter()
+            .filter_map(|file| files::pruned_ancestor(&top, &canonical(&file.path)));
+        pruned.extend(ancestors);
         // Nested roots overlap; a file joins once.
         let walked = files::discover(&cli::ScanMode::All(root.found_as))?;
-        indexed.extend(walked.into_iter().filter(|file| seen.insert(canonical(&file.path))));
+        indexed.extend(
+            walked
+                .into_iter()
+                .filter(|file| seen.insert(canonical(&file.path))),
+        );
     }
+    // Index the pruned directory of each changed file.
+    if pruned.len() > PACKAGE_ROOTS {
+        let what = format!(
+            "this change spans {} directories the walk skips, and a partial scan \
+             covers at most {PACKAGE_ROOTS}. Commit them in smaller sets",
+            pruned.len()
+        );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    }
+    for dir in pruned {
+        let walked = files::discover(&cli::ScanMode::All(dir))?;
+        indexed.extend(
+            walked
+                .into_iter()
+                .filter(|file| seen.insert(canonical(&file.path))),
+        );
+    }
+    // The other changed files still place the project root.
+    let others = changed
+        .iter()
+        .filter(|file| seen.insert(canonical(&file.path)))
+        .map(|file| SourceFile {
+            path: file.path.clone(),
+            language: file.language,
+        });
+    indexed.extend(others);
     Ok(indexed)
 }
 
@@ -1213,8 +1315,25 @@ fn collect_all_diagnostics(
 
     diagnostics.retain(|d| !is_exempt_barrel_entry_point(d, &project));
 
+    report_unlinted(&project);
     let clean_files = project.clean_files_snapshot();
     Ok((diagnostics, clean_files))
+}
+
+/// Names each file the engine held back, grouped by why.
+fn report_unlinted(project: &crate::project::ProjectCtx) {
+    let mut by_why: std::collections::BTreeMap<&str, Vec<std::path::PathBuf>> =
+        std::collections::BTreeMap::new();
+    for (path, why) in project.unlinted_snapshot() {
+        by_why.entry(why).or_default().push(path);
+    }
+    for (why, paths) in by_why {
+        let names: String = paths
+            .iter()
+            .map(|path| format!("\n  {}", path.display()))
+            .collect();
+        eprintln!("comply: {} file(s) {why}, not linted:{names}", paths.len());
+    }
 }
 
 /// Drop subprocess diagnostics (oxlint, clippy) the user disabled: the
@@ -1283,10 +1402,15 @@ fn lint_rust(
     // can feed phase durations back into `Timings` after the join.
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
+    let unanalyzed = if is_partial {
+        crate::toolchain::Unanalyzed::Refuse
+    } else {
+        crate::toolchain::Unanalyzed::Note
+    };
     let clippy_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            clippy::lint_files(rs_files, config, project.import_index(), is_partial),
+            clippy::lint_files(rs_files, config, project.import_index(), unanalyzed),
             t.elapsed(),
         )
     };

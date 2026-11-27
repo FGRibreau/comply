@@ -39,6 +39,11 @@ pub fn report_unanalyzed(
     files: &[&crate::files::SourceFile],
     unanalyzed: Unanalyzed,
 ) -> anyhow::Result<()> {
+    refuse_or_note(unanalyzed_message(why, files), unanalyzed)
+}
+
+/// Names the `files` a pass did not analyze, then why.
+pub fn unanalyzed_message(why: &str, files: &[&crate::files::SourceFile]) -> String {
     let names: String = files
         .iter()
         .take(NAMED_FILES)
@@ -51,7 +56,11 @@ pub fn report_unanalyzed(
         format!("\n  and {more} more")
     };
     // Paths first, one per line; the reason takes the dot.
-    let what = format!("these file(s) were not analyzed:{names}{rest}\n{why}");
+    format!("these file(s) were not analyzed:{names}{rest}\n{why}")
+}
+
+/// Refuses on `what` with exit code 2. Or notes it on stderr.
+pub fn refuse_or_note(what: String, unanalyzed: Unanalyzed) -> anyhow::Result<()> {
     match unanalyzed {
         Unanalyzed::Refuse => Err(ToolchainError::Unusable { what }.into()),
         Unanalyzed::Note => {

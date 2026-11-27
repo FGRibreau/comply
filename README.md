@@ -179,7 +179,7 @@ comply ./src      # lint a specific path
 ```
 
 comply exits `0` when clean and `1` when it finds violations.
-`2` means it could not judge: a required tool is missing or unusable, a git scope left a file unanalyzed, or comply crashed.
+`2` means it could not judge: a required tool is missing or unusable, a git scope left a file unanalyzed, a TypeScript file has no tsconfig.json above it (on any scan, the whole tree included), or comply crashed.
 The message names the cause and its remedy.
 
 ## Usage

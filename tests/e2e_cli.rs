@@ -23,6 +23,23 @@ fn exit_code_zero_on_clean_file() {
     common::comply().arg(&path).assert().success();
 }
 
+/// A `.cjs` or `.cts` file takes its kin's rules.
+/// It is never skipped as "no files to lint".
+#[test]
+fn commonjs_files_are_linted_like_their_module_kin() {
+    for name in ["bad.cjs", "bad.cts"] {
+        let (_dir, path) = write_ts_file(
+            name,
+            "function handleClick() { throw new Error('boom'); }\n",
+        );
+        common::comply()
+            .arg(&path)
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains(name));
+    }
+}
+
 #[test]
 fn exit_code_one_on_violations() {
     let (_dir, path) = write_ts_file(
@@ -105,7 +122,8 @@ fn no_tsconfig_is_refused_not_silently_skipped() {
         .stderr(
             predicate::str::contains("no tsconfig.json above them")
                 .and(predicate::str::contains("no_tsconfig.ts"))
-                .and(predicate::str::contains("Add a tsconfig.json"))
+                .and(predicate::str::contains("Turn those rules off"))
+                .and(predicate::str::contains("comply.toml, add a tsconfig.json"))
                 .and(predicate::str::contains(".complyignore")),
         );
 }

@@ -192,7 +192,8 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
         .to_string()
     };
 
-    let mut response = run_sidecar(&project_dir, &build_request(&[]))?;
+    let checked: Vec<String> = files.iter().map(|f| f.path.display().to_string()).collect();
+    let mut response = run_sidecar(&project_dir, &build_request(&[]), &checked)?;
 
     // The project is asked alone first.
     // Resolution fails before any program is built.
@@ -200,7 +201,7 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
     if response.error.as_deref() == Some(PACKAGE_NOT_FOUND) {
         let global_roots = global_module_roots();
         if !global_roots.is_empty() {
-            response = run_sidecar(&project_dir, &build_request(&global_roots))?;
+            response = run_sidecar(&project_dir, &build_request(&global_roots), &checked)?;
         }
         if response.error.as_deref() == Some(PACKAGE_NOT_FOUND) {
             return Err(package_not_found(&global_roots).into());
@@ -244,7 +245,8 @@ fn no_tsconfig(
     };
     let why = format!(
         "There is no tsconfig.json above them, so the {} type-aware rule(s) \
-         had no TypeScript program to run on ({}{rest}). Add a tsconfig.json \
+         had no TypeScript program to run on ({}{rest}). Turn those rules off \
+         with `disabled = true` under `[rules.<id>]` in comply.toml, add a tsconfig.json \
          above them, or list them in .complyignore to leave them out of the scope",
         enabled.len(),
         named.join(", ")
@@ -378,10 +380,10 @@ fn find_tsconfig(files: &[&SourceFile]) -> Option<PathBuf> {
 }
 
 /// Run the sidecar on `request` and parse its JSON response.
-/// A sidecar that never answers is an error.
+/// A sidecar that never answers is an error naming `checked`.
 /// The rules it was asked to run did not run.
-fn run_sidecar(project_dir: &Path, request: &str) -> Result<SidecarResponse> {
-    run_sidecar_within(project_dir, request, SIDECAR_TIMEOUT)
+fn run_sidecar(project_dir: &Path, request: &str, checked: &[String]) -> Result<SidecarResponse> {
+    run_sidecar_within(project_dir, request, checked, SIDECAR_TIMEOUT)
 }
 
 /// `run_sidecar` with its ceiling as a parameter.
@@ -389,6 +391,7 @@ fn run_sidecar(project_dir: &Path, request: &str) -> Result<SidecarResponse> {
 fn run_sidecar_within(
     project_dir: &Path,
     request: &str,
+    checked: &[String],
     timeout: Duration,
 ) -> Result<SidecarResponse> {
     let sidecar_path =
@@ -436,9 +439,10 @@ fn run_sidecar_within(
         return Err(ToolchainError::Unusable {
             what: format!(
                 "the type-aware sidecar did not answer within {}s and was killed, so no \
-                 type-aware rule ran. A loaded machine or a huge generated file is the usual \
-                 cause: rerun once the load drops, or list that file in .complyignore",
-                timeout.as_secs()
+                 type-aware rule ran on {}. A loaded machine or a huge generated file is the \
+                 usual cause: rerun once the load drops, or list that file in .complyignore",
+                timeout.as_secs(),
+                quoted_files(checked.to_vec())
             ),
         }
         .into());
@@ -816,11 +820,13 @@ mod tests {
         })
         .to_string();
         let ceiling = Duration::from_secs(2);
-        let Err(error) = run_sidecar_within(dir.path(), &request, ceiling) else {
+        let checked = ["b.ts".to_owned(), "a.ts".to_owned()];
+        let Err(error) = run_sidecar_within(dir.path(), &request, &checked, ceiling) else {
             panic!("a sidecar that never answered passed");
         };
         let message = error.to_string();
         assert!(message.contains("did not answer within 2s"), "{message}");
+        assert!(message.contains("rule ran on a.ts, b.ts."), "{message}");
         assert!(message.contains("rerun once the load drops"), "{message}");
         assert!(message.contains(".complyignore"), "{message}");
     }

@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ignore::gitignore::Gitignore;
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -3369,6 +3369,10 @@ pub struct ProjectCtx {
     // (same value `apply_to_all` iterates), so no canonicalization is needed.
     clean_files: Mutex<FxHashSet<PathBuf>>,
 
+    // Files the engine held back unlinted, each with why.
+    // The run names them all; none passes for clear.
+    unlinted: Mutex<std::collections::BTreeMap<PathBuf, &'static str>>,
+
     // Prisma soft-delete models from the downward `schema.prisma` scan rooted at a
     // directory, keyed by that directory: each soft-delete model's lowercase name
     // maps to the field a query must filter on (`deletedAt` / `deletedTime` / …).
@@ -3548,6 +3552,22 @@ impl ProjectCtx {
     #[must_use]
     pub fn clean_files_snapshot(&self) -> FxHashSet<PathBuf> {
         self.clean_files.lock().unwrap().clone()
+    }
+
+    /// Record that the engine lints nothing in `path`, and why.
+    pub fn note_unlinted(&self, path: &Path, why: &'static str) {
+        let mut unlinted = self.unlinted.lock().unwrap_or_else(PoisonError::into_inner);
+        unlinted.insert(path.to_path_buf(), why);
+    }
+
+    /// The files the engine held back, by path, with why.
+    #[must_use]
+    pub fn unlinted_snapshot(&self) -> Vec<(PathBuf, &'static str)> {
+        let unlinted = self.unlinted.lock().unwrap_or_else(PoisonError::into_inner);
+        unlinted
+            .iter()
+            .map(|(path, why)| (path.clone(), *why))
+            .collect()
     }
 
     /// Load once per run from the set of files being linted. Eagerly parses

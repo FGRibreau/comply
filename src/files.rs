@@ -22,9 +22,9 @@ use std::process::Command;
 
 use crate::cli::ScanMode;
 
-const TS_EXTENSIONS: &[&str] = &["ts", "mts"];
+const TS_EXTENSIONS: &[&str] = &["ts", "mts", "cts"];
 const TSX_EXTENSIONS: &[&str] = &["tsx", "jsx"];
-const JS_EXTENSIONS: &[&str] = &["js", "mjs"];
+const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs"];
 const RUST_EXTENSIONS: &[&str] = &["rs"];
 const VUE_EXTENSIONS: &[&str] = &["vue"];
 const TOML_EXTENSIONS: &[&str] = &["toml"];
@@ -49,12 +49,12 @@ pub struct SourceFile {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
-    /// Plain `.ts` / `.mts`.
+    /// Plain `.ts` / `.mts` / `.cts`.
     TypeScript,
     /// `.tsx` / `.jsx` — needs the JSX-aware grammar.
     Tsx,
-    /// Plain JavaScript `.js` / `.mjs` — handled by the TypeScript grammar
-    /// since it's a strict superset.
+    /// Plain JavaScript `.js` / `.mjs` / `.cjs`.
+    /// The TypeScript grammar handles it, being a strict superset.
     JavaScript,
     /// Rust source `.rs`.
     Rust,
@@ -127,6 +127,21 @@ impl Language {
     /// no dispatched file matching it and silently emit nothing.
     pub fn is_import_index_only(self) -> bool {
         matches!(self, Language::Markdown | Language::Html)
+    }
+
+    /// True when a cross-file analysis judges files of this language.
+    /// Such a verdict reads the rest of the file's package.
+    /// A language added later counts until shown otherwise.
+    pub fn is_judged_across_files(self) -> bool {
+        !matches!(
+            self,
+            Language::Toml
+                | Language::Json
+                | Language::Sql
+                | Language::Markdown
+                | Language::Html
+                | Language::Nginx
+        )
     }
 
     /// True if the language is a TypeScript/JavaScript variant — used by the
@@ -370,6 +385,19 @@ fn is_hidden_non_config(path: &Path) -> bool {
     })
 }
 
+/// The outermost directory between `root` and `file` the walk prunes.
+/// Both paths must share one form, as canonical paths do.
+pub fn pruned_ancestor(root: &Path, file: &Path) -> Option<PathBuf> {
+    let below = file.parent()?.strip_prefix(root).ok()?;
+    let mut dir = root.to_path_buf();
+    below.iter().find_map(|name| {
+        dir.push(name);
+        let name = name.to_str()?;
+        let is_pruned = EXCLUDED_DIRS.contains(&name) || is_hidden_non_config(Path::new(name));
+        is_pruned.then(|| dir.clone())
+    })
+}
+
 /// Build the directory walker comply uses to scan a project: standard ignore
 /// files plus the project's own `.complyignore`/ESLint exclusions, with
 /// `EXCLUDED_DIRS` and non-config hidden paths pruned. Shared by every
@@ -604,33 +632,43 @@ mod tests {
 
     #[test]
     fn classify_routes_extension_to_language() {
-        for ext in ["ts", "mts"] {
-            assert_eq!(lang_for(ext), Language::TypeScript);
+        for ext in ["ts", "mts", "cts"] {
+            assert_eq!(lang_for(ext), Language::TypeScript, "{ext}");
         }
         for ext in ["tsx", "jsx"] {
             assert_eq!(lang_for(ext), Language::Tsx, "{ext} → TSX grammar");
         }
-        for ext in ["js", "mjs"] {
-            assert_eq!(lang_for(ext), Language::JavaScript);
+        for ext in ["js", "mjs", "cjs"] {
+            assert_eq!(lang_for(ext), Language::JavaScript, "{ext}");
         }
         assert_eq!(lang_for("rs"), Language::Rust);
     }
 
     #[test]
     fn javascript_source_covers_jsx_but_no_typescript_extension() {
-        for ext in ["js", "mjs", "jsx"] {
+        for ext in ["js", "mjs", "cjs", "jsx"] {
             assert!(
                 is_javascript_source(&PathBuf::from(format!("foo.{ext}"))),
                 "{ext} is JavaScript"
             );
         }
-        for ext in ["ts", "mts", "tsx"] {
+        for ext in ["ts", "mts", "cts", "tsx"] {
             assert!(
                 !is_javascript_source(&PathBuf::from(format!("foo.{ext}"))),
                 "{ext} is TypeScript"
             );
         }
         assert!(!is_javascript_source(&PathBuf::from("Makefile")));
+    }
+
+    /// `from_path` (LSP) and `classify` (scan) agree on every script extension.
+    /// CommonJS ones included.
+    #[test]
+    fn from_path_matches_classify_for_every_script_extension() {
+        for ext in ["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"] {
+            let path = PathBuf::from(format!("foo.{ext}"));
+            assert_eq!(Language::from_path(&path), Some(lang_for(ext)), "{ext}");
+        }
     }
 
     #[test]
@@ -692,6 +730,26 @@ mod tests {
             .into_iter()
             .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn the_outermost_pruned_directory_holds_the_file() {
+        let root = Path::new("/r");
+        let file = Path::new("/r/third_party/x/node_modules/y.ts");
+        assert_eq!(
+            pruned_ancestor(root, file),
+            Some(PathBuf::from("/r/third_party"))
+        );
+        let hidden = Path::new("/r/src/.cache/y.ts");
+        assert_eq!(
+            pruned_ancestor(root, hidden),
+            Some(PathBuf::from("/r/src/.cache"))
+        );
+        assert_eq!(
+            pruned_ancestor(root, Path::new("/r/.storybook/main.ts")),
+            None
+        );
+        assert_eq!(pruned_ancestor(root, Path::new("/r/src/a.ts")), None);
     }
 
     #[test]

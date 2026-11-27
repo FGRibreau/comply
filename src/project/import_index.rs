@@ -5772,10 +5772,42 @@ fn extract_rust(
         "use_declaration" => extract_rust_use(node, source, &mut exports, &mut imports),
         "macro_invocation" => {
             declares_opaque_mods |= macro_may_declare_mods(node, source);
+            // `include!` compiles its file wherever the call stands.
+            if let Some(path) = included_path(node, source) {
+                let name = format!("include!(\"{path}\")");
+                mod_decls.push(ModDecl {
+                    name,
+                    path: Some(path),
+                });
+            }
         }
         _ => {}
     });
     (exports, imports, mod_decls, declares_opaque_mods)
+}
+
+/// The file an `include!("p")` call loads as code.
+/// A path a macro builds is not read.
+fn included_path(call: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let name = call.child_by_field_name("macro")?.utf8_text(source).ok()?;
+    if name.rsplit("::").next() != Some("include") {
+        return None;
+    }
+    let mut cursor = call.walk();
+    let arguments = call
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "token_tree")?;
+    let mut cursor = arguments.walk();
+    let mut tokens = arguments.named_children(&mut cursor);
+    let literal = tokens
+        .next()
+        .filter(|token| token.kind() == "string_literal")?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    let text = literal.utf8_text(source).ok()?;
+    let path = text.strip_prefix('"')?.strip_suffix('"')?;
+    (!path.contains('\\')).then(|| path.to_owned())
 }
 
 /// True for an item-level `include!`, or an item-level macro (`cfg_if!`, …)
@@ -5814,7 +5846,7 @@ fn text_declares_mod(text: &str) -> bool {
     })
 }
 
-/// A file-backed `mod foo;` declaration.
+/// A file-backed `mod foo;` declaration, or an `include!` of code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModDecl {
     name: String,
