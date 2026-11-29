@@ -631,9 +631,10 @@ pub fn is_top_level_resources_dir_path(path: &Path, project_root: &Path) -> bool
 /// directory, or a root-level `build`/`bundle` script (e.g. `build.ts`,
 /// `bundle.mjs`) sitting directly in `project_root`. Both run at dev/CI time
 /// and are not part of the shipped bundle, so importing a devDependency from
-/// them is correct.
-pub fn is_build_script_path(path: &Path, project_root: &Path) -> bool {
-    has_path_segment(path, &["scripts", "config"]) || is_root_level_build_script(path, project_root)
+/// them is correct. Dir names count below `scan_root` only.
+pub fn is_build_script_path(path: &Path, project_root: &Path, scan_root: Option<&Path>) -> bool {
+    has_path_segment(&relative_to_root(path, scan_root), &["scripts", "config"])
+        || is_root_level_build_script(path, project_root)
 }
 
 /// True when `path` is a `build`/`bundle` script (stem `build` or `bundle`
@@ -2181,17 +2182,49 @@ mod aux_path_tests {
     #[test]
     fn build_script_and_sample_dir_segments() {
         let root = PathBuf::from("/repo");
-        assert!(is_build_script_path(&root.join("scripts/gen.ts"), &root));
-        assert!(is_build_script_path(&root.join("config/helpers.ts"), &root));
+        assert!(is_build_script_path(
+            &root.join("scripts/gen.ts"),
+            &root,
+            Some(&root)
+        ));
+        assert!(is_build_script_path(
+            &root.join("config/helpers.ts"),
+            &root,
+            Some(&root)
+        ));
         assert!(!is_build_script_path(
             &root.join("src/appconfig/index.ts"),
-            &root
+            &root,
+            Some(&root)
         ));
         // Root-level build/bundle scripts are tooling, exempt at the root only.
-        assert!(is_build_script_path(&root.join("build.ts"), &root));
-        assert!(is_build_script_path(&root.join("bundle.mjs"), &root));
-        assert!(!is_build_script_path(&root.join("src/build.ts"), &root));
-        assert!(!is_build_script_path(&root.join("app.ts"), &root));
+        assert!(is_build_script_path(
+            &root.join("build.ts"),
+            &root,
+            Some(&root)
+        ));
+        assert!(is_build_script_path(
+            &root.join("bundle.mjs"),
+            &root,
+            Some(&root)
+        ));
+        assert!(!is_build_script_path(
+            &root.join("src/build.ts"),
+            &root,
+            Some(&root)
+        ));
+        assert!(!is_build_script_path(
+            &root.join("app.ts"),
+            &root,
+            Some(&root)
+        ));
+        // No build script from a `scripts/` dir above the root.
+        let trap = PathBuf::from("/w/scripts/depot");
+        assert!(!is_build_script_path(
+            &trap.join("src/app.ts"),
+            &trap,
+            Some(&trap)
+        ));
         assert!(is_sample_dir_path(&PathBuf::from("samples-dev/x.ts")));
         assert!(is_sample_dir_path(&PathBuf::from("examples/app.ts")));
         // Issue #1563: component-library demo/example directories.

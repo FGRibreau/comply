@@ -153,7 +153,7 @@ impl Language {
         }
         // Files with no extension (e.g. `Dockerfile`, `Dockerfile.prod`) must be
         // checked by name BEFORE the extension-based early-return below.
-        if name == "Dockerfile" || name.starts_with("Dockerfile.") {
+        if is_dockerfile_name(name) {
             return Some(Language::Dockerfile);
         }
         let ext = path.extension()?.to_str()?;
@@ -185,7 +185,7 @@ impl Language {
             || path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "Dockerfile" || n.starts_with("Dockerfile."))
+                .is_some_and(is_dockerfile_name)
         {
             Some(Language::Dockerfile)
         } else {
@@ -404,13 +404,19 @@ fn walk_directory(path: &Path) -> Result<Vec<SourceFile>> {
     // never lints, so they only exclude files in the TypeScript family — never
     // Rust or any other language. Built once, matched per file below.
     let eslint_ignore_files = crate::project::eslint_ignore::load_ignore_files(path);
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let root = crate::project::project_root_above(dir);
     let mut files = Vec::new();
     for entry in project_walker(path) {
         let entry = entry.context("failed to read directory entry")?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if let Some(sf) = classify(entry.path()) {
+        if let Some(sf) = classify(entry.path(), Some(&root)) {
             if sf.language.is_typescript_family()
                 && let Some(gi) = &eslint_ignore_files
                 && gi.matched_path_or_any_parents(&sf.path, false).is_ignore()
@@ -494,12 +500,30 @@ fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
     Ok(text
         .lines()
         .filter(|l| !l.is_empty())
-        .filter_map(|l| classify(Path::new(l)))
+        .filter_map(|l| classify(Path::new(l), None))
         .collect())
 }
 
+/// Each extension list, with the language it selects.
+const LANGUAGE_BY_EXTENSION: &[(&[&str], Language)] = &[
+    (TS_EXTENSIONS, Language::TypeScript),
+    (TSX_EXTENSIONS, Language::Tsx),
+    (JS_EXTENSIONS, Language::JavaScript),
+    (RUST_EXTENSIONS, Language::Rust),
+    (VUE_EXTENSIONS, Language::Vue),
+    (TOML_EXTENSIONS, Language::Toml),
+    (JSON_EXTENSIONS, Language::Json),
+    (CSS_EXTENSIONS, Language::Css),
+    (YAML_EXTENSIONS, Language::Yaml),
+    (SQL_EXTENSIONS, Language::Sql),
+    (MARKDOWN_EXTENSIONS, Language::Markdown),
+    (HTML_EXTENSIONS, Language::Html),
+    (DOCKERFILE_EXTENSIONS, Language::Dockerfile),
+];
+
 /// Returns None for unsupported extensions (silently skipped).
-fn classify(path: &Path) -> Option<SourceFile> {
+/// Dirs above `root`, the project root, never name a language.
+fn classify(path: &Path, root: Option<&Path>) -> Option<SourceFile> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_declaration_file = [".d.ts", ".d.mts", ".d.cts", ".d.tsx"]
         .iter()
@@ -507,53 +531,14 @@ fn classify(path: &Path) -> Option<SourceFile> {
     if is_declaration_file {
         return None;
     }
-    let is_nginx_name = name == "nginx.conf" || name.ends_with(".nginx");
-    let is_conf = name.ends_with(".conf") || name.ends_with(".conf.template");
-    let is_conf_under_nginx_dir = is_conf
-        && path
-            .parent()
-            .is_some_and(|dir| dir.components().any(|c| c.as_os_str() == "nginx"));
-    if is_nginx_name || is_conf_under_nginx_dir {
-        return Some(SourceFile {
-            path: path.to_path_buf(),
-            language: Language::Nginx,
-        });
-    }
-    let language = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if TS_EXTENSIONS.contains(&ext) {
-            Language::TypeScript
-        } else if TSX_EXTENSIONS.contains(&ext) {
-            Language::Tsx
-        } else if JS_EXTENSIONS.contains(&ext) {
-            Language::JavaScript
-        } else if RUST_EXTENSIONS.contains(&ext) {
-            Language::Rust
-        } else if VUE_EXTENSIONS.contains(&ext) {
-            Language::Vue
-        } else if TOML_EXTENSIONS.contains(&ext) {
-            Language::Toml
-        } else if JSON_EXTENSIONS.contains(&ext) {
-            Language::Json
-        } else if CSS_EXTENSIONS.contains(&ext) {
-            Language::Css
-        } else if YAML_EXTENSIONS.contains(&ext) {
-            Language::Yaml
-        } else if SQL_EXTENSIONS.contains(&ext) {
-            Language::Sql
-        } else if MARKDOWN_EXTENSIONS.contains(&ext) {
-            Language::Markdown
-        } else if HTML_EXTENSIONS.contains(&ext) {
-            Language::Html
-        } else if DOCKERFILE_EXTENSIONS.contains(&ext) {
-            Language::Dockerfile
-        } else {
-            return None;
-        }
-    } else if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "Dockerfile" || n.starts_with("Dockerfile."))
-    {
+    let language = if is_nginx_file(path, name, root) {
+        Language::Nginx
+    } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let (_, language) = LANGUAGE_BY_EXTENSION
+            .iter()
+            .find(|(exts, _)| exts.contains(&ext))?;
+        *language
+    } else if is_dockerfile_name(name) {
         Language::Dockerfile
     } else {
         return None;
@@ -564,12 +549,30 @@ fn classify(path: &Path) -> Option<SourceFile> {
     })
 }
 
+/// `Dockerfile` or a `Dockerfile.<variant>` name.
+fn is_dockerfile_name(name: &str) -> bool {
+    name == "Dockerfile" || name.starts_with("Dockerfile.")
+}
+
+/// `nginx.conf`, `*.nginx`, or a `.conf` file under an `nginx/` dir.
+/// Only dirs below `root` count.
+fn is_nginx_file(path: &Path, name: &str, root: Option<&Path>) -> bool {
+    if name == "nginx.conf" || name.ends_with(".nginx") {
+        return true;
+    }
+    let is_conf = name.ends_with(".conf") || name.ends_with(".conf.template");
+    is_conf
+        && crate::rules::path_utils::relative_to_root(path, root)
+            .parent()
+            .is_some_and(|dir| dir.components().any(|c| c.as_os_str() == "nginx"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn lang_for(ext: &str) -> Language {
-        classify(&PathBuf::from(format!("foo.{ext}")))
+        classify(&PathBuf::from(format!("foo.{ext}")), None)
             .unwrap()
             .language
     }
@@ -608,9 +611,9 @@ mod tests {
     #[test]
     fn classify_skips_unsupported_or_extensionless() {
         for ext in ["txt", "py"] {
-            assert!(classify(&PathBuf::from(format!("foo.{ext}"))).is_none());
+            assert!(classify(&PathBuf::from(format!("foo.{ext}")), None).is_none());
         }
-        assert!(classify(&PathBuf::from("Makefile")).is_none());
+        assert!(classify(&PathBuf::from("Makefile"), None).is_none());
     }
 
     #[test]
@@ -621,12 +624,21 @@ mod tests {
             "nginx/default.conf.template",
             "site.nginx",
         ] {
-            let file = classify(&PathBuf::from(path)).unwrap();
+            let file = classify(&PathBuf::from(path), None).unwrap();
             assert_eq!(file.language, Language::Nginx, "{path}");
         }
         for path in ["etc/app.conf", "foo.conf.template"] {
-            assert!(classify(&PathBuf::from(path)).is_none(), "{path}");
+            assert!(classify(&PathBuf::from(path), None).is_none(), "{path}");
         }
+    }
+
+    // A `nginx/` dir above the project root names no language.
+    #[test]
+    fn classify_reads_nginx_dirs_below_the_root_only() {
+        let root = Path::new("/w/nginx/depot");
+        assert!(classify(&root.join("app.conf"), Some(root)).is_none());
+        let file = classify(&root.join("nginx/site.conf"), Some(root)).unwrap();
+        assert_eq!(file.language, Language::Nginx);
     }
 
     #[test]
@@ -697,7 +709,7 @@ mod tests {
             "app/kept.ts",
             "app/keep/deep.ts",
         ]
-        .map(|path| classify(Path::new(path)).unwrap());
+        .map(|path| classify(Path::new(path), None).unwrap());
 
         let kept: Vec<_> = drop_complyignored(listed.into(), &top, &top)
             .into_iter()
@@ -713,7 +725,7 @@ mod tests {
         let top = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(top.join("app/vendored")).unwrap();
         std::fs::write(top.join(".complyignore"), "app/vendored/\n").unwrap();
-        let listed = ["vendored/a.js", "b.js"].map(|path| classify(Path::new(path)).unwrap());
+        let listed = ["vendored/a.js", "b.js"].map(|path| classify(Path::new(path), None).unwrap());
 
         let kept: Vec<_> = drop_complyignored(listed.into(), &top.join("app"), &top)
             .into_iter()

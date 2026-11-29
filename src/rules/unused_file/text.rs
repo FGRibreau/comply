@@ -113,9 +113,10 @@ fn detect_entry_points<'a>(
     index
         .indexed_paths()
         .filter(|p| {
+            let rel = relative_to_root(p, canon_root);
             is_entry_point(p, project, canon_root, canon_workspace_roots)
-                || is_test_file(&relative_to_root(p, canon_root))
-                || is_typeorm_glob_loaded_file(p)
+                || is_test_file(&rel)
+                || is_typeorm_glob_loaded_file(p, &rel)
                 || is_gecko_dynamic_loaded_file(p, &gecko_loaded_module_names)
                 || project.entrypoints_contains(p)
                 // The allocation-free fast path for a target that names an
@@ -256,11 +257,12 @@ fn is_gecko_dynamic_loaded_file(
 /// filename) bounds the source reads to DB-shaped files. An ordinary module
 /// merely sitting under such a directory, with none of the markers, is not
 /// recognised and stays flaggable.
-fn is_typeorm_glob_loaded_file(path: &Path) -> bool {
+/// The dir-name check reads `rel`: `path` below the scan root.
+fn is_typeorm_glob_loaded_file(path: &Path, rel: &Path) -> bool {
     if !matches!(Language::from_path(path), Some(Language::TypeScript | Language::Tsx)) {
         return false;
     }
-    if !has_typeorm_artifact_path_shape(path) {
+    if !has_typeorm_artifact_path_shape(rel) {
         return false;
     }
     let Ok(source) = std::fs::read_to_string(path) else {
@@ -2332,6 +2334,26 @@ mod tests {
     // signal, not the directory name alone. An ordinary orphaned source file under
     // an `entity/` directory that carries no `@Entity`/`@EventSubscriber`/
     // `MigrationInterface` signal is still a true positive.
+    // No glob-loaded file from an `entities/` dir above the root.
+    #[test]
+    fn still_flags_a_decorated_orphan_under_an_entities_parent() {
+        for parent in ["work", "entities"] {
+            let manifest = format!("{parent}/depot/package.json");
+            let entry = format!("{parent}/depot/src/index.ts");
+            let orphan = format!("{parent}/depot/src/models/User.ts");
+            let files: Vec<(&str, &str)> = vec![
+                (manifest.as_str(), r#"{"name":"app"}"#),
+                (entry.as_str(), "export const app = 1;\n"),
+                (
+                    orphan.as_str(),
+                    "import { Entity } from 'typeorm';\n@Entity()\nexport class User {}\n",
+                ),
+            ];
+            let (_dir, diags) = run_on_project(&files);
+            assert_eq!(diags.len(), 1, "{parent}: {diags:?}");
+        }
+    }
+
     #[test]
     fn orphan_in_entity_dir_without_typeorm_signal_still_flagged() {
         let files: Vec<(&str, &str)> = vec![

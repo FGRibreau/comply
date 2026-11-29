@@ -105,7 +105,11 @@ impl OxcCheck for Check {
             .nearest_package_json_dir(ctx.path)
             .unwrap_or_default();
         if ctx.file.path_segments.in_aux_dir
-            || crate::rules::path_utils::is_build_script_path(ctx.path, &project_root)
+            || crate::rules::path_utils::is_build_script_path(
+                ctx.path,
+                &project_root,
+                ctx.project.project_root.as_deref(),
+            )
             || crate::rules::path_utils::is_sample_dir_path(&ctx.match_path())
             || crate::rules::path_utils::is_top_level_resources_dir_path(ctx.path, &project_root)
         {

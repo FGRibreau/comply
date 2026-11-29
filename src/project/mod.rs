@@ -5918,7 +5918,8 @@ impl ProjectCtx {
     /// and `panic!` are the deliberate crash-signaling idioms, so the
     /// discard/panic rules exempt these files across all standard fuzz layouts.
     pub fn in_fuzz_crate(&self, path: &Path) -> bool {
-        crate::rules::path_utils::is_fuzz_targets_path(path)
+        let rel = crate::rules::path_utils::relative_to_root(path, self.project_root.as_deref());
+        crate::rules::path_utils::is_fuzz_targets_path(&rel)
             || self
                 .nearest_cargo_manifest(path)
                 .is_some_and(|m| m.is_fuzz_crate())
@@ -7186,14 +7187,15 @@ fn nearest_parsed_at<T>(
 }
 
 pub(crate) fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
-    let start = common_ancestor(files)?;
-    if let Some(dir) = walk_up_finding(&start, "package.json") {
-        return Some(dir);
-    }
-    if let Some(dir) = walk_up_finding(&start, ".git") {
-        return Some(dir);
-    }
-    Some(start)
+    common_ancestor(files).map(|start| project_root_above(&start))
+}
+
+/// The nearest dir at or above `start` holding a `package.json`.
+/// Else the nearest holding a `.git`, else `start` itself.
+pub(crate) fn project_root_above(start: &Path) -> PathBuf {
+    walk_up_finding(start, "package.json")
+        .or_else(|| walk_up_finding(start, ".git"))
+        .unwrap_or_else(|| start.to_path_buf())
 }
 
 fn common_ancestor(files: &[&SourceFile]) -> Option<PathBuf> {
@@ -7904,6 +7906,16 @@ pub(crate) fn load_with_files(files: &[(&str, &str)]) -> (tempfile::TempDir, Pro
 
 #[cfg(test)]
 mod tests {
+    // No fuzz harness from a `fuzz_targets/` dir above the root.
+    #[test]
+    fn in_fuzz_crate_reads_dirs_below_the_root() {
+        let mut project = super::ProjectCtx::empty();
+        let root = std::path::Path::new("/w/fuzz_targets/depot");
+        project.project_root = Some(root.to_path_buf());
+        assert!(!project.in_fuzz_crate(&root.join("src/lib.rs")));
+        assert!(project.in_fuzz_crate(&root.join("fuzz/fuzz_targets/parse.rs")));
+    }
+
     use super::*;
     use tempfile::TempDir;
 

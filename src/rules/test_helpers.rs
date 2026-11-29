@@ -45,10 +45,11 @@ fn assert_same_findings_under_a_trap_root(
     project: &ProjectCtx,
     run: &dyn Fn(&Path, &ProjectCtx) -> Vec<Diagnostic>,
 ) {
-    // Absolute paths and custom projects set their own root.
-    if path.is_absolute() || !std::ptr::eq(project, crate::project::default_static_project_ctx()) {
+    // Custom projects set their own root.
+    if !std::ptr::eq(project, crate::project::default_static_project_ctx()) {
         return;
     }
+    let path = path.strip_prefix("/").unwrap_or(path);
     static NEUTRAL: std::sync::OnceLock<ProjectCtx> = std::sync::OnceLock::new();
     static TRAP: std::sync::OnceLock<ProjectCtx> = std::sync::OnceLock::new();
     let rooted = |root: &str| {

@@ -33,7 +33,7 @@ use rustc_hash::FxHashSet;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::path_utils::is_config_file;
+use crate::rules::path_utils::{is_config_file, relative_to_root};
 
 const RULE_ID: &str = "unused-dependency";
 
@@ -86,7 +86,8 @@ impl TextCheck for Check {
             .unwrap_or_else(|| ctx.path.to_path_buf());
         let mut diagnostics = Vec::new();
         let extra_tooling: FxHashSet<&str> = ctx.project.framework_tooling_deps().collect();
-        let config_refs = config_string_refs(index.indexed_paths());
+        let root = ctx.project.project_root.as_deref();
+        let config_refs = config_string_refs(index.indexed_paths(), root);
         let dts_refs = ctx
             .project
             .project_root
@@ -171,9 +172,13 @@ fn dts_dependency_refs(root: &std::path::Path) -> FxHashSet<String> {
 /// preset references match the declared dependency. Scoped to config files and
 /// to package-name-shaped strings so a genuinely unused dependency — named in
 /// no config and imported nowhere — is still flagged.
-fn config_string_refs<'a>(indexed: impl Iterator<Item = &'a std::path::Path>) -> FxHashSet<String> {
+/// Dir names count below `root`, the scan root.
+fn config_string_refs<'a>(
+    indexed: impl Iterator<Item = &'a std::path::Path>,
+    root: Option<&std::path::Path>,
+) -> FxHashSet<String> {
     let mut refs = FxHashSet::default();
-    for path in indexed.filter(|p| is_config_file(p)) {
+    for path in indexed.filter(|p| is_config_file(&relative_to_root(p, root))) {
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
@@ -307,6 +312,24 @@ mod tests {
             "message should name the unused dep, got: {}",
             diags[0].message
         );
+    }
+
+    // No config file from a `docs/` dir above the root.
+    #[test]
+    fn still_flags_a_dep_named_in_src_config_under_a_docs_parent() {
+        let pkg = r#"{"name": "demo", "dependencies": { "lodash": "^4.0.0" }}"#;
+        for parent in ["work", "docs"] {
+            let manifest = format!("{parent}/depot/package.json");
+            let entry = format!("{parent}/depot/a.ts");
+            let config = format!("{parent}/depot/src/config.ts");
+            let files: Vec<(&str, &str)> = vec![
+                (manifest.as_str(), pkg),
+                (entry.as_str(), "export const x = 1;"),
+                (config.as_str(), "export default { plugin: 'lodash' };"),
+            ];
+            let (_dir, diags) = run_on_project(&files, pkg, &entry);
+            assert_eq!(diags.len(), 1, "{parent}: {diags:?}");
+        }
     }
 
     #[test]

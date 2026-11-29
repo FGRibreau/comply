@@ -43,7 +43,7 @@ impl OxcCheck for Check {
         if !ctx.project.has_framework("elysia") {
             return;
         }
-        if !is_cloudflare_context(ctx.source, ctx.path) {
+        if !is_cloudflare_context(ctx.source, &ctx.match_path()) {
             return;
         }
 
@@ -86,6 +86,22 @@ mod tests {
 
     fn run_on(source: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule_with_ctx(&Check, source, "t.ts", &crate::project::ProjectCtx::for_test_with_framework("elysia"), crate::rules::file_ctx::default_static_file_ctx())
+    }
+
+    fn run_under(root: &str, rel: &str) -> Vec<Diagnostic> {
+        let mut project = crate::project::ProjectCtx::for_test_with_framework("elysia");
+        project.project_root = Some(std::path::PathBuf::from(root));
+        let path = format!("{root}/{rel}");
+        let src = "import { Elysia } from 'elysia';\nconst secret = process.env.SECRET;";
+        let file = crate::rules::file_ctx::default_static_file_ctx();
+        crate::rules::test_helpers::run_rule_with_ctx(&Check, src, &path, &project, file)
+    }
+
+    // No Cloudflare context from a `workers/` dir above the root.
+    #[test]
+    fn reads_the_workers_dir_below_the_root_only() {
+        assert!(run_under("/w/workers/depot", "src/app.ts").is_empty());
+        assert!(!run_under("/w/depot", "workers/app.ts").is_empty());
     }
 
     #[test]
