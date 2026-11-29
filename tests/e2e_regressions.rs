@@ -708,10 +708,11 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
 
 #[test]
 fn full_and_staged_scans_agree_on_root_level_dirs() {
-    // `comply .` lists `./test/x` while `--staged` lists `test/x`.
-    // Directory predicates must reach one verdict for both spellings.
+    // `comply .` lists `./test/x`, `--staged` lists `test/x`.
+    // `comply <dir>` lists `<dir>/test/x`, here under `app/test/`.
+    // Directory predicates must reach one verdict for each spelling.
     let dir = TempDir::new().unwrap();
-    let root = dir.path();
+    let root = &dir.path().join("app/test/depot");
     let files = [
         (
             "package.json",
@@ -801,10 +802,11 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         "drizzle-no-drizzle-kit-in-runtime",
         "drizzle-serverless-pool-max-one",
         "no-magic-numbers",
+        "unused-file",
     ];
-    let findings = |scope: &str| -> std::collections::BTreeSet<String> {
+    let findings = |cwd: &std::path::Path, scope: &str| -> std::collections::BTreeSet<String> {
         let out = common::comply()
-            .current_dir(root)
+            .current_dir(cwd)
             .args([scope, "--json"])
             .output()
             .unwrap();
@@ -813,18 +815,21 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
             .filter(|f| rules.contains(&f["ruleId"].as_str().unwrap()))
             .map(|f| {
                 let path = f["path"].as_str().unwrap();
+                let path = path.rsplit_once("/depot/").map_or(path, |(_, rel)| rel);
                 let path = path.strip_prefix("./").unwrap_or(path);
                 format!("{path}:{} {}", f["line"], f["ruleId"].as_str().unwrap())
             })
             .collect()
     };
-    let full = findings(".");
-    assert!(
-        full.iter()
-            .any(|f| f.ends_with("playwright-no-wait-for-timeout")),
-        "{full:?}"
-    );
-    assert_eq!(full, findings("--staged"));
+    let full = findings(root, ".");
+    for sentinel in ["playwright-no-wait-for-timeout", "unused-file"] {
+        assert!(full.iter().any(|f| f.ends_with(sentinel)), "{full:?}");
+    }
+    assert_eq!(findings(root, "--staged"), full, "--staged");
+    let relative = findings(dir.path(), "app/test/depot");
+    assert_eq!(relative, full, "comply app/test/depot");
+    let absolute = findings(dir.path(), root.to_str().unwrap());
+    assert_eq!(absolute, full, "comply <absolute path>");
 }
 
 /// A one-crate workspace holding `files` (path, content).
