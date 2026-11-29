@@ -2193,6 +2193,7 @@ fn an_unread_file_under_a_pruned_directory_is_refused() {
 }
 
 // Past the line cap, a file is refused.
+// The other files' findings still print.
 #[test]
 fn a_file_past_the_line_cap_is_refused() {
     const CAP: usize = 30_000;
@@ -2201,9 +2202,12 @@ fn a_file_past_the_line_cap_is_refused() {
     git(root, &["init", "-q"]);
     let source = format!("{SELECT_STAR}{}", "\n".repeat(CAP));
     fs::write(root.join("q.sql"), source).expect("write");
+    fs::write(root.join("p.sql"), SELECT_STAR).expect("write");
     git(root, &["add", "-A"]);
     let (code, stdout, stderr) = comply_staged(root);
     assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(stdout.contains("p.sql:1:"), "{stdout}{stderr}");
+    assert!(!stdout.contains("all clear"), "{stdout}");
     let lines = CAP.saturating_add(1);
     let named = format!("q.sql: {lines} lines, over the {CAP}-line cap");
     assert!(stderr.contains(&named), "{stderr}");
@@ -2212,6 +2216,7 @@ fn a_file_past_the_line_cap_is_refused() {
         .arg(".")
         .assert()
         .code(2)
+        .stdout(predicate::str::contains("p.sql:1:"))
         .stderr(predicate::str::contains(named));
 }
 

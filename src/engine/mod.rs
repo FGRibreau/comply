@@ -3,7 +3,7 @@
 //! How it works:
 //! 1. Collect all registered rules from `rules::all_rule_defs()`.
 //! 2. For each file, read its contents once via `lint_one_file`. A file that
-//!    is not UTF-8 stops the run. A skipped one would hide findings.
+//!    is not UTF-8 refuses the run. Other files still report.
 //! 3. Pick the backends whose `Language` matches this file.
 //! 4. If any TreeSitter backend is applicable, parse with the right grammar
 //!    once (LANGUAGE_TYPESCRIPT for .ts/.js, LANGUAGE_TSX for .tsx/.jsx).
@@ -20,13 +20,11 @@ use prefilter::{PrefilterFinders, build_finders, source_matches_prefilter};
 use walk::{run_legacy_checks, run_multiplexed_walk};
 
 use anyhow::Result;
-use rayon::iter::Either;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tree_sitter::Parser;
 
@@ -219,6 +217,31 @@ pub fn lint_files_with_project(
     project: &Arc<ProjectCtx>,
     rule_filter: Option<&[String]>,
 ) -> Result<Vec<Diagnostic>> {
+    // A budget past the clock's range ends at once.
+    let deadline = (files.len() > LARGE_PROJECT_FILE_COUNT).then(|| {
+        let start = Instant::now();
+        start
+            .checked_add(ENGINE_LARGE_PROJECT_BUDGET)
+            .unwrap_or(start)
+    });
+    Ok(lint_files_until(
+        files,
+        config,
+        project,
+        rule_filter,
+        deadline,
+    ))
+}
+
+/// Lints `files`; past `deadline`, each file is left unanalyzed.
+/// The project names each unanalyzed file.
+fn lint_files_until(
+    files: &[&SourceFile],
+    config: &Config,
+    project: &ProjectCtx,
+    rule_filter: Option<&[String]>,
+    deadline: Option<Instant>,
+) -> Vec<Diagnostic> {
     let mut rule_defs = rules::all_rule_defs();
     if let Some(filter) = rule_filter {
         rule_defs.retain(|r| filter.iter().any(|id| id == r.meta.id));
@@ -236,40 +259,28 @@ pub fn lint_files_with_project(
         .map(|lang| (lang, LangDispatch::build(&rule_defs, lang, project, config)))
         .collect();
 
-    let deadline = (files.len() > LARGE_PROJECT_FILE_COUNT)
-        .then(|| Instant::now() + ENGINE_LARGE_PROJECT_BUDGET);
-    let timed_out = AtomicBool::new(false);
-    let (unread, linted): (Vec<anyhow::Error>, Vec<Vec<Diagnostic>>) = files
+    let linted: Vec<Vec<Diagnostic>> = files
         .par_iter()
         .map_init(WorkerState::new, |worker, file| {
             if let Some(deadline) = deadline
                 && Instant::now() > deadline
             {
-                timed_out.store(true, Ordering::Relaxed);
-                project.note_unlinted(&file.path, "past the engine time budget");
-                return Ok(Vec::new());
+                let why = "past the engine time budget".to_owned();
+                project.note_unanalyzed(&file.path, why);
+                return Vec::new();
             }
             let Some(ld) = lang_dispatches.get(&file.language) else {
-                return Ok(Vec::new());
+                return Vec::new();
             };
             lint_one_file_with_dispatch(file, ld, worker, config, project)
         })
-        .partition_map(Either::from);
-    ensure_all_read(&unread)?;
+        .collect();
     let mut diagnostics: Vec<Diagnostic> = linted.into_iter().flatten().collect();
-
-    if timed_out.load(Ordering::Relaxed) {
-        eprintln!(
-            "comply: engine budget reached after {}s on {} file(s); continuing with partial results",
-            ENGINE_LARGE_PROJECT_BUDGET.as_secs(),
-            files.len()
-        );
-    }
 
     diagnostics.retain(|d| !is_self_reference(d));
     dedup_mutation_family(&mut diagnostics);
 
-    Ok(diagnostics)
+    diagnostics
 }
 
 /// Lint in-memory text against every registered rule for `language`.
@@ -416,10 +427,7 @@ fn dispatch_with_lang(
     // Past the cap, a file is refused, not passed.
     let line_count = source.lines().count();
     if line_count > ENGINE_MAX_FILE_LINES {
-        anyhow::bail!(
-            "{}: {line_count} lines, over the {ENGINE_MAX_FILE_LINES}-line cap",
-            path.display()
-        );
+        anyhow::bail!("{line_count} lines, over the {ENGINE_MAX_FILE_LINES}-line cap");
     }
 
     // Fresh per-file memos (source_contains hits, line-start index) before any
@@ -526,15 +534,21 @@ fn dispatch_with_lang(
         // only appended to at the very end of `run_oxc_checks`, so a panic
         // leaves it untouched — `AssertUnwindSafe` is sound here.
         let oxc_ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Test-only seam: a panic inside the oxc net.
+            #[cfg(test)]
+            if path
+                .file_name()
+                .is_some_and(|n| n == "comply_oxc_panic_probe.ts")
+            {
+                panic!("injected oxc parser panic (test seam)");
+            }
             crate::oxc_helpers::with_oxc_parse(source, path, |semantic| {
                 run_oxc_checks(ld, semantic, &ctx, &oxc_pre, worker, &mut diagnostics);
             });
         }));
+        // A partial analysis refuses the run once findings print.
         if oxc_ran.is_err() {
-            eprintln!(
-                "comply: skipping oxc rules for {} (parser panicked); other rules still applied",
-                path.display()
-            );
+            project.note_unanalyzed(path, "parser panic".to_owned());
         }
     }
 
@@ -548,22 +562,26 @@ fn dispatch_with_lang(
     Ok(diagnostics)
 }
 
-/// Cap on the unread files one refusal names.
-const UNREAD_FILES_NAMED: usize = 20;
+/// Cap on the unanalyzed files one refusal names.
+const UNANALYZED_FILES_NAMED: usize = 20;
 
 /// Refuses a run that left a linted file unanalyzed.
-fn ensure_all_read(unread: &[anyhow::Error]) -> Result<()> {
-    if unread.is_empty() {
+pub(crate) fn ensure_all_analyzed(unanalyzed: &[(std::path::PathBuf, String)]) -> Result<()> {
+    if unanalyzed.is_empty() {
         return Ok(());
     }
-    let named = unread.iter().take(UNREAD_FILES_NAMED);
-    let named: Vec<String> = named.map(|failure| format!("{failure:#}")).collect();
+    let named = unanalyzed.iter().take(UNANALYZED_FILES_NAMED);
+    let named: Vec<String> = named
+        .map(|(path, why)| format!("{}: {why}", path.display()))
+        .collect();
     Err(ToolchainError::Unusable {
         what: format!(
             "{} file(s) could not be linted.\n{}\n\
              Save each unreadable file as UTF-8, split each file past the line cap, \
-             or list it in `.complyignore`",
-            unread.len(),
+             or list it in `.complyignore`.\n\
+             Past the time budget, lint fewer files at once.\n\
+             Report each panic at https://github.com/rbaumier/comply/issues",
+            unanalyzed.len(),
             named.join("\n")
         ),
     }
@@ -628,7 +646,7 @@ fn lint_one_file_with_dispatch(
     worker: &mut WorkerState,
     config: &Config,
     project: &ProjectCtx,
-) -> Result<Vec<Diagnostic>> {
+) -> Vec<Diagnostic> {
     // Read into the worker's reusable String buffer instead of letting
     // `fs::read_to_string` allocate a fresh one per file. `File::read_to_string`
     // appends, so clear() first keeps capacity and just reuses the heap chunk.
@@ -636,13 +654,12 @@ fn lint_one_file_with_dispatch(
     let read =
         std::fs::File::open(&file.path).and_then(|mut f| f.read_to_string(&mut worker.source_buf));
     if let Err(failure) = read {
-        let is_hiding = hides_findings(failure.kind(), file, ld);
-        let failure = anyhow::Error::new(failure).context(file.path.display().to_string());
-        if is_hiding {
-            return Err(failure);
+        if hides_findings(failure.kind(), file, ld) {
+            project.note_unanalyzed(&file.path, failure.to_string());
+        } else {
+            eprintln!("comply: skipping {}: {failure}", file.path.display());
         }
-        eprintln!("comply: skipping {failure:#}");
-        return Ok(Vec::new());
+        return Vec::new();
     }
     // The post-filter re-reads every discovered file solely to run this same
     // substring check; record clean files now so it can skip the read for them.
@@ -650,7 +667,7 @@ fn lint_one_file_with_dispatch(
         project.note_clean_file(&file.path);
     }
     if ld.applicable.is_empty() {
-        return Ok(vec![]);
+        return vec![];
     }
     let source = std::mem::take(&mut worker.source_buf);
     // Isolate the whole per-file dispatch behind `catch_unwind`: a linter must
@@ -666,16 +683,14 @@ fn lint_one_file_with_dispatch(
         dispatch_with_lang(file, &source, ld, worker, config, project)
     }));
     worker.source_buf = source;
-    match result {
-        Ok(linted) => linted,
-        Err(_) => {
-            eprintln!(
-                "comply: skipping {} (analysis panicked); other files still analyzed",
-                file.path.display()
-            );
-            Ok(Vec::new())
-        }
-    }
+    // Each unanalyzed file refuses the run once findings print.
+    let why = match result {
+        Ok(Ok(linted)) => return linted,
+        Ok(Err(refused)) => format!("{refused:#}"),
+        Err(_) => "analysis panic".to_owned(),
+    };
+    project.note_unanalyzed(&file.path, why);
+    Vec::new()
 }
 
 /// Mutation-family rules that all flag the same `.sort()` / `.push()` /
@@ -733,6 +748,7 @@ fn is_self_reference(d: &Diagnostic) -> bool {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use crate::config::default_static_config;
     use crate::diagnostic::{Diagnostic, Severity};
@@ -1235,48 +1251,82 @@ key = "válue é 💡"
         );
     }
 
-    /// Regression for #1440: a panic while analyzing one file (e.g. the oxc
-    /// parser tripping an internal assertion) must not take down the whole run.
-    /// The other files' diagnostics must still be collected so `--json` can
-    /// serialize partial results instead of emitting zero bytes.
-    ///
-    /// `comply_panic_probe.ts` hits a `cfg(test)` panic seam in
-    /// `dispatch_with_lang`; the run must isolate it and still report the throw
-    /// in `clean.ts`.
-    #[test]
-    fn one_file_panic_does_not_lose_other_files() {
+    /// Lints TS `files` in a temp dir until `deadline`.
+    /// Returns the findings, then the refusal text.
+    fn lint_until(files: &[(&str, &str)], deadline: Option<Instant>) -> (Vec<Diagnostic>, String) {
         use crate::files::SourceFile;
 
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let panic_path = dir.path().join("comply_panic_probe.ts");
-        let normal_path = dir.path().join("clean.ts");
-        std::fs::write(&panic_path, "export const x = 1;\n").expect("write probe");
-        std::fs::write(
-            &normal_path,
-            "export function boom() { throw new Error('x'); }\n",
-        )
-        .expect("write normal");
-
-        let files = [
-            SourceFile {
-                path: panic_path,
-                language: Language::TypeScript,
-            },
-            SourceFile {
-                path: normal_path.clone(),
-                language: Language::TypeScript,
-            },
-        ];
+        let files: Vec<SourceFile> = files
+            .iter()
+            .map(|(name, source)| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, source).expect("write");
+                SourceFile {
+                    path,
+                    language: Language::TypeScript,
+                }
+            })
+            .collect();
         let refs: Vec<&SourceFile> = files.iter().collect();
-        let project = Arc::new(ProjectCtx::load(&refs, default_static_config()));
-
+        let project = ProjectCtx::load(&refs, default_static_config());
         let diagnostics =
-            super::lint_files_with_project(&refs, default_static_config(), &project, None)
-                .expect("lint must not error out when one file panics");
+            super::lint_files_until(&refs, default_static_config(), &project, None, deadline);
+        let refusal = super::ensure_all_analyzed(&project.unanalyzed_snapshot())
+            .err()
+            .map(|refusal| format!("{refusal:#}"))
+            .unwrap_or_default();
+        (diagnostics, refusal)
+    }
 
+    // #1440: one file's panic keeps the other files' findings.
+    // The run is then refused, naming that file.
+    #[test]
+    fn one_file_panic_does_not_lose_other_files() {
+        let probe = ("comply_panic_probe.ts", "export const x = 1;\n");
+        let clean = throwing_file(1);
+        let (diagnostics, refusal) = lint_until(&[probe, ("clean.ts", &clean)], None);
         assert!(
-            diagnostics.iter().any(|d| d.path.as_ref() == normal_path),
-            "the non-panicking file's diagnostics must survive a sibling's panic, got {diagnostics:?}",
+            diagnostics.iter().any(|d| d.path.ends_with("clean.ts")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            refusal.contains("comply_panic_probe.ts: analysis panic"),
+            "{refusal}"
+        );
+    }
+
+    // A panic inside the oxc net refuses the run too.
+    #[test]
+    fn an_oxc_parser_panic_refuses_the_run() {
+        let source = throwing_file(1);
+        let files = [
+            ("comply_oxc_panic_probe.ts", &*source),
+            ("clean.ts", &source),
+        ];
+        let (diagnostics, refusal) = lint_until(&files, None);
+        assert!(
+            diagnostics.iter().any(|d| d.path.ends_with("clean.ts")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            refusal.contains("comply_oxc_panic_probe.ts: parser panic"),
+            "{refusal}"
+        );
+    }
+
+    // Past the time budget, a file refuses the run.
+    #[test]
+    fn a_file_past_the_time_budget_refuses_the_run() {
+        let spent = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a past instant");
+        let source = throwing_file(1);
+        let (diagnostics, refusal) = lint_until(&[("boom.ts", &source)], Some(spent));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(
+            refusal.contains("boom.ts: past the engine time budget"),
+            "{refusal}"
         );
     }
 }

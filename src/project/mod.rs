@@ -3373,6 +3373,10 @@ pub struct ProjectCtx {
     // The run names them all; none passes for clear.
     unlinted: Mutex<std::collections::BTreeMap<PathBuf, &'static str>>,
 
+    // Files the engine could not analyze, each with why.
+    // Other files' findings print, then the run is refused.
+    unanalyzed: Mutex<std::collections::BTreeMap<PathBuf, String>>,
+
     // Prisma soft-delete models from the downward `schema.prisma` scan rooted at a
     // directory, keyed by that directory: each soft-delete model's lowercase name
     // maps to the field a query must filter on (`deletedAt` / `deletedTime` / …).
@@ -3567,6 +3571,28 @@ impl ProjectCtx {
         unlinted
             .iter()
             .map(|(path, why)| (path.clone(), *why))
+            .collect()
+    }
+
+    /// Record that the engine could not analyze `path`, and why.
+    pub fn note_unanalyzed(&self, path: &Path, why: String) {
+        let mut unanalyzed = self
+            .unanalyzed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unanalyzed.insert(path.to_path_buf(), why);
+    }
+
+    /// Each file the engine could not analyze, with why.
+    #[must_use]
+    pub fn unanalyzed_snapshot(&self) -> Vec<(PathBuf, String)> {
+        let unanalyzed = self
+            .unanalyzed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unanalyzed
+            .iter()
+            .map(|(path, why)| (path.clone(), why.clone()))
             .collect()
     }
 

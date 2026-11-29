@@ -802,7 +802,7 @@ fn lint_with_rules(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let config = Config::load_from(&config_anchor)?;
 
-    let (diagnostics, clean_files) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
+    let (diagnostics, project) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
         let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
         let mut timings = Timings::default();
         collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?
@@ -813,8 +813,10 @@ fn lint_with_rules(
             engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
         diags.extend(run_cross_file_rules(filter, &all_refs, &config));
         report_unlinted(&project);
-        (diags, project.clean_files_snapshot())
+        (diags, project)
     };
+    let clean_files = project.clean_files_snapshot();
+    let unanalyzed = project.unanalyzed_snapshot();
 
     // The full-pipeline branch emits every rule; narrow to what was requested.
     let requested: Vec<Diagnostic> = diagnostics
@@ -830,8 +832,9 @@ fn lint_with_rules(
     if should_emit_json {
         report_diagnostics_json(&after_suppressions)?;
     } else {
-        report_diagnostics(&after_suppressions);
+        report_diagnostics(&after_suppressions, &unanalyzed);
     }
+    engine::ensure_all_analyzed(&unanalyzed)?;
     Ok(has_violations)
 }
 
@@ -883,13 +886,15 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
 
-    let (diagnostics, clean_files) = collect_all_diagnostics(
+    let (diagnostics, project) = collect_all_diagnostics(
         &discovered,
         &config,
         &mut timings,
         type_aware_rules_active(&discovered, &config),
         cli.is_partial_scan(),
     )?;
+    let clean_files = project.clean_files_snapshot();
+    let unanalyzed = project.unanalyzed_snapshot();
 
     let t_post = Instant::now();
     let after_overrides = apply_config_filters(diagnostics, &config);
@@ -949,16 +954,17 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             };
             tui::run(after_suppressions, sources, display_root, config.theme())?;
         } else {
-            println!("comply: all clear");
+            report_diagnostics(&after_suppressions, &unanalyzed);
         }
     } else if cli.should_emit_json {
         report_diagnostics_json(&after_suppressions)?;
     } else {
-        report_diagnostics(&after_suppressions);
+        report_diagnostics(&after_suppressions, &unanalyzed);
     }
     if cli.timings {
         print_timings(&timings);
     }
+    engine::ensure_all_analyzed(&unanalyzed)?;
     Ok(has_violations)
 }
 
@@ -1133,13 +1139,14 @@ fn type_programs(
 }
 
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
+/// The project also returned holds the run's notes.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
     config: &Config,
     timings: &mut Timings,
     type_aware: bool,
     is_partial: bool,
-) -> Result<(Vec<Diagnostic>, FxHashSet<std::path::PathBuf>)> {
+) -> Result<(Vec<Diagnostic>, std::sync::Arc<crate::project::ProjectCtx>)> {
     let by_lang = partition_by_language(discovered);
     let mut diagnostics = Vec::with_capacity(discovered.len());
 
@@ -1316,8 +1323,7 @@ fn collect_all_diagnostics(
     diagnostics.retain(|d| !is_exempt_barrel_entry_point(d, &project));
 
     report_unlinted(&project);
-    let clean_files = project.clean_files_snapshot();
-    Ok((diagnostics, clean_files))
+    Ok((diagnostics, project))
 }
 
 /// Names each file the engine held back, grouped by why.
@@ -1566,8 +1572,12 @@ fn lint_typescript(
 /// humans get code context and remediation inline. Piped or redirected
 /// stdout (CI, grep, editors parsing output) keeps the ESLint-like form so
 /// existing pipelines continue to work untouched.
-fn report_diagnostics(diagnostics: &[Diagnostic]) {
+fn report_diagnostics(diagnostics: &[Diagnostic], unanalyzed: &[(std::path::PathBuf, String)]) {
     if diagnostics.is_empty() {
+        // A run that left a file unanalyzed is never clear.
+        if !unanalyzed.is_empty() {
+            return;
+        }
         println!("comply: all clear");
         return;
     }
