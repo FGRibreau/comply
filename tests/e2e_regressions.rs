@@ -2067,6 +2067,31 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
+// Git quotes these names; their findings stay.
+#[test]
+fn a_name_git_quotes_keeps_its_findings_in_a_staged_diff() {
+    for name in ["café.ts", "say \"hi\".ts"] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        common::without_type_aware_rules(root);
+        git(root, &["init", "-q"]);
+        let source = "export const two = a ? b ? 1 : 2 : 3;\n";
+        fs::write(root.join(name), source).unwrap();
+        git(root, &["add", "-A"]);
+        let output = common::comply()
+            .current_dir(root)
+            .args(["--staged", "--diff-only"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stdout}{stderr}");
+        let finding = format!("{name}:1:");
+        assert!(stdout.contains(&finding), "{name}: {stdout}");
+        assert!(stdout.contains("no-nested-ternary"), "{name}: {stdout}");
+    }
+}
+
 #[test]
 fn diff_only_survives_a_non_utf8_file_in_the_diff_issue_8502() {
     // `--staged --diff-only` is the pre-commit gate. A repository that commits

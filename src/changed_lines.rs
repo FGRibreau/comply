@@ -116,8 +116,16 @@ fn run_git_diff(args: &[&str]) -> Result<Vec<u8>> {
 fn parse_unified_diff(diff: &[u8]) -> ChangedLines {
     let mut out: ChangedLines = FxHashMap::default();
     let mut current: Option<PathBuf> = None;
+    // Content can read like a header. Skip it by count.
+    let mut body: usize = 0;
 
     for line in diff.split(|&byte| byte == b'\n') {
+        if body > 0 {
+            if !line.starts_with(b"\\") {
+                body = body.saturating_sub(1);
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix(b"+++ ") {
             current = parse_destination_path(rest);
             continue;
@@ -125,6 +133,7 @@ fn parse_unified_diff(diff: &[u8]) -> ChangedLines {
         let Some(hunk) = line.strip_prefix(b"@@ ") else {
             continue;
         };
+        body = hunk_body_len(hunk).unwrap_or_default();
         let Some(path) = current.as_ref() else {
             continue;
         };
@@ -150,20 +159,79 @@ fn parse_unified_diff(diff: &[u8]) -> ChangedLines {
 /// refuses (`files::parse_git_output`), so skipping its hunks costs no
 /// coverage — and skipping beats aborting the run that gates the commit.
 fn parse_destination_path(rest: &[u8]) -> Option<PathBuf> {
-    let Ok(text) = std::str::from_utf8(rest) else {
+    // Git quotes a name holding odd bytes, C-style.
+    let is_quoted = rest.starts_with(b"\"");
+    let bytes = if is_quoted {
+        unquote(rest)
+    } else {
+        Some(rest.to_vec())
+    };
+    let Some(text) = bytes.and_then(|bytes| String::from_utf8(bytes).ok()) else {
+        let shown = String::from_utf8_lossy(rest);
         eprintln!(
             "comply: --diff-only skipped a file whose diff path is not valid UTF-8: {}",
-            String::from_utf8_lossy(rest).trim()
+            crate::toolchain::printable_path(Path::new(shown.trim()))
         );
         return None;
     };
-    let raw = text.split('\t').next()?.trim();
+    // An unquoted name can end on a tab git adds.
+    let raw = if is_quoted {
+        text.as_str()
+    } else {
+        text.split('\t').next()?.trim()
+    };
     if raw == "/dev/null" {
         return None;
     }
-    Some(PathBuf::from(
-        raw.strip_prefix("b/").unwrap_or(raw).to_string(),
-    ))
+    Some(PathBuf::from(raw.strip_prefix("b/").unwrap_or(raw)))
+}
+
+/// Unquotes a name git quoted C-style.
+/// `quoted` starts on the opening quote.
+/// `None` when the quote never closes.
+fn unquote(quoted: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = quoted.iter().copied().skip(1);
+    let mut out = Vec::with_capacity(quoted.len());
+    let octal = |digit: u8| matches!(digit, b'0'..=b'7').then_some(digit & 7);
+    while let Some(byte) = bytes.next() {
+        let decoded = match byte {
+            b'"' => return Some(out),
+            b'\\' => match bytes.next()? {
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 0x0b,
+                b'f' => 0x0c,
+                b'r' => b'\r',
+                high @ b'0'..=b'3' => {
+                    let mid = octal(bytes.next()?)?;
+                    let low = octal(bytes.next()?)?;
+                    ((high & 3) << 6) | (mid << 3) | low
+                }
+                other => other,
+            },
+            other => other,
+        };
+        out.push(decoded);
+    }
+    None
+}
+
+/// How many content lines follow a hunk header.
+/// Both sides count, and a missing count is one.
+fn hunk_body_len(body: &[u8]) -> Option<usize> {
+    let close = body.windows(3).position(|window| window == b" @@")?;
+    let ranges = std::str::from_utf8(body.get(..close)?).ok()?;
+    ranges
+        .split_whitespace()
+        .try_fold(0, |total: usize, range| {
+            let count = match range.split_once(',') {
+                Some((_, count)) => count.parse().ok()?,
+                None => 1,
+            };
+            Some(total.saturating_add(count))
+        })
 }
 
 /// Extract `(start, count)` from a unified-diff hunk header body.
@@ -387,6 +455,37 @@ diff --git a/x.rs b/x.rs
         assert_eq!(got.len(), 1, "only the decodable path survives: {got:?}");
         let ok = got.get(&PathBuf::from("ok.ts")).expect("ok.ts present");
         assert_eq!(ok.iter().copied().collect::<Vec<_>>(), vec![7]);
+    }
+
+    // Git quotes these names in a diff header.
+    #[test]
+    fn a_quoted_destination_is_unquoted() {
+        let diff = b"+++ \"b/caf\\303\\251.ts\"\n@@ -0,0 +1 @@\n+x\n\
+                     +++ \"b/a\\tb\\\"c\\\\d.ts\"\n@@ -0,0 +2 @@\n+y\n";
+        let got = parse_unified_diff(diff);
+        let lines = |path: &str| got.get(&PathBuf::from(path)).map(|set| set.len());
+        assert_eq!(lines("café.ts"), Some(1), "{got:?}");
+        assert_eq!(lines("a\tb\"c\\d.ts"), Some(1), "{got:?}");
+    }
+
+    #[test]
+    fn an_unclosed_quote_names_no_file() {
+        assert_eq!(parse_destination_path(b"\"b/a.ts"), None);
+        assert_eq!(
+            parse_destination_path(b"\"b/a\\9.ts\""),
+            Some("a9.ts".into())
+        );
+    }
+
+    // An added line that reads like a header stays content.
+    #[test]
+    fn an_added_line_like_a_header_keeps_the_file() {
+        let diff = b"+++ b/a.ts\n@@ -0,0 +1,2 @@\n+++ x\n+y\n@@ -4,0 +7 @@\n+z\n\
+                     \\ No newline at end of file\n";
+        let got = parse_unified_diff(diff);
+        let a: Vec<usize> = got[&PathBuf::from("a.ts")].iter().copied().collect();
+        assert_eq!(a, [1, 2, 7], "{got:?}");
+        assert!(!got.contains_key(&PathBuf::from("x")), "{got:?}");
     }
 
     #[test]

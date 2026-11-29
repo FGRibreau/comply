@@ -507,7 +507,7 @@ fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
     let mut cmd = Command::new("git");
     cmd.arg("diff")
         .args(args)
-        .args(["--name-only", "--diff-filter=d", "--relative"]);
+        .args(["-z", "--name-only", "--diff-filter=d", "--relative"]);
     capture_git_output(cmd, "git diff")
 }
 
@@ -515,8 +515,14 @@ fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
 /// commits, which `git diff <sha>~1 <sha>` cannot.
 fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
     let mut cmd = Command::new("git");
-    cmd.args(["show", "--name-only", "--pretty=format:", "--diff-filter=d"])
-        .arg(sha);
+    cmd.args([
+        "show",
+        "-z",
+        "--name-only",
+        "--pretty=format:",
+        "--diff-filter=d",
+    ])
+    .arg(sha);
     capture_git_output(cmd, "git show")
 }
 
@@ -536,16 +542,20 @@ fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> 
     parse_git_output(&output.stdout)
 }
 
-/// Parse git output line-by-line. Strict UTF-8 — non-UTF-8 paths bail loudly
-/// rather than being silently corrupted by `from_utf8_lossy`.
+/// Parses the NUL-separated paths of `-z` git output.
+/// Git quotes no name there.
+/// A non-UTF-8 path bails, never corrupted by a lossy decode.
 fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
-    let text = std::str::from_utf8(stdout)
-        .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
-    Ok(text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| classify(Path::new(l)))
-        .collect())
+    let mut files = Vec::new();
+    for entry in stdout
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let path = std::str::from_utf8(entry)
+            .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
+        files.extend(classify(Path::new(path)));
+    }
+    Ok(files)
 }
 
 /// The language comply reads the file at `path` in.
@@ -719,9 +729,17 @@ mod tests {
 
     #[test]
     fn parse_git_output_strict_utf8() {
-        assert_eq!(parse_git_output(b"a.ts\nb.rs\n").unwrap().len(), 2);
+        assert_eq!(parse_git_output(b"a.ts\0b.rs\0").unwrap().len(), 2);
         // Invalid UTF-8 byte sequence — must error, not corrupt silently.
-        assert!(parse_git_output(&[0xFF, 0xFE, b'\n']).is_err());
+        assert!(parse_git_output(&[0xFF, 0xFE, 0]).is_err());
+    }
+
+    // Git quotes these names, except under `-z`.
+    #[test]
+    fn parse_git_output_keeps_names_git_would_quote() {
+        let files = parse_git_output("café.ts\0a\tb\"c\nd.rs\0".as_bytes()).unwrap();
+        let paths: Vec<&Path> = files.iter().map(|file| file.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("café.ts"), Path::new("a\tb\"c\nd.rs")]);
     }
 
     fn walked_names(root: &Path) -> Vec<String> {
