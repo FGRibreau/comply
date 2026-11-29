@@ -5,7 +5,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::icu::extract_placeholders;
-use crate::project::locale_index::is_in_locale_dir;
+use crate::project::locale_index::is_locale_file;
 use crate::rules::backend::{CheckCtx, TextCheck};
 use serde_json::Value;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,18 +13,6 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub struct Check;
-
-fn is_locale_filename(path: &Path) -> bool {
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        if stem.len() == 2 && stem.chars().all(|c| c.is_ascii_lowercase()) {
-            return true;
-        }
-        if (stem.len() == 5 || stem.len() == 6) && (stem.contains('-') || stem.contains('_')) {
-            return true;
-        }
-    }
-    false
-}
 
 fn extract_key_placeholders(
     value: &Value,
@@ -143,12 +131,7 @@ fn find_line_for_key(source: &str, key: &str) -> usize {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if ctx.path.extension().and_then(|e| e.to_str()) != Some("json") {
-            return vec![];
-        }
-
-        let root = ctx.project.match_root();
-        if !is_in_locale_dir(ctx.path, root) && !is_locale_filename(ctx.path) {
+        if !is_locale_file(ctx.path, ctx.project.match_root()) {
             return vec![];
         }
 

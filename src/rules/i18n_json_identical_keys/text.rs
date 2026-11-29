@@ -5,36 +5,16 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::project::LocaleIndex;
-use crate::project::locale_index::is_in_locale_dir;
+use crate::project::locale_index::is_locale_file;
 use crate::rules::backend::{CheckCtx, TextCheck};
 
 #[derive(Debug)]
 pub struct Check;
 
-fn is_locale_filename(path: &std::path::Path) -> bool {
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        // 2-letter language code
-        if stem.len() == 2 && stem.chars().all(|c| c.is_ascii_lowercase()) {
-            return true;
-        }
-        // Language with region
-        if (stem.len() == 5 || stem.len() == 6) && (stem.contains('-') || stem.contains('_')) {
-            return true;
-        }
-    }
-    false
-}
-
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        // Only check JSON files
-        if ctx.path.extension().and_then(|e| e.to_str()) != Some("json") {
-            return vec![];
-        }
-
-        // Only check locale files
         let root = ctx.project.match_root();
-        if !is_in_locale_dir(ctx.path, root) && !is_locale_filename(ctx.path) {
+        if !is_locale_file(ctx.path, root) {
             return vec![];
         }
 

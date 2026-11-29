@@ -230,29 +230,32 @@ pub(crate) fn is_locale_file(path: &Path, root: Option<&Path>) -> bool {
         return false;
     }
 
-    if is_in_locale_dir(path, root) {
-        return true;
-    }
+    is_in_locale_dir(path, root)
+        || path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(is_locale_stem)
+}
 
-    // Check filename patterns
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        // 2-letter language code
-        if stem.len() == 2 && stem.chars().all(|c| c.is_ascii_lowercase()) {
-            return true;
-        }
-        // Language with region
-        if (stem.len() == 5 || stem.len() == 6) && (stem.contains('-') || stem.contains('_')) {
-            let parts: Vec<&str> = stem.split(['-', '_']).collect();
-            if parts.len() == 2
-                && parts[0].len() == 2
-                && parts[0].chars().all(|c| c.is_ascii_lowercase())
-            {
-                return true;
-            }
-        }
+/// True when `stem` names a locale.
+/// As `fr`, `fr-FR`, `pt_BR`, `es-419` or `fil-PH`.
+/// A three-letter language needs an uppercase region: `foo-ba` names none.
+fn is_locale_stem(stem: &str) -> bool {
+    let is_lower = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase());
+    if stem.len() == 2 {
+        return is_lower(stem);
     }
-
-    false
+    let Some((language, region)) = stem.split_once(['-', '_']) else {
+        return false;
+    };
+    if region.contains(['-', '_']) || !is_lower(language) {
+        return false;
+    }
+    match language.len() {
+        2 => (2..=3).contains(&region.len()),
+        3 => region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase()),
+        _ => false,
+    }
 }
 
 fn extract_keys(value: &Value, prefix: &mut String, keys: &mut FxHashSet<String>) {
@@ -291,6 +294,67 @@ fn extract_keys(value: &Value, prefix: &mut String, keys: &mut FxHashSet<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A case: its name, its path, its verdict.
+    const LOCALE_FILE_CASES: &[(&str, &str, bool)] = &[
+        ("two-letter code", "fr.json", true),
+        ("language and region", "config/fr-FR.json", true),
+        ("underscore region", "config/pt_BR.json", true),
+        ("numeric region", "config/es-419.json", true),
+        ("Filipino under locale/", "locale/fil-PH.json", true),
+        ("Cantonese under l10n/", "l10n/yue-HK.json", true),
+        ("Hawaiian under intl/", "intl/haw-US.json", true),
+        ("Asturian at the root", "ast-ES.json", true),
+        ("Central Kurdish", "config/ckb-IQ.json", true),
+        ("any name in a locale dir", "locales/common.json", true),
+        ("three letters, lowercase tail", "config/foo-ba.json", false),
+        ("version suffix", "config/api_v1.json", false),
+        ("three parts", "config/a-b-c.json", false),
+        ("plain config", "config/settings.json", false),
+        ("a locale name, not JSON", "locale/fil-PH.yaml", false),
+    ];
+
+    /// The i18n rules that read only locale files.
+    const LOCALE_FILE_RULES: &[&str] = &[
+        "i18n-json-no-empty-values",
+        "i18n-json-no-nesting",
+        "i18n-json-valid-message-syntax",
+        "i18n-json-no-untranslated",
+        "i18n-json-identical-keys",
+        "i18n-json-identical-placeholders",
+    ];
+
+    #[test]
+    fn the_i18n_rules_agree_on_what_a_locale_file_is() {
+        // Next to `en.json`, each rule flags a locale file.
+        let base = r#"{"same": "Hello there", "only_base": "Base only", "greet": "Hi {name} you"}"#;
+        let file = r#"{"same": "Hello there", "greet": "Salut tout", "empty": "", "nested": {"k": "v"}, "bad": "Hello {name"}"#;
+        for &(case, rel, expected) in LOCALE_FILE_CASES {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path.with_file_name("en.json"), base).unwrap();
+            std::fs::write(&path, file).unwrap();
+            let root = Some(dir.path());
+            assert_eq!(is_locale_file(&path, root), expected, "{case}: {rel}");
+            let project = crate::project::ProjectCtx {
+                project_root: root.map(Path::to_path_buf),
+                ..crate::project::ProjectCtx::default()
+            };
+            let ctx = crate::rules::backend::CheckCtx::for_test_with_project(&path, file, &project);
+            for id in LOCALE_FILE_RULES {
+                let rule = crate::rules::all_rule_defs_static()
+                    .iter()
+                    .find(|rule| rule.meta.id == *id)
+                    .unwrap();
+                let flagged = rule.backends.iter().any(|(_, backend)| match backend {
+                    crate::rules::backend::Backend::Text(check) => !check.check(&ctx).is_empty(),
+                    _ => false,
+                });
+                assert_eq!(flagged, expected, "{case}: {rel}, {id}");
+            }
+        }
+    }
 
     #[test]
     fn extracts_flat_keys() {
