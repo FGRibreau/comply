@@ -227,20 +227,15 @@ fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
     let Some(root) = ctx.project.project_root.as_deref() else {
         return false;
     };
-    let Some(manifest_dir) = ctx.path.parent() else {
+    let Some(start) = ctx.path.parent().and_then(Path::parent) else {
         return false;
     };
-    let mut candidate: Option<&Path> = manifest_dir.parent();
-    while let Some(directory) = candidate {
-        if !directory.starts_with(root) {
-            return false;
-        }
-        if directory.join("Cargo.toml").is_file() {
-            return true;
-        }
-        candidate = directory.parent();
+    // Outside the project, whatever the spelling of the root.
+    if crate::rules::path_utils::relative_to_root(start, Some(root)).is_absolute() {
+        return false;
     }
-    false
+    crate::rules::path_utils::ancestors_up_to(start, Some(root))
+        .any(|directory| directory.join("Cargo.toml").is_file())
 }
 
 #[cfg(test)]
@@ -353,5 +348,25 @@ mod tests {
         project.project_root = Some(dir.path().to_path_buf());
         let ctx = CheckCtx::for_test_with_project(&member_manifest, source, &project);
         assert!(Check.check(&ctx).is_empty());
+    }
+
+    #[test]
+    fn allows_member_crate_under_a_symlinked_workspace_root() {
+        let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
+        std::fs::write(
+            real.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n",
+        )
+        .expect("write root manifest");
+        std::fs::create_dir(real.join("member")).expect("create member dir");
+        let member_manifest = real.join("member/Cargo.toml");
+        let source = "[package]\nname = \"member\"\nversion = \"0.1.0\"\n";
+        std::fs::write(&member_manifest, source).expect("write member manifest");
+        for root in [&real, &link] {
+            let mut project = crate::project::ProjectCtx::default();
+            project.project_root = Some(root.clone());
+            let ctx = CheckCtx::for_test_with_project(&member_manifest, source, &project);
+            assert!(Check.check(&ctx).is_empty(), "{}", root.display());
+        }
     }
 }

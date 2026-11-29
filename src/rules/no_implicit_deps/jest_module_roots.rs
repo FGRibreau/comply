@@ -34,19 +34,14 @@ pub(super) fn resolves_via_jest_module_roots(
     spec: &str,
     stop_at: Option<&Path>,
 ) -> bool {
-    let mut dir = importer.parent();
-    while let Some(d) = dir {
-        for root in module_roots_in_dir(d) {
-            if local_source_exists(&root.join(spec)) {
-                return true;
-            }
-        }
-        if stop_at == Some(d) {
-            break;
-        }
-        dir = d.parent();
-    }
-    false
+    let Some(start) = importer.parent() else {
+        return false;
+    };
+    crate::rules::path_utils::ancestors_up_to(start, stop_at).any(|d| {
+        module_roots_in_dir(&d)
+            .iter()
+            .any(|root| local_source_exists(&root.join(spec)))
+    })
 }
 
 /// Collect the absolute module-resolution roots declared by a Jest config in
@@ -282,6 +277,20 @@ mod tests {
 
     fn values(source: &str, key: &str) -> Vec<String> {
         string_array_values(source, key)
+    }
+
+    #[test]
+    fn a_config_above_a_symlinked_root_is_never_read() {
+        let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
+        let config = r#"module.exports = { modulePaths: ['lib'] };"#;
+        std::fs::write(real.join("jest.config.js"), config).unwrap();
+        std::fs::create_dir_all(real.join("lib/core")).unwrap();
+        std::fs::write(real.join("lib/core/x.ts"), "").unwrap();
+        std::fs::create_dir_all(real.join("app/src")).unwrap();
+        let importer = real.join("app/src/a.ts");
+        let app = link.join("app");
+        assert!(!resolves_via_jest_module_roots(&importer, "core/x", Some(&app)));
+        assert!(resolves_via_jest_module_roots(&importer, "core/x", Some(&link)));
     }
 
     #[test]

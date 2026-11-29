@@ -56,15 +56,8 @@ fn runs_under_karma(ctx: &CheckCtx, path: &Path) -> bool {
         return false;
     };
     let root = ctx.project.nearest_package_json_dir(path);
-    for dir in start.ancestors() {
-        if dir_has_karma_config(dir) {
-            return true;
-        }
-        if root.as_deref() == Some(dir) {
-            break;
-        }
-    }
-    false
+    crate::rules::path_utils::ancestors_up_to(start, root.as_deref())
+        .any(|dir| dir_has_karma_config(&dir))
 }
 
 impl OxcCheck for Check {

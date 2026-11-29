@@ -5133,33 +5133,11 @@ impl ProjectCtx {
             "vitest.workspace.js",
         ];
 
-        // Upper bound for the config-file walk: the explicit project root, else
-        // the first ancestor that owns a `package.json`. Never escapes upward.
-        let stop_at: Option<PathBuf> = self.project_root.clone().or_else(|| {
-            let mut d = path.parent();
-            loop {
-                let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
-                    break Some(dir.to_path_buf());
-                }
-                d = dir.parent();
-            }
-        });
-
-        let mut dir = path.parent();
-        while let Some(d) = dir {
-            if VITEST_CONFIG_FILES
+        self.config_dirs(path).any(|d| {
+            VITEST_CONFIG_FILES
                 .iter()
                 .any(|name| d.join(name).is_file())
-            {
-                return true;
-            }
-            if stop_at.as_deref() == Some(d) {
-                break;
-            }
-            dir = d.parent();
-        }
-        false
+        })
     }
 
     /// True when `path` is a module referenced as Vitest's `globalSetup`, whose
@@ -5186,38 +5164,14 @@ impl ProjectCtx {
             "vite.config.cjs",
         ];
 
-        // Upper bound for the config-file walk: the explicit project root, else
-        // the first ancestor that owns a `package.json`. Never escapes upward.
-        let stop_at: Option<PathBuf> = self.project_root.clone().or_else(|| {
-            let mut d = path.parent();
-            loop {
-                let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
-                    break Some(dir.to_path_buf());
-                }
-                d = dir.parent();
-            }
-        });
-
-        let mut dir = path.parent();
-        while let Some(d) = dir {
-            for name in TEST_CONFIG_FILES {
-                let cfg = d.join(name);
-                if !cfg.is_file() {
-                    continue;
-                }
-                if let Ok(raw) = std::fs::read_to_string(&cfg)
-                    && config_global_setup_references(&raw, d, path)
-                {
-                    return true;
-                }
-            }
-            if stop_at.as_deref() == Some(d) {
-                break;
-            }
-            dir = d.parent();
-        }
-        false
+        // The config dirs come back absolute: so must the target.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.config_dirs(&path).any(|d| {
+            TEST_CONFIG_FILES.iter().any(|name| {
+                std::fs::read_to_string(d.join(name))
+                    .is_ok_and(|raw| config_global_setup_references(&raw, &d, &path))
+            })
+        })
     }
 
     /// True when the project ships React Compiler — declared as a dependency
@@ -5329,38 +5283,27 @@ impl ProjectCtx {
             return true;
         }
 
-        // Upper bound for the config-file walk: the explicit project root, else
-        // the first ancestor that owns a `package.json`. Never escapes upward.
-        let stop_at: Option<PathBuf> = self.project_root.clone().or_else(|| {
-            let mut d = path.parent();
-            loop {
-                let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
-                    break Some(dir.to_path_buf());
-                }
-                d = dir.parent();
-            }
-        });
+        self.config_dirs(path).any(|d| {
+            COMPILER_CONFIG_FILES.iter().any(|name| {
+                std::fs::read_to_string(d.join(name))
+                    .is_ok_and(|raw| raw.contains(REACT_COMPILER_DEP))
+            })
+        })
+    }
 
-        let mut dir = path.parent();
-        while let Some(d) = dir {
-            for name in COMPILER_CONFIG_FILES {
-                let cfg = d.join(name);
-                if !cfg.is_file() {
-                    continue;
-                }
-                if let Ok(raw) = std::fs::read_to_string(&cfg)
-                    && raw.contains(REACT_COMPILER_DEP)
-                {
-                    return true;
-                }
-            }
-            if stop_at.as_deref() == Some(d) {
-                break;
-            }
-            dir = d.parent();
-        }
-        false
+    /// `path`'s dir and those above it, up to the project root.
+    /// Without a root, up to the nearest dir holding a `package.json`.
+    /// The walk never escapes upward, whatever the spelling.
+    fn config_dirs(&self, path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+        let start = path.parent().map(Path::to_path_buf);
+        let stop_at = self.project_root.clone().or_else(|| {
+            start
+                .as_deref()
+                .and_then(|dir| walk_up_finding(dir, "package.json"))
+        });
+        start.into_iter().flat_map(move |dir| {
+            crate::rules::path_utils::ancestors_up_to(&dir, stop_at.as_deref())
+        })
     }
 
     /// Path to the nearest `tsconfig.json` / `jsconfig.json` governing `path`,
@@ -6414,8 +6357,10 @@ impl ProjectCtx {
         let Some(base_dir) = importer.parent() else {
             return false;
         };
-        let root = crate::rules::path_utils::normalize_lexical(root);
-        let resolved = crate::rules::path_utils::normalize_lexical(&base_dir.join(specifier));
+        use crate::rules::path_utils::{canonicalize_cached, normalize_lexical};
+        // Both sides canonical: a root spelled through a symlink still holds the importer.
+        let root = normalize_lexical(&canonicalize_cached(root));
+        let resolved = normalize_lexical(&canonicalize_cached(base_dir).join(specifier));
         if !resolved.starts_with(&root) {
             return false;
         }
@@ -7977,6 +7922,42 @@ mod tests {
         let language = crate::files::Language::TypeScript;
         let file_ctx = crate::rules::file_ctx::FileCtx::build(&path, "", language, &ctx);
         assert!(file_ctx.path_segments.in_test_dir);
+    }
+
+    // Rules read canonical paths; the root keeps the spelling it was given.
+    #[test]
+    fn a_config_above_a_symlinked_root_is_never_found() {
+        let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
+        let compiler = "module.exports = { plugins: ['babel-plugin-react-compiler'] };";
+        std::fs::write(real.join("babel.config.js"), compiler).unwrap();
+        std::fs::write(real.join("vitest.config.ts"), "export default {}").unwrap();
+        std::fs::create_dir_all(real.join("app/src")).unwrap();
+        std::fs::write(real.join("app/package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(real.join("app/src/comp.tsx"), "").unwrap();
+        let file = SourceFile {
+            path: link.join("app/src/comp.tsx"),
+            language: crate::files::Language::Tsx,
+        };
+        let ctx = ProjectCtx::load(&[&file], &Config::default());
+        assert_eq!(
+            ctx.project_root.as_deref(),
+            Some(link.join("app").as_path())
+        );
+        let path = real.join("app/src/comp.tsx");
+        assert!(!ctx.uses_react_compiler(&path));
+        assert!(!ctx.uses_vitest(&path));
+    }
+
+    #[test]
+    fn a_gitignored_import_resolves_under_a_symlinked_root() {
+        let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(real.join(".gitignore"), "dist/\n").unwrap();
+        let ctx = ProjectCtx {
+            project_root: Some(link),
+            ..ProjectCtx::default()
+        };
+        assert!(ctx.resolves_into_gitignored_path(&real.join("src/a.ts"), "../dist/b.js"));
     }
 
     // A package.json above the repo never roots the project.

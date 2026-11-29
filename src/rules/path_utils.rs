@@ -25,7 +25,7 @@ thread_local! {
 
 /// `std::fs::canonicalize(p)` with a per-thread memo, falling back to `p`
 /// itself on error (same as the previous inline `unwrap_or_else`).
-fn canonicalize_cached(p: &Path) -> PathBuf {
+pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
     CANON_CACHE.with(|c| {
         if let Some(v) = c.borrow().get(p) {
             return v.clone();
@@ -33,6 +33,21 @@ fn canonicalize_cached(p: &Path) -> PathBuf {
         let v = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         c.borrow_mut().insert(p.to_path_buf(), v.clone());
         v
+    })
+}
+
+/// `dir` and its ancestors, up to `stop` or `/`.
+/// Compared canonical, two spellings of `stop` still meet.
+/// A relative `dir` climbs past the working dir.
+pub fn ancestors_up_to(dir: &Path, stop: Option<&Path>) -> impl Iterator<Item = PathBuf> + use<> {
+    let stop = stop.map(canonicalize_cached);
+    let mut next = Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    std::iter::from_fn(move || {
+        let current = next.take()?;
+        if stop.as_ref() != Some(&canonicalize_cached(&current)) {
+            next = current.parent().map(Path::to_path_buf);
+        }
+        Some(current)
     })
 }
 
@@ -1960,6 +1975,19 @@ pub(crate) fn assert_same_verdict_for_any_spelling<T: PartialEq + std::fmt::Debu
     }
 }
 
+/// A temp dir with `real/` and a `link` to it.
+/// Two spellings of one dir, on every OS.
+/// Returns the dir guard, `real/` canonical, and `link`.
+#[cfg(test)]
+pub(crate) fn symlinked_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let real = dir.path().canonicalize().unwrap().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    (dir, real, link)
+}
+
 #[cfg(test)]
 mod aux_path_tests {
     use super::*;
@@ -3372,6 +3400,23 @@ mod aux_path_tests {
         }
         let elsewhere = relative_to_root(Path::new("src/x.rs"), Some(Path::new("/w/depot")));
         assert_eq!(elsewhere.as_ref(), Path::new("src/x.rs"));
+    }
+
+    #[test]
+    fn ancestors_stop_at_the_bound_whatever_its_spelling() {
+        let (_dir, real, link) = symlinked_dir();
+        std::fs::create_dir_all(real.join("a/b")).unwrap();
+        let walk: Vec<PathBuf> =
+            ancestors_up_to(&real.join("a/b"), Some(&link.join("a"))).collect();
+        assert_eq!(walk, [real.join("a/b"), real.join("a")]);
+        let walk: Vec<PathBuf> =
+            ancestors_up_to(&link.join("a/b"), Some(&real.join("a"))).collect();
+        assert_eq!(walk, [link.join("a/b"), link.join("a")]);
+        // A relative dir climbs past the working dir.
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.parent().unwrap();
+        let walk: Vec<PathBuf> = ancestors_up_to(Path::new("src"), Some(root)).collect();
+        assert_eq!(walk, [cwd.join("src"), cwd.clone(), root.to_path_buf()]);
     }
 
     /// One `framework` project per scan root. One per path is slow.

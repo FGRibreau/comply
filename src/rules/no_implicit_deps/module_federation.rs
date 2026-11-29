@@ -37,18 +37,16 @@ const CONFIG_FILES: &[&str] = &[
 /// than `stop_at` so the scan never escapes the project root.
 pub(super) fn remote_names(importer: &Path, stop_at: Option<&Path>) -> FxHashSet<String> {
     let mut names = FxHashSet::default();
-    let mut dir = importer.parent();
-    while let Some(d) = dir {
+    let Some(start) = importer.parent() else {
+        return names;
+    };
+    for d in crate::rules::path_utils::ancestors_up_to(start, stop_at) {
         for file in CONFIG_FILES {
             let path = d.join(file);
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 collect_remote_names(&raw, &mut names);
             }
         }
-        if stop_at == Some(d) {
-            break;
-        }
-        dir = d.parent();
     }
     names
 }
@@ -193,6 +191,17 @@ mod tests {
         let mut out = FxHashSet::default();
         collect_remote_names(source, &mut out);
         out
+    }
+
+    #[test]
+    fn a_config_above_a_symlinked_root_is_never_read() {
+        let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
+        let config = r#"remotes: { shell: "shell@http://x/mf.json" }"#;
+        std::fs::write(real.join("rspack.config.js"), config).unwrap();
+        std::fs::create_dir_all(real.join("app/src")).unwrap();
+        let importer = real.join("app/src/a.ts");
+        assert!(remote_names(&importer, Some(&link.join("app"))).is_empty());
+        assert!(remote_names(&importer, Some(&link)).contains("shell"));
     }
 
     #[test]
