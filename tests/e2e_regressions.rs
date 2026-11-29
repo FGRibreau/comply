@@ -2324,16 +2324,13 @@ fn held_files_are_named_up_to_twenty() {
     assert!(stderr.contains("\n  and 1 more file(s)"), "{stderr}");
 }
 
+// A submodule can be named like a script.
+// comply lints nothing of it.
 #[test]
-fn an_unread_path_comply_lints_nothing_of_stops_no_run() {
-    // A submodule can be named like a script.
-    // A staged file can be gone from the working tree.
+fn a_submodule_named_like_a_script_stops_no_run() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
-    fs::write(root.join("gone.sql"), "SELECT id FROM users;\n").unwrap();
-    git(root, &["add", "-A"]);
-    fs::remove_file(root.join("gone.sql")).unwrap();
     fs::create_dir_all(root.join("three.css")).unwrap();
     let submodule = format!("160000,{},three.css", "1".repeat(40));
     git(root, &["update-index", "--add", "--cacheinfo", &submodule]);
@@ -2342,6 +2339,72 @@ fn an_unread_path_comply_lints_nothing_of_stops_no_run() {
         .arg("--staged")
         .assert()
         .success();
+}
+
+// The index holds a finding the working tree lost.
+// comply reads the working tree, so it refuses.
+#[test]
+fn a_staged_file_the_worktree_lost_or_changed_is_refused() {
+    for change in ["deleted", "fixed"] {
+        for args in [&["--staged"][..], &["--staged", "--diff-only"][..]] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            git(root, &["init", "-q"]);
+            let file = root.join("q.sql");
+            fs::write(&file, SELECT_STAR).unwrap();
+            git(root, &["add", "-A"]);
+            if change == "deleted" {
+                fs::remove_file(&file).unwrap();
+            } else {
+                fs::write(&file, "SELECT id FROM users;\n").unwrap();
+            }
+            let output = common::comply()
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{change} {args:?}");
+            assert_eq!(output.status.code(), Some(2), "{case}: {stderr}");
+            assert!(stderr.contains("\n  q.sql\n"), "{case}: {stderr}");
+            assert!(!stdout.contains("all clear"), "{case}: {stdout}");
+        }
+    }
+}
+
+// A commit scope reads the working tree too.
+// A file fixed after the commit is refused.
+#[test]
+fn a_committed_file_the_worktree_changed_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(root.join("q.sql"), SELECT_STAR).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "query"]);
+    fs::write(root.join("q.sql"), "SELECT id FROM users;\n").unwrap();
+    for args in [
+        &["--last-commit"][..],
+        &["--commit", "HEAD"][..],
+        &["--range", "HEAD~1", "HEAD"][..],
+    ] {
+        let output = common::comply()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("\n  q.sql\n"), "{args:?}: {stderr}");
+        assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
+    }
 }
 
 #[test]
@@ -3591,16 +3654,7 @@ fn index_modes_refuse_a_crate_outside_the_workspace() {
         fs::write(&file, format!("{source}{line}")).unwrap();
         git(root, &["add", "-A"]);
     };
-    append("tools/x/src/lib.rs", "/// More.\npub const MORE: u8 = 2;\n");
-    git(root, &["commit", "-qm", "more"]);
-    append("tools/x/src/lib.rs", "/// Most.\npub const MOST: u8 = 3;\n");
-    append("a/src/lib.rs", "/// Less.\npub const LESS: u8 = 0;\n");
-
-    for args in [
-        &["--range", "HEAD~1", "HEAD"][..],
-        &["--staged"][..],
-        &["--staged", "--diff-only"][..],
-    ] {
+    let refuses = |args: &[&str]| {
         let output = common::comply()
             .current_dir(root)
             .env("CARGO_TARGET_DIR", root.join("target"))
@@ -3616,7 +3670,15 @@ fn index_modes_refuse_a_crate_outside_the_workspace() {
             "{args:?}: {stderr}"
         );
         assert!(stderr.contains("tools/x/src/lib.rs"), "{args:?}: {stderr}");
-    }
+    };
+    append("tools/x/src/lib.rs", "/// More.\npub const MORE: u8 = 2;\n");
+    git(root, &["commit", "-qm", "more"]);
+    // The range runs while the working tree matches HEAD.
+    refuses(&["--range", "HEAD~1", "HEAD"]);
+    append("tools/x/src/lib.rs", "/// Most.\npub const MOST: u8 = 3;\n");
+    append("a/src/lib.rs", "/// Less.\npub const LESS: u8 = 0;\n");
+    refuses(&["--staged"]);
+    refuses(&["--staged", "--diff-only"]);
 }
 
 // The refusal names twenty files, whatever the crate holds.

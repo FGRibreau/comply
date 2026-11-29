@@ -570,15 +570,12 @@ fn panic_why(what: &str) -> String {
 }
 
 /// Whether a file that fails with `kind` hides findings.
-/// A deleted file or a submodule holds none.
+/// A submodule holds none.
 /// Neither does a file no rule lints.
+/// A deleted file may: its index copy still commits.
 fn hides_findings(kind: ErrorKind, file: &SourceFile, ld: &LangDispatch) -> bool {
     let path = scan_path(&file.path);
-    let is_file = !matches!(
-        kind,
-        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
-    );
-    is_file && !ld.applicable.is_empty() && !path.is_linter_spec_fixture
+    kind != ErrorKind::IsADirectory && !ld.applicable.is_empty() && !path.is_linter_spec_fixture
 }
 
 /// Where a masked finding sits in `source`, counted in characters.
@@ -636,7 +633,9 @@ fn lint_one_file_with_dispatch(
         std::fs::File::open(&file.path).and_then(|mut f| f.read_to_string(&mut worker.source_buf));
     if let Err(failure) = read {
         if hides_findings(failure.kind(), file, ld) {
-            let why = format!("{failure}. Make it readable UTF-8, or list it in `.complyignore`");
+            let why = format!(
+                "{failure}. Restore it, make it readable UTF-8, or list it in `.complyignore`"
+            );
             project.note_unanalyzed(&file.path, why);
         } else {
             let path = crate::toolchain::printable_path(&file.path);

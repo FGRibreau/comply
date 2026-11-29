@@ -257,7 +257,57 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
         working_directory()?
     };
     let files = drop_complyignored(files, &base, &top);
-    Ok(drop_eslint_ignored(files, &working_directory()?, &base))
+    let files = drop_eslint_ignored(files, &working_directory()?, &base);
+    refuse_stale(mode, &files)?;
+    Ok(files)
+}
+
+/// Refuses each of `files` the working tree changed.
+/// comply reads the working tree, not the scope it names.
+fn refuse_stale(mode: &ScanMode, files: &[SourceFile]) -> Result<()> {
+    let (against, why) = match mode {
+        ScanMode::All(_) | ScanMode::WorkingTree => return Ok(()),
+        ScanMode::Staged => (
+            None,
+            "their working-tree copy differs from the index, and comply reads the working \
+             tree. Stage them whole, or set the rest aside with `git stash --keep-index`"
+                .to_owned(),
+        ),
+        ScanMode::LastCommit => (Some("HEAD"), stale_why("HEAD")),
+        ScanMode::Commit(sha) => (Some(sha.as_str()), stale_why(sha)),
+        ScanMode::Range(_, to) => (Some(to.as_str()), stale_why(to)),
+    };
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "diff",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ]);
+    // `git show` lists a commit's paths from the repository root.
+    if !matches!(mode, ScanMode::Commit(_)) {
+        cmd.arg("--relative");
+    }
+    cmd.args(against);
+    let stale: rustc_hash::FxHashSet<PathBuf> = capture_git_output(cmd, "git diff")?
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    let gaps: Vec<(PathBuf, String)> = files
+        .iter()
+        .filter(|file| stale.contains(&file.path))
+        .map(|file| (file.path.clone(), why.clone()))
+        .collect();
+    crate::toolchain::refuse_unanalyzed(&gaps)
+}
+
+/// Why comply refuses a file changed since `rev`.
+fn stale_why(rev: &str) -> String {
+    format!(
+        "their working-tree copy differs from {rev}, and comply reads the working tree. \
+         Check out {rev} first, or stash the changes"
+    )
 }
 
 /// Drop what ESLint ignores, as a walk of `scan_root` does.
