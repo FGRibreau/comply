@@ -650,17 +650,20 @@ pub fn is_top_level_script_dir_path(path: &Path, project_root: &Path) -> bool {
 /// never ships in the published package, so importing a devDependency from it is
 /// correct. Anchoring on the project root is deliberate: a nested
 /// `src/resources/` is runtime application code, and its dependency imports stay
-/// checked.
-pub fn is_top_level_resources_dir_path(path: &Path, project_root: &Path) -> bool {
-    let canon_path = canonicalize_cached(path);
-    let canon_root = canonicalize_cached(project_root);
-    let Ok(rel) = canon_path.strip_prefix(&canon_root) else {
-        return false;
-    };
-    rel.components()
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .is_some_and(|first| first == "resources")
+/// checked. Dir names count below `scan_root` only.
+pub fn is_top_level_resources_dir_path(
+    path: &Path,
+    project_root: &Path,
+    scan_root: Option<&Path>,
+) -> bool {
+    let in_repo = PathBuf::from(path_for_matching(path, scan_root));
+    // A package above the root prefixes no path below it.
+    let package = path_for_matching(project_root, scan_root);
+    let below = in_repo.strip_prefix(&package).unwrap_or(&in_repo);
+    below
+        .components()
+        .find(|c| matches!(c, Component::Normal(_)))
+        .is_some_and(|first| first.as_os_str() == "resources")
 }
 
 /// True for build/codegen scripts: files under a `scripts/` or `config/`
@@ -2159,26 +2162,52 @@ mod aux_path_tests {
     }
 
     #[test]
+    fn top_level_resources_dir_reads_below_the_scan_root() {
+        // Above the repo, a package's `resources/` is no repo dir.
+        let repo = Path::new("/w/resources/depot");
+        let stray = Path::new("/w");
+        assert!(!is_top_level_resources_dir_path(
+            &repo.join("src/x.ts"),
+            stray,
+            Some(repo)
+        ));
+        assert!(is_top_level_resources_dir_path(
+            &repo.join("resources/x.ts"),
+            stray,
+            Some(repo)
+        ));
+        assert!(is_top_level_resources_dir_path(
+            &repo.join("resources/x.ts"),
+            repo,
+            Some(repo)
+        ));
+    }
+
+    #[test]
     fn top_level_resources_dir_is_root_anchored() {
         // Issue #2399: a top-level `resources/` directory holds build tooling.
         let root = PathBuf::from("/repo");
         assert!(is_top_level_resources_dir_path(
             &root.join("resources/build-npm.ts"),
-            &root
+            &root,
+            None
         ));
         assert!(is_top_level_resources_dir_path(
             &root.join("resources/benchmark/worker-timing.js"),
-            &root
+            &root,
+            None
         ));
         // Anchored at the root only: a nested `src/resources/` is runtime code.
         assert!(!is_top_level_resources_dir_path(
             &root.join("src/resources/loader.ts"),
-            &root
+            &root,
+            None
         ));
         // A segment merely containing "resources" must not match.
         assert!(!is_top_level_resources_dir_path(
             &root.join("resourcesLoader/x.ts"),
-            &root
+            &root,
+            None
         ));
     }
 

@@ -111,7 +111,11 @@ impl OxcCheck for Check {
                 ctx.project.match_root(),
             )
             || crate::rules::path_utils::is_sample_dir_path(&ctx.match_path())
-            || crate::rules::path_utils::is_top_level_resources_dir_path(ctx.path, &project_root)
+            || crate::rules::path_utils::is_top_level_resources_dir_path(
+                ctx.path,
+                &project_root,
+                ctx.project.match_root(),
+            )
         {
             return;
         }

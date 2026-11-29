@@ -27,10 +27,7 @@
 //! - widget named v-model binding: the var is the bound value of a
 //!   `v-model:<arg>="<name>"` directive (widget-scoped two-way state).
 
-use std::path::Path;
-
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::ProjectCtx;
 use crate::rules::backend::{CheckCtx, TextCheck};
 
 /// Directory roots a Vue router mounts its components from: `pages/` (the
@@ -74,7 +71,7 @@ impl TextCheck for Check {
         if !src.contains("ref(") && !src.contains("reactive(") {
             return Vec::new();
         }
-        if ctx.file.path_segments.in_storybook || !is_route_component(ctx.path, ctx.project) {
+        if ctx.file.path_segments.in_storybook || !is_route_component(ctx) {
             return Vec::new();
         }
         // If the file already uses URL-backed state, trust the author.
@@ -124,25 +121,27 @@ impl TextCheck for Check {
 /// URL: under one of [`ROUTE_ROOT_SEGMENTS`], and outside any `components/`
 /// directory — where Vue apps keep the components a page embeds.
 ///
-/// Only the segments below the app's own root count. That root is the directory
-/// owning the nearest `package.json`, so a monorepo package reads its own
-/// layout and not the names of its siblings; the scan root answers when no
-/// manifest is in reach. Above it, the directories name the machine the scan
-/// runs on.
+/// Only the segments below the app's own root count.
+/// That root owns the nearest `package.json` in the repo.
+/// A monorepo package reads its own layout, not its siblings'.
+/// With no manifest in the repo, the repo root answers.
+/// Dirs above it name the machine the scan runs on.
 ///
 /// This reads the layout, not the route table, so an app that registers its
 /// components in a hand-written `createRouter({ routes })` from arbitrary
 /// directories is out of the rule's reach. Under-claiming that way is
 /// deliberate: the query string belongs to whichever component the router
 /// resolves the URL to, and the layout is the only evidence available here.
-fn is_route_component(path: &Path, project: &ProjectCtx) -> bool {
-    let app_root = project
-        .nearest_package_json_dir(path)
-        .or_else(|| project.project_root.clone());
-    let relative = app_root
+fn is_route_component(ctx: &CheckCtx) -> bool {
+    let in_repo = ctx.match_path();
+    // A package above the repo prefixes no path below it.
+    let package = ctx.project.nearest_package_json_dir(ctx.path).map(|dir| {
+        crate::rules::path_utils::path_for_matching(&dir, ctx.project.match_root())
+    });
+    let relative = package
         .as_deref()
-        .and_then(|root| path.strip_prefix(root).ok())
-        .unwrap_or(path);
+        .and_then(|dir| in_repo.strip_prefix(dir).ok())
+        .unwrap_or(in_repo);
     let mut is_under_route_root = false;
     for segment in relative.components() {
         let Some(name) = segment.as_os_str().to_str() else {
@@ -248,6 +247,7 @@ fn bound_as_named_vmodel(src: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::ProjectCtx;
     use crate::rules::file_ctx::{FileCtx, PathSegments};
     use std::path::Path;
 
@@ -257,6 +257,30 @@ mod tests {
 
     fn run_at(path: &str, src: &str) -> Vec<Diagnostic> {
         Check.check(&CheckCtx::for_test(Path::new(path), src))
+    }
+
+    fn routed(path: &Path, project: &ProjectCtx) -> bool {
+        is_route_component(&CheckCtx::for_test_with_project(path, "", project))
+    }
+
+    /// Nothing above the repo turns the rule off.
+    /// The scan and the editor agree.
+    #[test]
+    fn reads_the_layout_below_the_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("components/depot");
+        std::fs::create_dir_all(repo.join("src/pages")).unwrap();
+        let stray = r#"{"name":"stray","version":"1.0.0"}"#;
+        std::fs::write(dir.path().join("package.json"), stray).unwrap();
+        let path = repo.join("src/pages/List.vue");
+        let mut scanned = ProjectCtx::empty();
+        scanned.project_root = Some(repo.clone());
+        let mut edited = ProjectCtx::empty();
+        edited.repo_root = Some(repo);
+        for (case, project) in [("scan root", &scanned), ("editor repo", &edited)] {
+            let ctx = CheckCtx::for_test_with_project(&path, "const page = ref(1)", project);
+            assert_eq!(Check.check(&ctx).len(), 1, "{case}");
+        }
     }
 
     #[test]
@@ -353,7 +377,7 @@ mod tests {
     #[test]
     fn allows_filter_refs_in_story_colocated_under_a_route_root() {
         let path = Path::new("src/views/UserList.story.vue");
-        assert!(is_route_component(path, crate::project::default_static_project_ctx()));
+        assert!(routed(path, crate::project::default_static_project_ctx()));
         let file = FileCtx {
             path_segments: PathSegments { in_storybook: true, ..PathSegments::default() },
             ..FileCtx::default()
@@ -376,10 +400,10 @@ mod tests {
         };
 
         let root = dir.path().join("components/app");
-        assert!(is_route_component(&root.join("src/pages/List.vue"), &rooted_at(&root)));
+        assert!(routed(&root.join("src/pages/List.vue"), &rooted_at(&root)));
 
         let root = dir.path().join("views/app");
-        assert!(!is_route_component(&root.join("src/widgets/DataTable.vue"), &rooted_at(&root)));
+        assert!(!routed(&root.join("src/widgets/DataTable.vue"), &rooted_at(&root)));
     }
 
     /// The app's root is the directory owning its `package.json`: the editor
@@ -392,11 +416,11 @@ mod tests {
         std::fs::create_dir_all(app.join("src/pages")).unwrap();
         std::fs::write(app.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
 
-        assert!(is_route_component(&app.join("src/pages/List.vue"), &ProjectCtx::empty()));
+        assert!(routed(&app.join("src/pages/List.vue"), &ProjectCtx::empty()));
 
         let mut monorepo = ProjectCtx::empty();
         monorepo.project_root = Some(dir.path().to_path_buf());
-        assert!(is_route_component(&app.join("src/pages/List.vue"), &monorepo));
+        assert!(routed(&app.join("src/pages/List.vue"), &monorepo));
     }
 
     /// A widget the page embeds may be mounted several times over one URL, so
