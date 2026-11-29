@@ -50,7 +50,7 @@ impl OxcCheck for Check {
         // (`hasPluginDependencies`); renaming it to SCREAMING_SNAKE_CASE breaks
         // that structural correspondence. These are not application-wide
         // compile-time invariants, so the convention does not apply (issue #1591).
-        if crate::rules::path_utils::is_mock_or_fixture_dir_path(ctx.path) {
+        if crate::rules::path_utils::is_mock_or_fixture_dir_path(&ctx.match_path()) {
             return;
         }
 

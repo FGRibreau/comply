@@ -211,7 +211,7 @@ impl Check {
         // `__testfixtures__/*.input.tsx` imports packages (`react`,
         // `@tanstack/react-query`) the codemod package itself does not depend on,
         // by design, so their bare imports are not implicit dependencies.
-        if is_mock_or_fixture_dir_path(ctx.path) {
+        if is_mock_or_fixture_dir_path(&ctx.match_path()) {
             return;
         }
 
@@ -222,7 +222,7 @@ impl Check {
         // graph, not the CLI's own — the CLI's package.json never lists them. The
         // files never run as part of the CLI, so a bare import is not an implicit
         // dependency of this package.
-        if is_scaffold_template_path(ctx.path) {
+        if is_scaffold_template_path(&ctx.match_path()) {
             return;
         }
 

@@ -44,10 +44,10 @@ impl TextCheck for Check {
             return Vec::new();
         };
         let stem = file_name.split('.').next().unwrap_or(file_name);
-        if super::is_file_based_route_segment(ctx.path, file_name) {
+        if super::is_file_based_route_segment(&ctx.match_path(), file_name) {
             return Vec::new();
         }
-        if super::is_tanstack_vue_sfc_route(ctx.path, file_name) {
+        if super::is_tanstack_vue_sfc_route(&ctx.match_path(), file_name) {
             return Vec::new();
         }
         // `404.vue` / `500.vue` are the idiomatic Vue Router HTTP-status error

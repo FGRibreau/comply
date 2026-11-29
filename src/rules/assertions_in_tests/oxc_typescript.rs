@@ -108,7 +108,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if !is_test_file(ctx.path) || is_snippet_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) || is_snippet_test_file(ctx.path) {
             return Vec::new();
         }
         // Playwright E2E files import their runner from `@playwright/test` and

@@ -38,7 +38,7 @@ impl OxcCheck for Check {
     ) {
         // Dual-read: the unit-test harness injects an empty default FileCtx, so
         // `in_test_dir` is false in tests — fall back to the local marker scan.
-        let current_path = ctx.path.to_string_lossy();
+        let current_path = ctx.match_path().to_string_lossy().into_owned();
         if ctx.file.path_segments.in_test_dir || is_test_path(&current_path) {
             return;
         }
@@ -52,7 +52,7 @@ impl OxcCheck for Check {
         // `.spec.` benchmark classes in `*-perf-tests` packages are a framework
         // naming convention, not test suites — importing them from the perf
         // runner is legitimate.
-        if module.contains(".spec.") && in_perf_tests_package(ctx.path) {
+        if module.contains(".spec.") && in_perf_tests_package(&ctx.match_path()) {
             return;
         }
         let (line, column) =

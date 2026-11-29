@@ -182,7 +182,7 @@ use crate::project::import_index::ExportKind;
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::path_utils::{
     is_config_file, is_framework_specific_entry_point, is_in_framework_entry_dir,
-    is_sample_dir_path,
+    is_sample_dir_path, relative_to_root,
 };
 use crate::rules::walker::walk_tree;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -392,7 +392,8 @@ fn is_partykit_convention_server_file(
     source: &str,
     lang: crate::files::Language,
 ) -> bool {
-    if !has_path_segment(path, "party") && !has_path_segment(path, "parties") {
+    let rel = relative_to_root(path, project.project_root.as_deref());
+    if !has_path_segment(&rel, "party") && !has_path_segment(&rel, "parties") {
         return false;
     }
     let Some(start_dir) = path.parent() else {
@@ -616,7 +617,7 @@ impl TextCheck for Check {
         if ctx.file.path_segments.in_storybook {
             return Vec::new();
         }
-        if is_config_file(ctx.path) {
+        if is_config_file(&ctx.match_path()) {
             return Vec::new();
         }
         if is_in_ui_library(ctx.path, ctx.project.project_root.as_deref()) {
@@ -625,7 +626,7 @@ impl TextCheck for Check {
         if is_generated(ctx.source) {
             return Vec::new();
         }
-        if is_in_fixture_dir(ctx.path) {
+        if is_in_fixture_dir(&ctx.match_path()) {
             return Vec::new();
         }
         // Files under a demonstration directory (`examples/`, `example/`,
@@ -635,7 +636,7 @@ impl TextCheck for Check {
         // `export default app`) that nothing imports. The root-only entry-point
         // check misses these nested mains, so reuse the same sample-dir
         // classifier `unused-file` uses to keep the two rules in agreement.
-        if is_sample_dir_path(ctx.path) {
+        if is_sample_dir_path(&ctx.match_path()) {
             return Vec::new();
         }
         // Fuzz harness source (`fuzz/`, `fuzz-afl/`, a cargo-fuzz `fuzz_targets/`):
@@ -646,7 +647,7 @@ impl TextCheck for Check {
         // importer is what makes a file an entry point, so "never imported
         // elsewhere in the project" carries no information here, and both
         // remediations the message offers would delete the target.
-        if crate::rules::path_utils::is_fuzz_harness_path(ctx.path) {
+        if crate::rules::path_utils::is_fuzz_harness_path(&ctx.match_path()) {
             return Vec::new();
         }
         if is_nextra_meta_file(ctx.path) {
@@ -683,6 +684,8 @@ impl TextCheck for Check {
             return Vec::new();
         }
         let canon = index.canonical(ctx.path);
+        // Dir-name checks read the path below the scan root.
+        let below_root = ctx.match_path();
 
         // User-declared entry files (server mains, CLI entries, workers) — never flagged.
         if ctx.project.entrypoints_contains(&canon) {
@@ -744,10 +747,11 @@ impl TextCheck for Check {
         // dead. Gated on the Nuxt dependency or the `unplugin-auto-import`
         // dependency (root or nearest `package.json`) so such a directory in a
         // project with neither stays subject to the rule.
-        if crate::rules::path_utils::is_nuxt_auto_imported_file(&canon)
-            && (ctx.project.is_nuxt_for_path(&canon)
-                || ctx.project.uses_unplugin_auto_import(&canon))
-        {
+        let auto_imported = crate::rules::path_utils::is_nuxt_auto_imported_file(&below_root);
+        let auto_import_on = || {
+            ctx.project.is_nuxt_for_path(&canon) || ctx.project.uses_unplugin_auto_import(&canon)
+        };
+        if auto_imported && auto_import_on() {
             return Vec::new();
         }
         // Quasar SSR server entry (`src-ssr/server.{js,ts}`) — the Quasar CLI
@@ -756,7 +760,7 @@ impl TextCheck for Check {
         // import, so every export has no importer yet is live. Gated on the
         // `quasar` dependency so a same-named file in a non-Quasar project stays
         // subject to the rule.
-        if crate::rules::path_utils::is_quasar_ssr_entry_file(&canon)
+        if crate::rules::path_utils::is_quasar_ssr_entry_file(&below_root)
             && ctx.project.is_quasar_for_path(&canon)
         {
             return Vec::new();
@@ -771,7 +775,7 @@ impl TextCheck for Check {
         // `@nuxtjs/mcp-toolkit` dependency (root or nearest `package.json`) so a
         // same-named directory layout in a project without the toolkit stays
         // subject to the rule.
-        if crate::rules::path_utils::is_nuxt_mcp_toolkit_file(&canon)
+        if crate::rules::path_utils::is_nuxt_mcp_toolkit_file(&below_root)
             && ctx.project.uses_nuxt_mcp_toolkit(&canon)
         {
             return Vec::new();
@@ -815,7 +819,7 @@ impl TextCheck for Check {
         // by a static TS import, so it has no importer yet is live. Gated on the
         // `functions/` directory so an ordinary lone `handler` export elsewhere
         // is still flagged. Hoisted out of the loop — one path-segment scan.
-        let in_serverless_functions_dir = is_in_serverless_functions_dir(&canon);
+        let in_serverless_functions_dir = is_in_serverless_functions_dir(&below_root);
 
         // Node.js ESM customization-hooks module: a `.mjs`/`.mts` module loaded
         // by the Node runtime through `--loader`/`--import` (or `register(...)`),
@@ -938,7 +942,7 @@ impl TextCheck for Check {
             // router by name, never through a static import. Path-convention-
             // based, so it covers monorepo route files whose framework
             // dependency is invisible to nearest-manifest detection.
-            if is_framework_route_export(&canon, &export.name) {
+            if is_framework_route_export(&below_root, &export.name) {
                 continue;
             }
             if in_serverless_functions_dir && export.name == SERVERLESS_HANDLER_EXPORT {
@@ -1485,6 +1489,21 @@ mod tests {
             "an unconsumed export must still be flagged: {diags:?}"
         );
         assert!(diags[0].message.contains("replacer"));
+    }
+
+    // A fixtures dir above the scan root exempts nothing.
+    #[test]
+    fn still_flags_dead_export_when_the_root_sits_under_a_fixtures_dir() {
+        for parent in ["fixtures", "__fixtures__", "testdata"] {
+            let utils = format!("{parent}/depot/scripts/utils.ts");
+            let index = format!("{parent}/depot/src/index.ts");
+            let files = [
+                (utils.as_str(), "export function replacer() {}\n"),
+                (index.as_str(), "export const anchor = 1;\n"),
+            ];
+            let (_dir, diags) = run_on_project(&files, &utils);
+            assert_eq!(diags.len(), 1, "{parent}: {diags:?}");
+        }
     }
 
     #[test]
@@ -2919,7 +2938,9 @@ mod tests {
             ),
             ("src/other.ts", "export const z = 1;\n"),
         ];
-        let (_dir, diags) = run_on_project(&files, "src/config.ts");
+        // The manifest roots the scan above `src/`. A root `config.ts` is exempt.
+        let (_dir, diags) =
+            run_on_project_with_pkg(Some(r#"{"name":"t"}"#), &files, "src/config.ts");
         assert_eq!(
             diags.len(),
             1,
@@ -2990,7 +3011,9 @@ mod tests {
             ("src/config.ts", "export default { name: 'app' };\n"),
             ("src/other.ts", "export const z = 1;\n"),
         ];
-        let (_dir, diags) = run_on_project(&files, "src/config.ts");
+        // The manifest roots the scan above `src/`. A root `config.ts` is exempt.
+        let (_dir, diags) =
+            run_on_project_with_pkg(Some(r#"{"name":"t"}"#), &files, "src/config.ts");
         assert_eq!(
             diags.len(),
             1,
@@ -3062,7 +3085,9 @@ mod tests {
             ("src/config.ts", "export const options = { vus: 10 };\n"),
             ("src/other.ts", "export const z = 1;\n"),
         ];
-        let (_dir, diags) = run_on_project(&files, "src/config.ts");
+        // The manifest roots the scan above `src/`. A root `config.ts` is exempt.
+        let (_dir, diags) =
+            run_on_project_with_pkg(Some(r#"{"name":"t"}"#), &files, "src/config.ts");
         assert_eq!(
             diags.len(),
             1,

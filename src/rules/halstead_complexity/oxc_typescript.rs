@@ -45,7 +45,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if is_test_or_script_file(ctx.path) {
+        if is_test_or_script_file(&ctx.match_path()) {
             return;
         }
         let (span_start, body_opt, is_method) = match node.kind() {

@@ -77,7 +77,7 @@ impl OxcCheck for Check {
         if !ctx.project.has_framework("elysia") {
             return Vec::new();
         }
-        if !is_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) {
             return Vec::new();
         }
 
@@ -103,7 +103,7 @@ impl OxcCheck for Check {
             return Vec::new();
         }
 
-        if has_composition_concern(ctx.path, ctx.source) {
+        if has_composition_concern(&ctx.match_path(), ctx.source) {
             return Vec::new();
         }
 

@@ -434,6 +434,22 @@ fn is_benchmark_or_profile_script(path: &std::path::Path) -> bool {
     })
 }
 
+/// Module shapes run for their effects, never imported for exports.
+const ENTRY_SHAPES: &[fn(&Program) -> bool] = &[
+    shape_is_test_setup,
+    is_vitest_bench_shape,
+    is_vanilla_extract_style_file,
+    is_server_entry_shape,
+    is_cli_main_entry_shape,
+    is_react_entry_shape,
+    is_framework_bootstrap_entry_shape,
+    is_gulp_task_file,
+    is_storybook_addon_file,
+    is_mcp_server_file,
+    is_data_generation_script,
+    is_entry_barrel_shape,
+];
+
 const TEST_RUNNER_HOOK_IDENTS: &[&str] =
     &["beforeAll", "beforeEach", "afterEach", "afterAll"];
 
@@ -1552,13 +1568,9 @@ fn is_tanstack_start_entry(path: &std::path::Path, project: &crate::project::Pro
     if !matches!(stem, "client" | "router" | "server" | "ssr") {
         return false;
     }
-    let s = path.to_string_lossy().replace('\\', "/");
+    let s = crate::rules::path_utils::path_for_matching(path, project.project_root.as_deref());
     s.contains("/app/client.") || s.contains("/app/router.")
         || s.contains("/app/server.") || s.contains("/app/ssr.")
-        || s == "app/client.ts" || s == "app/client.tsx"
-        || s == "app/router.ts" || s == "app/router.tsx"
-        || s == "app/server.ts" || s == "app/server.tsx"
-        || s == "app/ssr.ts" || s == "app/ssr.tsx"
 }
 
 /// True when `is_framework_entry_point` exempts `path` *only* because the
@@ -2614,9 +2626,10 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
+        let below_root = ctx.match_path();
         if ctx.file.path_segments.in_test_dir
-            || is_test_file(ctx.path)
-            || is_type_compilation_test_path(ctx.path)
+            || is_test_file(&below_root)
+            || is_type_compilation_test_path(&below_root)
             || is_dtslint_type_test(ctx.source)
         {
             return Vec::new();
@@ -2630,25 +2643,17 @@ impl OxcCheck for Check {
             return Vec::new();
         }
 
-        if is_test_setup_path(ctx.path)
+        let run_by_path = is_test_setup_path(&below_root)
+            || is_benchmark_or_profile_script(&below_root)
+            || is_audio_worklet_module(ctx.path);
+        let run_by_file = run_by_path
             || is_cli_entry(ctx.path, ctx.source)
-            || is_benchmark_or_profile_script(ctx.path)
-            || shape_is_test_setup(program)
-            || is_vitest_bench_shape(program)
-            || is_vanilla_extract_style_file(program)
-            || is_server_entry_shape(program)
-            || is_cli_main_entry_shape(program)
-            || is_react_entry_shape(program)
-            || is_vue_entry_shape(program, semantic)
-            || is_framework_bootstrap_entry_shape(program)
-            || is_gulp_task_file(program)
-            || is_storybook_addon_file(program)
-            || is_mcp_server_file(program)
-            || is_data_generation_script(program)
-            || is_entry_barrel_shape(program)
-            || is_audio_worklet_module(ctx.path)
-            || crate::oxc_helpers::declares_worker_global_scope(ctx.source, semantic)
-        {
+            || crate::oxc_helpers::declares_worker_global_scope(ctx.source, semantic);
+        let run_by_shape = || {
+            is_vue_entry_shape(program, semantic)
+                || ENTRY_SHAPES.iter().any(|is_entry| is_entry(program))
+        };
+        if run_by_file || run_by_shape() {
             return Vec::new();
         }
 
@@ -2662,8 +2667,8 @@ impl OxcCheck for Check {
                 .project_root
                 .as_deref()
                 .is_some_and(|root| is_top_level_script_dir_path(ctx.path, root))
-            || is_config_file(ctx.path)
-            || is_browser_asset_dir_path(ctx.path)
+            || is_config_file(&below_root)
+            || is_browser_asset_dir_path(&below_root)
         {
             return Vec::new();
         }

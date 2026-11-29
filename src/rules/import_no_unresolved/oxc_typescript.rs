@@ -27,7 +27,7 @@ impl OxcCheck for Check {
         // assembled into the generated project at scaffold time; their cross-file
         // relative imports resolve only after that assembly. In the unassembled
         // tree those siblings are absent, so the imports are not real errors.
-        if crate::rules::path_utils::is_scaffold_template_path(ctx.path) {
+        if crate::rules::path_utils::is_scaffold_template_path(&ctx.match_path()) {
             return Vec::new();
         }
 

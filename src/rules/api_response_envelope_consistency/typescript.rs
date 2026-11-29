@@ -158,7 +158,7 @@ fn find_offenses(source: &str) -> Vec<usize> {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !looks_like_api_path(ctx.path) {
+        if !looks_like_api_path(&ctx.match_path()) {
             return Vec::new();
         }
         find_offenses(ctx.source)

@@ -60,7 +60,7 @@ impl OxcCheck for Check {
         // Build-tool config files resolve JSON imports natively (Vite/esbuild/
         // Jest at tool startup), so the `type: "json"` attribute is neither
         // required nor conventional there.
-        if crate::rules::path_utils::is_config_file(ctx.path) {
+        if crate::rules::path_utils::is_config_file(&ctx.match_path()) {
             return;
         }
 

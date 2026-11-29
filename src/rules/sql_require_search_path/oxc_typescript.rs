@@ -20,7 +20,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if !super::is_migration_path(ctx.path) {
+        if !super::is_migration_path(&ctx.match_path()) {
             return Vec::new();
         }
 

@@ -19,7 +19,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !crate::rules::sql_helpers::is_migration_path(ctx.path) {
+        if !crate::rules::sql_helpers::is_migration_path(&ctx.match_path()) {
             return;
         }
         let (text, offset) = match node.kind() {

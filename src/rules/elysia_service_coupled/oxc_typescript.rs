@@ -23,7 +23,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        let path_str = ctx.path.to_string_lossy().to_lowercase();
+        let path_str = ctx.match_path().to_string_lossy().to_lowercase();
         if !path_str.contains("service") {
             return;
         }

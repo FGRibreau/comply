@@ -4115,7 +4115,8 @@ impl ProjectCtx {
         // Gated on the plugin dependency so a plain `mock/` directory in a project
         // without it stays subject to the rule; scoped to `default` so an ordinary
         // named export in a mock file is still flaggable.
-        if crate::rules::path_utils::is_vite_fake_server_mock_file(path)
+        let rel = crate::rules::path_utils::relative_to_root(path, self.project_root.as_deref());
+        if crate::rules::path_utils::is_vite_fake_server_mock_file(&rel)
             && self.uses_vite_plugin_fake_server(path)
         {
             names.insert("default");
@@ -4288,10 +4289,13 @@ impl ProjectCtx {
     /// when `path` matches that framework's own route-file convention, keeping a
     /// same-named export in an ordinary module flaggable.
     fn extend_route_magic_exports<'a>(&'a self, path: &Path, names: &mut FxHashSet<&'a str>) {
-        let is_param_matcher = crate::rules::path_utils::is_param_dir_file(path);
-        let is_nuxt_server_route = crate::rules::path_utils::is_nuxt_server_route_file(path);
-        let is_nuxt_plugin = crate::rules::path_utils::is_nuxt_plugin_file(path);
-        let is_nuxt_app_middleware = crate::rules::path_utils::is_nuxt_app_middleware_file(path);
+        use crate::rules::path_utils as pu;
+        // Dir-name checks read the path below the scan root.
+        let rel = pu::relative_to_root(path, self.project_root.as_deref());
+        let is_param_matcher = pu::is_param_dir_file(&rel);
+        let is_nuxt_server_route = pu::is_nuxt_server_route_file(&rel);
+        let is_nuxt_plugin = pu::is_nuxt_plugin_file(&rel);
+        let is_nuxt_app_middleware = pu::is_nuxt_app_middleware_file(&rel);
         if !is_param_matcher && !is_nuxt_server_route && !is_nuxt_plugin && !is_nuxt_app_middleware
         {
             return;
@@ -7181,7 +7185,7 @@ fn nearest_parsed_at<T>(
     Some(arc)
 }
 
-fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
+pub(crate) fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
     let start = common_ancestor(files)?;
     if let Some(dir) = walk_up_finding(&start, "package.json") {
         return Some(dir);

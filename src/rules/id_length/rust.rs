@@ -303,7 +303,7 @@ const CRYPTO_MARKERS: &[&str] = &[
 ///   2. the source `use`-imports a crypto crate (`use <marker>::…`,
 ///      `use <marker>;`, `use <marker> as …`).
 fn detect_crypto_context(ctx: &CheckCtx) -> bool {
-    let path = ctx.path.to_string_lossy().to_ascii_lowercase();
+    let path = ctx.match_path().to_string_lossy().to_ascii_lowercase();
     if CRYPTO_MARKERS.iter().any(|m| path_has_marker(&path, m)) {
         return true;
     }

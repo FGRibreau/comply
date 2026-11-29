@@ -11,7 +11,7 @@ const HELPER_PATTERNS: &[&str] = &["utils", "helpers", "util", "helper"];
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
         let line_count = ctx.source.lines().count();
-        let path_str = ctx.path.to_string_lossy();
+        let path_str = ctx.match_path().to_string_lossy().into_owned();
         let path_lower = path_str.to_lowercase();
 
         let limit = if HELPER_PATTERNS.iter().any(|p| path_lower.contains(p)) {

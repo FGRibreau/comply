@@ -92,7 +92,10 @@ pub fn is_config_file(path: &Path) -> bool {
         // docs-source convention directory (VitePress `docs/`/`.vitepress/`) is
         // a framework-consumed config entry point; a bare `config.ts` nested in
         // application source stays flaggable.
-        let has_dir_prefix = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
+        let has_dir_prefix = path.parent().is_some_and(|p| {
+            p.components()
+                .any(|c| matches!(c, std::path::Component::Normal(_)))
+        });
         let under_docs_convention = path
             .components()
             .any(|c| matches!(c.as_os_str().to_str(), Some("docs") | Some(".vitepress")));
@@ -1546,7 +1549,8 @@ const NUXT_MODULE_DEPS: &[&str] = &["@nuxt/kit", "@nuxt/module-builder"];
 /// the exemption to module build code, keeping a Nuxt *application* (which has no
 /// `@nuxt/kit`/`@nuxt/module-builder` dependency) subject to the rule.
 pub fn is_nuxt_module_runtime_file(path: &Path, project: &ProjectCtx) -> bool {
-    let is_runtime_seg = path.components().any(|c| {
+    let rel = relative_to_root(path, project.project_root.as_deref());
+    let is_runtime_seg = rel.components().any(|c| {
         matches!(c, std::path::Component::Normal(s)
         if s.to_str().is_some_and(|seg| {
             seg == "runtime" || seg == "client" || seg.starts_with("runtime-")
@@ -1766,7 +1770,8 @@ const NUXT_AUTO_LOADED_DIRS: &[&str] = &[
 /// in the file's nearest `package.json` directory, or a `nuxt` dependency) keeps
 /// these directory names flaggable in a project that is not Nuxt.
 fn is_nuxt_framework_entry(path: &Path, project: &ProjectCtx) -> bool {
-    if !has_path_segment(path, NUXT_AUTO_LOADED_DIRS) && !is_nuxt_server_route_file(path) {
+    let rel = relative_to_root(path, project.project_root.as_deref());
+    if !has_path_segment(&rel, NUXT_AUTO_LOADED_DIRS) && !is_nuxt_server_route_file(&rel) {
         return false;
     }
     project.is_nuxt_for_path(path)
@@ -1869,7 +1874,11 @@ pub(crate) fn generated_relative_paths() -> Vec<String> {
         "examples",
         "samples",
         "fixtures",
+        "__fixtures__",
+        "mocks",
         "__mocks__",
+        "generated",
+        "vendor",
         ".storybook",
         "src",
         "contest",
@@ -1892,7 +1901,7 @@ pub(crate) fn generated_relative_paths() -> Vec<String> {
 
 /// Each spelling of `rel`, with its scan mode's root.
 /// `p` is `--staged`, `./p` is `comply .`, `<root>/p` is `comply <root>`.
-/// Most roots sit under `app/`, `test/`, `lib/` or `e2e/`.
+/// Most roots sit under dirs that predicates name: `test/`, `fixtures/`, …
 #[cfg(test)]
 pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
     const ROOTS: &[&str] = &[
@@ -1903,6 +1912,7 @@ pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
         "/builds/groupe/test/projet",
         "/w/app/test/lib/e2e/depot",
         "/w/fixtures/components/ui/locales/lib/api/migrations/examples/__mocks__/depot",
+        "/w/fixtures/__fixtures__/mocks/__mocks__/generated/vendor/depot",
     ];
     let mut out = vec![
         (PathBuf::from(rel), PathBuf::new()),
@@ -3304,31 +3314,91 @@ mod aux_path_tests {
         }
     }
 
+    /// One `framework` project per scan root. One per path is slow.
+    fn projects_per_root(framework: &str) -> Vec<ProjectCtx> {
+        spellings("")
+            .into_iter()
+            .map(|(_, root)| {
+                let mut project = ProjectCtx::for_test_with_framework(framework);
+                project.project_root = Some(root);
+                project
+            })
+            .collect()
+    }
+
+    fn project_for<'a>(projects: &'a [ProjectCtx], root: Option<&Path>) -> &'a ProjectCtx {
+        let Some(project) = projects.iter().find(|p| p.project_root.as_deref() == root) else {
+            panic!("no project for root {root:?}");
+        };
+        project
+    }
+
+    /// Asserts `framework`'s entry checks answer alike for each spelling.
+    fn assert_entry_predicates_ignore_the_root(framework: &str) {
+        let projects = projects_per_root(framework);
+        assert_same_verdict_for_any_spelling(|path, root| {
+            let project = project_for(&projects, root);
+            (
+                is_framework_entry_point(path, project),
+                is_in_framework_entry_dir(path, project),
+            )
+        });
+    }
+
     // Neither scan mode nor clone location changes a verdict.
     #[test]
     fn shared_dir_predicates_ignore_the_spelling_and_the_root() {
         assert_same_verdict_for_any_spelling(path_for_matching);
         assert_same_verdict_for_any_spelling(is_extraneous_test_file);
-        for name in ["nextjs", "shadcn"] {
-            // One project per root: building one per path is slow.
-            let projects: Vec<ProjectCtx> = spellings("")
-                .into_iter()
-                .map(|(_, root)| {
-                    let mut project = ProjectCtx::for_test_with_framework(name);
-                    project.project_root = Some(root);
-                    project
-                })
-                .collect();
-            assert_same_verdict_for_any_spelling(|path, root| {
-                let Some(project) = projects.iter().find(|p| p.project_root.as_deref() == root)
-                else {
-                    panic!("no project for root {root:?}");
-                };
-                (
-                    is_framework_entry_point(path, project),
-                    is_in_framework_entry_dir(path, project),
-                )
-            });
-        }
+    }
+
+    // One test per framework. Slow disk lookups then run in parallel.
+    #[test]
+    fn nextjs_entry_predicates_ignore_the_root() {
+        assert_entry_predicates_ignore_the_root("nextjs");
+    }
+
+    #[test]
+    fn shadcn_entry_predicates_ignore_the_root() {
+        assert_entry_predicates_ignore_the_root("shadcn");
+    }
+
+    #[test]
+    fn nuxt_entry_predicates_ignore_the_root() {
+        assert_entry_predicates_ignore_the_root("nuxt");
+    }
+
+    // Rules and `FileCtx` hand dir-name checks the below-root path.
+    // The trap roots name fixtures/, mocks/, generated/ and vendor/.
+    #[test]
+    fn segment_predicates_ignore_the_spelling_and_the_root() {
+        use crate::rules::file_ctx::{FileCtx, is_generated_path};
+        let projects = projects_per_root("nuxt");
+        assert_same_verdict_for_any_spelling(|path, root| {
+            let project = project_for(&projects, root);
+            let file = FileCtx::build(path, "", crate::files::Language::TypeScript, project);
+            let below = crate::rules::backend::CheckCtx::for_test_full(path, "", project, &file)
+                .match_path();
+            let verdicts = [
+                is_mock_or_fixture_dir_path(&below),
+                is_generated_path(&below),
+                is_auto_mock_dir_path(&below),
+                is_test_scaffolding_path(&below),
+                is_developer_script_path(&below),
+                is_sample_dir_path(&below),
+                is_cargo_example_path(&below),
+                is_codemod_fixture_file(&below),
+                is_browser_asset_dir_path(&below),
+                is_config_file(&below),
+                crate::rules::rust_helpers::is_under_tests_dir(&below),
+                crate::rules::sql_helpers::is_migration_path(&below),
+            ];
+            (
+                file.path_segments,
+                file.is_generated,
+                file.is_migration,
+                verdicts,
+            )
+        });
     }
 }

@@ -29,7 +29,7 @@ impl OxcCheck for Check {
         let public_patterns = ctx
             .config
             .string_list("jsdoc-missing-example", "public_patterns", ctx.lang);
-        if !public_patterns.is_empty() && !crate::rules::path_utils::matches_any_glob(ctx.path, &public_patterns) {
+        if !public_patterns.is_empty() && !crate::rules::path_utils::matches_any_glob(&*ctx.relative_path(), &public_patterns) {
             return;
         }
 

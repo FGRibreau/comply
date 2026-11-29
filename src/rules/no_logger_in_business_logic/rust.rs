@@ -73,7 +73,7 @@ fn classify_bare_macro(name: &str, source: &str) -> Option<String> {
 }
 
 crate::ast_check! { on ["macro_invocation"] => |node, source, ctx, diagnostics|
-    if !is_business_logic_path(ctx.path) {
+    if !is_business_logic_path(&ctx.match_path()) {
         return;
     }
 

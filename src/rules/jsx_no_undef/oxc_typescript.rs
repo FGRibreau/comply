@@ -21,7 +21,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if crate::rules::path_utils::is_codemod_fixture_file(ctx.path) {
+        if crate::rules::path_utils::is_codemod_fixture_file(&ctx.match_path()) {
             return Vec::new();
         }
 

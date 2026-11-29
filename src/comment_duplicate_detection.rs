@@ -696,17 +696,21 @@ pub fn register() -> crate::rules::RuleDef {
 }
 
 /// A copy shared with `reference` reports on the `files` side.
+/// `root` is the scan root. Dir names are read below it.
 #[must_use]
 pub fn lint_files(
     files: &[&SourceFile],
     reference: &[&SourceFile],
+    root: Option<&Path>,
     config: &Config,
 ) -> Vec<Diagnostic> {
     let is_checked = |f: &&SourceFile| {
+        let path = crate::rules::path_utils::path_for_matching(&f.path, root);
+        let path = Path::new(&path);
         is_target_language(f.language)
-            && !crate::rules::file_ctx::scan_path(&f.path).is_relaxed_dir
-            && !crate::rules::file_ctx::is_generated_path(&f.path)
-            && !is_locale_path(&f.path)
+            && !crate::rules::file_ctx::scan_path(path).is_relaxed_dir
+            && !crate::rules::file_ctx::is_generated_path(path)
+            && !is_locale_path(path)
     };
     let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
     let reference_count = checked.len();
@@ -1806,7 +1810,7 @@ mod tests {
     }
 
     fn run(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        lint_files(files, &[], &Config::default())
+        lint_files(files, &[], None, &Config::default())
     }
 
     const C1: &str = "\
@@ -4878,7 +4882,7 @@ pub fn aes128_decrypt(x: u8) -> u8 { x }
         let dir = tempfile::TempDir::new().unwrap();
         let changed = write(&dir, "a.ts", C1);
         let original = write(&dir, "z.ts", &format!("const pad = 0;\n{C1}"));
-        let diags = lint_files(&[&changed], &[&original], &Config::default());
+        let diags = lint_files(&[&changed], &[&original], None, &Config::default());
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].path.as_ref(), changed.path.as_path());
         assert!(

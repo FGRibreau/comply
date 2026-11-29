@@ -24,7 +24,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        let path_str = ctx.path.to_string_lossy();
+        let path_str = ctx.match_path().to_string_lossy().into_owned();
         if !path_str.contains("service") {
             return;
         }

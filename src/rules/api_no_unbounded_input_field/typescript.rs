@@ -447,10 +447,10 @@ impl crate::rules::backend::AstCheck for Check {
         let source = ctx.source.as_bytes();
         let mut diagnostics = Vec::new();
 
-        if !looks_like_api_path(ctx.path) {
+        if !looks_like_api_path(&ctx.match_path()) {
             return diagnostics;
         }
-        if is_test_file(ctx.path) {
+        if is_test_file(&ctx.match_path()) {
             return diagnostics;
         }
         // A `"use client"` file validates a browser form, not a server request body.

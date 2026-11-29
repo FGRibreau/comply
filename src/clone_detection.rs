@@ -13,6 +13,8 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
 use crate::parsing;
+use crate::rules::path_utils::path_for_matching;
+use std::path::{Path, PathBuf};
 
 pub const RULE_ID: &str = "no-clones";
 /// Polynomial multiplier for the sliding-window Rabin-Karp hash.
@@ -58,8 +60,9 @@ pub fn register() -> crate::rules::RuleDef {
     }
 }
 
+/// `root` is the scan root. Dir names are read below it.
 #[must_use]
-pub fn lint_files(files: &[&SourceFile], config: &Config) -> Vec<Diagnostic> {
+pub fn lint_files(files: &[&SourceFile], root: Option<&Path>, config: &Config) -> Vec<Diagnostic> {
     // One window serves all languages; lookup language is immaterial.
     let min_tokens = config.threshold(RULE_ID, "min_tokens", Language::TypeScript);
     let min_distinct_trigrams =
@@ -75,14 +78,14 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Vec<Diagnostic> {
     // machine-emitted and structurally repetitive by design. Drop both up front
     // so a relaxed file is neither reported nor used as a canonical match, and
     // downstream `file_data`/`files` indices stay internally consistent.
-    let files: Vec<&SourceFile> = files
+    let (files, match_paths): (Vec<&SourceFile>, Vec<PathBuf>) = files
         .iter()
-        .copied()
-        .filter(|file| {
-            !crate::rules::file_ctx::scan_path(&file.path).is_relaxed_dir
-                && !crate::rules::file_ctx::is_generated_path(&file.path)
+        .map(|file| (*file, PathBuf::from(path_for_matching(&file.path, root))))
+        .filter(|(_, path)| {
+            !crate::rules::file_ctx::scan_path(path).is_relaxed_dir
+                && !crate::rules::file_ctx::is_generated_path(path)
         })
-        .collect();
+        .unzip();
 
     if files.len() < 2 {
         return vec![];
@@ -98,6 +101,7 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Vec<Diagnostic> {
         &mut raw,
         &file_data,
         &files,
+        &match_paths,
         min_tokens,
         min_distinct_trigrams,
     )
@@ -263,6 +267,7 @@ fn merge_and_emit(
     raw: &mut Vec<RawClone>,
     file_data: &[Option<FileTokens>],
     files: &[&SourceFile],
+    match_paths: &[PathBuf],
     min_tokens: usize,
     min_distinct_trigrams: usize,
 ) -> Vec<Diagnostic> {
@@ -452,15 +457,15 @@ fn merge_and_emit(
             let gap = total.saturating_sub(covered);
             let small_gap = gap > 0 && gap <= sibling_gap_max;
             let name_siblings =
-                gap > 0 && are_symmetric_name_pair(&files[*rfi].path, &files[*cfi].path);
-            let locale_variants = are_locale_variant_pair(&files[*rfi].path, &files[*cfi].path);
+                gap > 0 && are_symmetric_name_pair(&match_paths[*rfi], &match_paths[*cfi]);
+            let locale_variants = are_locale_variant_pair(&match_paths[*rfi], &match_paths[*cfi]);
             let scaffold_variants =
-                are_scaffold_template_pair(&files[*rfi].path, &files[*cfi].path);
-            let test_spec_siblings = are_test_spec_siblings(&files[*rfi].path, &files[*cfi].path);
-            let theme_variants = are_theme_palette_pair(&files[*rfi].path, &files[*cfi].path);
+                are_scaffold_template_pair(&match_paths[*rfi], &match_paths[*cfi]);
+            let test_spec_siblings = are_test_spec_siblings(&match_paths[*rfi], &match_paths[*cfi]);
+            let theme_variants = are_theme_palette_pair(&match_paths[*rfi], &match_paths[*cfi]);
             let complete_streaming_variants =
-                are_complete_streaming_pair(&files[*rfi].path, &files[*cfi].path);
-            let arch_siblings = are_arch_sibling_pair(&files[*rfi].path, &files[*cfi].path);
+                are_complete_streaming_pair(&match_paths[*rfi], &match_paths[*cfi]);
+            let arch_siblings = are_arch_sibling_pair(&match_paths[*rfi], &match_paths[*cfi]);
             let cross_crate = is_cross_cargo_crate_pair(*rfi, *cfi, files, &mut crate_root_memo);
             let cross_npm = is_cross_npm_package_pair(*rfi, *cfi, files, &mut package_root_memo);
             if small_gap
@@ -1381,7 +1386,7 @@ mod tests {
     const MIN_TOKENS: usize = 100;
 
     fn lint_files(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        super::lint_files(files, &Config::default())
+        super::lint_files(files, None, &Config::default())
     }
 
     /// Lints `files` under a `comply.toml` in `dir` lowering both thresholds.
@@ -1391,7 +1396,7 @@ mod tests {
             "[rules.no-clones]\nmin_tokens = 20\nmin_distinct_trigrams = 15\n",
         )
         .unwrap();
-        super::lint_files(files, &Config::load_from(dir.path()).unwrap())
+        super::lint_files(files, None, &Config::load_from(dir.path()).unwrap())
     }
 
     #[test]
@@ -1867,7 +1872,8 @@ mod tests {
             .collect();
         // Second run: starts after a gap → separate clone, also long enough.
         raw.extend((0..50).map(|k| (0usize, 10 + 50 + k, 20 + 50 + k, 1usize, 50 + k, 80 + k)));
-        let diags = merge_and_emit(&mut raw, &file_data, &file_refs, MIN_TOKENS, 145);
+        let paths: Vec<PathBuf> = file_refs.iter().map(|f| f.path.clone()).collect();
+        let diags = merge_and_emit(&mut raw, &file_data, &file_refs, &paths, MIN_TOKENS, 145);
         assert_eq!(diags.len(), 2);
     }
 

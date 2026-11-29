@@ -107,7 +107,7 @@ impl OxcCheck for Check {
             // statement IS the assertion ("this property exists"), never
             // accidental dead code. Gated on the type-test path convention so
             // the same shape stays flagged in ordinary source files.
-            if is_bare_member_access(expr) && is_type_test_file(ctx.path) {
+            if is_bare_member_access(expr) && is_type_test_file(&ctx.match_path()) {
                 continue;
             }
 

@@ -153,7 +153,7 @@ impl AstCheck for Check {
         // cargo-fuzz targets deliberately deserialize random/malformed bytes;
         // `deny_unknown_fields` would reject inputs before the fuzz target can
         // exercise the serde code paths.
-        if crate::rules::path_utils::is_fuzz_targets_path(ctx.path) {
+        if crate::rules::path_utils::is_fuzz_targets_path(&ctx.match_path()) {
             return;
         }
 
@@ -367,10 +367,10 @@ fn is_opaque_round_trip_struct(
     attrs: &[String],
 ) -> bool {
     let source = ctx.source.as_bytes();
-    if !is_effectively_pub(struct_node, source, ctx.path)
-        || !crate_has_external_consumers(ctx.project, ctx.path)
-        || !attrs.iter().any(|a| derives_serialize(a))
-    {
+    let root = ctx.project.project_root.as_deref();
+    let reachable = is_effectively_pub(struct_node, source, ctx.path, root)
+        && crate_has_external_consumers(ctx.project, ctx.path);
+    if !reachable || !attrs.iter().any(|a| derives_serialize(a)) {
         return false;
     }
     named_fields(struct_node).is_some_and(|fields| {

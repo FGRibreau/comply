@@ -35,7 +35,7 @@ impl OxcCheck for Check {
     ) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
 
-        if !is_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) {
             return diagnostics;
         }
         if !crate::rules::playwright::is_playwright_context(ctx) {

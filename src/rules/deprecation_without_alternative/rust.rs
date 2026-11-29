@@ -1,7 +1,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 
 crate::ast_check! { on ["attribute_item"] => |node, source, ctx, diagnostics|
-    if crate::rules::rust_helpers::is_under_tests_dir(ctx.path) {
+    if crate::rules::rust_helpers::is_under_tests_dir(&ctx.match_path()) {
         return;
     }
 

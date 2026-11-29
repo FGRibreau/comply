@@ -663,7 +663,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if !is_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) {
             return Vec::new();
         }
 

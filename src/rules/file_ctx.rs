@@ -158,8 +158,8 @@ impl FileCtx {
             classify_rsc(project.framework, directives, &path_segments, path, project);
         let is_generated = is_generated_content(source)
             || is_generated_filename(path)
-            || is_in_generated_dir(path)
-            || crate::rules::path_utils::is_build_artifact_path(path);
+            || is_in_generated_dir(&rel)
+            || crate::rules::path_utils::is_build_artifact_path(&rel);
         let is_minified = scan_minified(path, source);
         let is_migration = path_segments.in_migration_dir || implements_migration_interface(source);
         FileCtx {

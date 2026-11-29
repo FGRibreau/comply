@@ -21,8 +21,8 @@ const COMMENT_PATTERNS: &[&str] = &[
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
         if !ctx.file.path_segments.in_test_dir
-            && !ctx.path.to_string_lossy().contains(".test.")
-            && !ctx.path.to_string_lossy().contains(".spec.")
+            && !ctx.match_path().to_string_lossy().contains(".test.")
+            && !ctx.match_path().to_string_lossy().contains(".spec.")
         {
             return Vec::new();
         }

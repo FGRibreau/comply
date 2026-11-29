@@ -61,7 +61,7 @@ impl GeneratedShapeIndex {
     pub fn build(candidates: &[PathBuf], globs: &[String], root: Option<&Path>) -> Self {
         let mut generated: Vec<&PathBuf> = candidates
             .iter()
-            .filter(|path| is_generated_output(path, globs))
+            .filter(|path| is_generated_output(path, globs, root))
             .collect();
         // Two candidate sources (the linted set and the declaration-file walk)
         // can name the same file, and their order is the walk's, not the disk's.
@@ -118,12 +118,16 @@ impl GeneratedShapeIndex {
 /// `openapi-ts.config.ts` sits under a `**/openapi*.ts` glob — and reading a
 /// config's option types as a contract would put every project's `Options` type
 /// up for redeclaration.
-fn is_generated_output(path: &Path, globs: &[String]) -> bool {
-    if crate::rules::path_utils::is_config_file(path) {
+///
+/// Globs and dir names both read `path` below `root`.
+fn is_generated_output(path: &Path, globs: &[String], root: Option<&Path>) -> bool {
+    use crate::rules::path_utils::{path_for_matching, relative_to_root};
+    let match_path = PathBuf::from(path_for_matching(path, root));
+    if crate::rules::path_utils::is_config_file(&match_path) {
         return false;
     }
-    crate::rules::path_utils::matches_any_glob(path, globs)
-        || crate::rules::file_ctx::is_generated_path(path)
+    crate::rules::path_utils::matches_any_glob(&*relative_to_root(path, root), globs)
+        || crate::rules::file_ctx::is_generated_path(&match_path)
 }
 
 /// `path` relative to `root`, or the path itself when it does not sit under it.

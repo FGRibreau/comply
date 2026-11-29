@@ -50,7 +50,7 @@ impl OxcCheck for Check {
         // evaluated by Node at build time and never shipped to the browser, so reading
         // `process.env` there is the canonical way to access build/CI env — not a
         // client-runtime mistake.
-        if crate::rules::path_utils::is_config_file(ctx.path) {
+        if crate::rules::path_utils::is_config_file(&ctx.match_path()) {
             return;
         }
         // Files under a Nuxt/Nitro `server/` directory (e.g. `server/api/icon.ts`,
@@ -58,7 +58,7 @@ impl OxcCheck for Check {
         // is always available and is the canonical way to read env —
         // `useRuntimeConfig()` is a Vue/app composable that does not apply in raw
         // server-runtime code.
-        if crate::rules::path_utils::is_nuxt_server_dir_file(ctx.path) {
+        if crate::rules::path_utils::is_nuxt_server_dir_file(&ctx.match_path()) {
             return;
         }
         // A Nuxt module definition (`defineNuxtModule` from `@nuxt/kit`) is evaluated

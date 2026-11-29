@@ -253,7 +253,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if is_excluded_path(ctx.path) {
+        if is_excluded_path(&ctx.match_path()) {
             return;
         }
         match node.kind() {

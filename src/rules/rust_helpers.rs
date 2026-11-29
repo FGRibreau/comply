@@ -3437,8 +3437,10 @@ pub fn is_inside_non_public_module(node: Node, source: &[u8]) -> bool {
 /// this rather than bare [`is_pub`], and pair it with
 /// [`crate_has_external_consumers`]: this one asks whether the item is
 /// reachable, that one whether anything outside the crate can reach it at all.
-pub fn is_effectively_pub(item: Node, source: &[u8], path: &Path) -> bool {
-    if !is_pub(item, source) || file_is_non_library_target(path) {
+///
+/// `root` is the scan root: target dirs are read below it.
+pub fn is_effectively_pub(item: Node, source: &[u8], path: &Path, root: Option<&Path>) -> bool {
+    if !is_pub(item, source) || file_is_non_library_target(path, root) {
         return false;
     }
     let Some(item_name) = item
@@ -3488,13 +3490,15 @@ fn lexical_module_names(item: Node, source: &[u8], item_name: &str) -> Option<Ve
 ///
 /// A `main.rs` with no sibling `lib.rs` is the root of a binary-only crate;
 /// [`crate_has_external_consumers`] answers for that whole package.
-fn file_is_non_library_target(path: &Path) -> bool {
+fn file_is_non_library_target(path: &Path, root: Option<&Path>) -> bool {
     use crate::rules::path_utils::{
         is_cargo_bin_target_path, is_cargo_non_library_target_dir_path, is_rust_build_script,
+        relative_to_root,
     };
+    let rel = relative_to_root(path, root);
     if is_rust_build_script(path)
-        || is_cargo_bin_target_path(path)
-        || is_cargo_non_library_target_dir_path(path)
+        || is_cargo_bin_target_path(&rel)
+        || is_cargo_non_library_target_dir_path(&rel)
     {
         return true;
     }
@@ -3544,7 +3548,7 @@ pub fn crate_has_external_consumers(project: &ProjectCtx, path: &Path) -> bool {
 /// needs the `#[cfg(test)] mod …;` chain pairs the two behind its own cheap
 /// filter, as `no-timing-attack` does.
 pub fn is_test_code(node: Node, source: &[u8], ctx: &crate::rules::backend::CheckCtx) -> bool {
-    is_under_tests_dir(ctx.path) || is_in_test_context(node, source)
+    is_under_tests_dir(&ctx.match_path()) || is_in_test_context(node, source)
 }
 
 /// True when `node` sits in code compiled into a Rust library target that some
@@ -3584,7 +3588,9 @@ pub fn is_library_code(node: Node, source: &[u8], ctx: &crate::rules::backend::C
     if ctx.project.in_mdbook_project(ctx.path) {
         return false;
     }
-    if crate::rules::path_utils::is_rust_build_script(ctx.path) || is_binary_entry_point(ctx.path) {
+    if crate::rules::path_utils::is_rust_build_script(ctx.path)
+        || is_binary_entry_point(&ctx.match_path())
+    {
         return false;
     }
     let Some(manifest) = ctx.project.nearest_cargo_manifest(ctx.path) else {
@@ -11852,7 +11858,7 @@ mod tests {
             let func = first_of_kind(tree.root_node(), "function_item")
                 .expect("snippet should contain a function_item");
             assert_eq!(
-                is_effectively_pub(func, src.as_bytes(), path),
+                is_effectively_pub(func, src.as_bytes(), path, None),
                 expected,
                 "is_effectively_pub mismatch for `{src}`"
             );
@@ -11929,7 +11935,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, child_src.as_bytes(), &child_path),
+                is_effectively_pub(item, child_src.as_bytes(), &child_path, None),
                 expected,
                 "is_effectively_pub mismatch for parent `{parent_src}`"
             );
@@ -11956,7 +11962,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, inner_src.as_bytes(), &inner_path),
+                is_effectively_pub(item, inner_src.as_bytes(), &inner_path, None),
                 expected,
                 "is_effectively_pub mismatch for crate root `{root_decl}`"
             );
@@ -11982,7 +11988,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, custom_src.as_bytes(), &custom_path),
+                is_effectively_pub(item, custom_src.as_bytes(), &custom_path, None),
                 expected,
                 "is_effectively_pub mismatch for crate root `{root_decl}`"
             );
@@ -12022,7 +12028,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, src.as_bytes(), path),
+                is_effectively_pub(item, src.as_bytes(), path, None),
                 expected,
                 "is_effectively_pub mismatch for `{src}`"
             );
@@ -12067,7 +12073,7 @@ mod tests {
         ] {
             let path = dir.path().join(rel);
             assert_eq!(
-                is_effectively_pub(item, src.as_bytes(), &path),
+                is_effectively_pub(item, src.as_bytes(), &path, None),
                 expected,
                 "is_effectively_pub mismatch for `{rel}`"
             );
@@ -12094,7 +12100,7 @@ mod tests {
             let item = first_of_kind(tree.root_node(), "struct_item")
                 .expect("snippet should contain a struct_item");
             assert_eq!(
-                is_effectively_pub(item, engine_src.as_bytes(), &engine_path),
+                is_effectively_pub(item, engine_src.as_bytes(), &engine_path, None),
                 expected,
                 "is_effectively_pub mismatch for crate root `{root_decl}`"
             );

@@ -310,7 +310,7 @@ impl OxcCheck for Check {
         if is_media_query_path(ctx.path) {
             return;
         }
-        if is_developer_script_path(ctx.path) {
+        if is_developer_script_path(&ctx.match_path()) {
             return;
         }
         if let Some(name) = enclosing_fn_name(node, semantic)

@@ -199,24 +199,31 @@ pub fn register() -> crate::rules::RuleDef {
 }
 
 /// A copy shared with `reference` reports on the `files` side.
+/// `root` is the scan root. Dir names are read below it.
 #[must_use]
 pub fn lint_files(
     files: &[&SourceFile],
     reference: &[&SourceFile],
+    root: Option<&std::path::Path>,
     config: &Config,
 ) -> Vec<Diagnostic> {
+    let match_path = |f: &SourceFile| {
+        std::path::PathBuf::from(crate::rules::path_utils::path_for_matching(&f.path, root))
+    };
     // Sample/example/docs/fixture/fuzz-harness dirs hold intentionally
     // self-contained, duplicated code; generated files are machine-emitted. Drop
     // both so a relaxed file is neither reported nor used as a canonical match.
     let is_checked = |f: &&SourceFile| {
+        let path = match_path(f);
         is_target_language(f.language)
-            && !crate::rules::file_ctx::scan_path(&f.path).is_relaxed_dir
-            && !crate::rules::file_ctx::is_generated_path(&f.path)
+            && !crate::rules::file_ctx::scan_path(&path).is_relaxed_dir
+            && !crate::rules::file_ctx::is_generated_path(&path)
     };
     let mut checked: Vec<&SourceFile> = reference.iter().copied().filter(is_checked).collect();
     let reference_count = checked.len();
     checked.extend(files.iter().copied().filter(is_checked));
     let files = checked;
+    let match_paths: Vec<std::path::PathBuf> = files.iter().map(|f| match_path(f)).collect();
 
     if files.len() < 2 {
         return vec![];
@@ -317,8 +324,8 @@ pub fn lint_files(
             // infrastructure (`test-helpers/`, `__mocks__/`) is still reported —
             // there extraction is the right fix.
             if crate::clone_detection::are_test_spec_siblings(
-                &files[entry.file_idx].path,
-                &files[canonical.file_idx].path,
+                &match_paths[entry.file_idx],
+                &match_paths[canonical.file_idx],
             ) {
                 continue;
             }
@@ -947,7 +954,7 @@ mod tests {
     }
 
     fn run(files: &[&SourceFile]) -> Vec<Diagnostic> {
-        lint_files(files, &[], &Config::default())
+        lint_files(files, &[], None, &Config::default())
     }
 
     /// Drop a `package.json` (so a file under it resolves to that package root)

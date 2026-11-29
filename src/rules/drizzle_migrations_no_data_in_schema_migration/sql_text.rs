@@ -28,7 +28,7 @@ fn line_has_dml(upper: &str) -> bool {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !is_migration_file(ctx.path) {
+        if !is_migration_file(&ctx.match_path()) {
             return Vec::new();
         }
         let mut ddl_line: Option<usize> = None;

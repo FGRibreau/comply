@@ -20,7 +20,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !is_migration_path(ctx.path) {
+        if !is_migration_path(&ctx.match_path()) {
             return;
         }
         let span = match node.kind() {

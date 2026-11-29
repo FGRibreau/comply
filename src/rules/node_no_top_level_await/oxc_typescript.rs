@@ -62,9 +62,9 @@ impl OxcCheck for Check {
         };
 
         if crate::rules::module_system::is_es_module_context_cached(ctx)
-            || is_test_file(ctx.path)
-            || crate::rules::path_utils::is_auto_mock_dir_path(ctx.path)
-            || is_script_file(ctx.path, ctx.source)
+            || is_test_file(&ctx.match_path())
+            || crate::rules::path_utils::is_auto_mock_dir_path(&ctx.match_path())
+            || is_script_file(&ctx.match_path(), ctx.source)
             || ctx.project.is_script_entry_file(ctx.path)
             || is_entrypoint(ctx.source)
         {

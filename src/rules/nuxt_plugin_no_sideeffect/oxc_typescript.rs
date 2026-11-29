@@ -31,7 +31,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if !is_plugin_file(ctx.path) {
+        if !is_plugin_file(&ctx.match_path()) {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();

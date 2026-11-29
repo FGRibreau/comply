@@ -755,12 +755,13 @@ impl PostFilter for CompositeFilter {
     fn keep_with_project(
         &self,
         diag: &crate::diagnostic::Diagnostic,
+        on_disk: &std::path::Path,
         source: Option<&str>,
         project: &crate::project::ProjectCtx,
     ) -> bool {
         self.0
             .iter()
-            .all(|f| f.keep_with_project(diag, source, project))
+            .all(|f| f.keep_with_project(diag, on_disk, source, project))
     }
 }
 

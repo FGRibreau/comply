@@ -69,7 +69,7 @@ impl AstCheck for Check {
         if !is_sleep_call(name) {
             return;
         }
-        if is_under_tests_dir(ctx.path) {
+        if is_under_tests_dir(&ctx.match_path()) {
             return;
         }
         if !is_test_code(node, source_bytes, ctx) {

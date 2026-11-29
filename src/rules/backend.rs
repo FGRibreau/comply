@@ -40,6 +40,10 @@ use std::sync::Arc;
 /// `source` is the full text of the file the diagnostic points to, loaded at
 /// most once per file per `lint_files()` call. Rules that only need the path
 /// or the diagnostic message can ignore `source`.
+///
+/// The dispatcher writes `diag.path` below the scan root, as `/a/b`.
+/// Dir-name checks then never see the root's own parent dirs.
+/// `on_disk` is the file itself, for manifest lookups.
 pub trait PostFilter: Send + Sync {
     fn keep(&self, diag: &Diagnostic, source: Option<&str>) -> bool;
 
@@ -52,10 +56,11 @@ pub trait PostFilter: Send + Sync {
     fn keep_with_project(
         &self,
         diag: &Diagnostic,
+        on_disk: &Path,
         source: Option<&str>,
         project: &ProjectCtx,
     ) -> bool {
-        let _ = project;
+        let _ = (on_disk, project);
         self.keep(diag, source)
     }
 }
@@ -88,6 +93,19 @@ impl<'a> CheckCtx<'a> {
     /// O(n²) on large files (the guard is file-constant but `run` is per-node).
     pub fn source_contains(&self, needle: &str) -> bool {
         crate::oxc_helpers::source_contains(self.source, needle)
+    }
+
+    /// `path` below the scan root, written `/a/b`.
+    /// Dir-name predicates read this, never the raw `path`.
+    /// The root's own parent dirs then never match.
+    pub fn match_path(&self) -> std::path::PathBuf {
+        let root = self.project.project_root.as_deref();
+        crate::rules::path_utils::path_for_matching(self.path, root).into()
+    }
+
+    /// `path` below the scan root, for root-anchored globs.
+    pub fn relative_path(&self) -> std::borrow::Cow<'a, Path> {
+        crate::rules::path_utils::relative_to_root(self.path, self.project.project_root.as_deref())
     }
 }
 

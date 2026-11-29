@@ -234,7 +234,7 @@ impl OxcCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         // Dynamic test registration — loop is intentional.
-        if is_test_file(ctx.path) {
+        if is_test_file(&ctx.match_path()) {
             let parent = semantic.nodes().parent_node(node.id());
             if let AstKind::CallExpression(call) = parent.kind()
                 && callee_is_test_registrar(&call.callee)

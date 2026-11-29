@@ -48,7 +48,7 @@ impl AstCheck for Check {
         // Top-level format helpers (`z.email()` etc.) only exist in zod v4.
         // Skip zod's own backward-compat sources, where the chained API is the
         // one being maintained, not a consumer choosing an inferior form.
-        if path_has_v3_segment(ctx.path) || is_zod_classic_compat_source(ctx) {
+        if path_has_v3_segment(&ctx.match_path()) || is_zod_classic_compat_source(ctx) {
             return;
         }
         // Only fire when the nearest package.json proves zod resolves to v4+.
@@ -146,7 +146,7 @@ fn path_has_v3_segment(path: &std::path::Path) -> bool {
 /// so a consumer's unrelated `classic/` directory is still nudged.
 fn is_zod_classic_compat_source(ctx: &CheckCtx) -> bool {
     let in_classic_dir = ctx
-        .path
+        .match_path()
         .components()
         .any(|c| c.as_os_str().to_str() == Some("classic"));
     if !in_classic_dir {

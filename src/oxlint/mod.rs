@@ -177,8 +177,9 @@ pub fn lint_files(
     // banner (e.g. ANTLR's `// Generated from … by …`) or minified/compiled
     // content (e.g. suffix-less Emscripten output whose lines run thousands of
     // characters), so the delegated rules drop them exactly as the engine does.
+    let root = project.project_root.as_deref();
     all.retain(|d| {
-        if crate::rules::file_ctx::is_generated_path(d.path.as_ref()) {
+        if crate::rules::file_ctx::is_generated_path(&below_root_view(d, root).path) {
             return false;
         }
         let source = source_cache
@@ -202,9 +203,10 @@ pub fn lint_files(
                 .entry(d.path.to_path_buf())
                 .or_insert_with(|| std::fs::read_to_string(d.path.as_ref()).ok())
                 .as_deref();
+            let below_root = below_root_view(d, root);
             filter_vec
                 .iter()
-                .all(|f| f.keep_with_project(d, source, project))
+                .all(|f| f.keep_with_project(&below_root, &d.path, source, project))
         });
     }
 
@@ -232,6 +234,18 @@ pub fn lint_files(
 /// Limitation: a fixture consumed only through a namespace import
 /// (`import * as ns from './foo.spec'`) is not seen here — `get_usages` does not
 /// record namespace imports per name — so such a file is still flagged.
+/// `diag`, its path written `/a/b` below the scan root.
+/// Dir-name checks read this form, never the path on disk.
+fn below_root_view(diag: &Diagnostic, root: Option<&Path>) -> Diagnostic {
+    let path = crate::rules::path_utils::path_for_matching(&diag.path, root);
+    Diagnostic {
+        path: Path::new(&path).into(),
+        rule_id: diag.rule_id.clone(),
+        message: diag.message.clone(),
+        ..*diag
+    }
+}
+
 fn keep_jest_no_export(diag: &Diagnostic, project: &ProjectCtx) -> bool {
     if diag.rule_id.as_ref() != "jest-no-export" {
         return true;

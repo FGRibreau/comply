@@ -44,10 +44,10 @@ impl AstCheck for Check {
         _state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if ctx.file.path_segments.in_test_dir || is_test_path(ctx.path) {
+        if ctx.file.path_segments.in_test_dir || is_test_path(&ctx.match_path()) {
             return;
         }
-        if ctx.path.to_string_lossy().contains("/examples/") {
+        if ctx.match_path().to_string_lossy().contains("/examples/") {
             return;
         }
         let source_bytes = ctx.source.as_bytes();

@@ -150,10 +150,10 @@ impl OxcCheck for Check {
         if !is_barrel_path(module) {
             return;
         }
-        if is_tanstack_route_file(ctx.path) {
+        if is_tanstack_route_file(&ctx.match_path()) {
             return;
         }
-        if is_test_file(ctx.path) {
+        if is_test_file(&ctx.match_path()) {
             return;
         }
         if ctx.file.path_segments.in_aux_dir {

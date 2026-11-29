@@ -607,13 +607,13 @@ impl PostFilter for NoConsoleFilter {
     fn keep_with_project(
         &self,
         diag: &crate::diagnostic::Diagnostic,
+        on_disk: &std::path::Path,
         source: Option<&str>,
         project: &crate::project::ProjectCtx,
     ) -> bool {
-        if is_cli_tool_package(&diag.path, project)
-            || project.is_script_tooling_module(&diag.path)
-            || is_in_top_level_script_dir(&diag.path, project)
-        {
+        let script_package =
+            is_cli_tool_package(on_disk, project) || project.is_script_tooling_module(on_disk);
+        if script_package || is_in_top_level_script_dir(on_disk, project) {
             return false;
         }
         self.keep(diag, source)
@@ -1475,7 +1475,7 @@ mod tests {
             severity: Severity::Error,
             span: None,
         };
-        FILTER.keep_with_project(&d, Some(source), &project)
+        FILTER.keep_with_project(&d, &file, Some(source), &project)
     }
 
     #[test]
@@ -1530,7 +1530,12 @@ mod tests {
         let file = dir.path().join(rel_file);
         let source = std::fs::read_to_string(&file).unwrap();
         crate::oxc_helpers::reset_file_caches();
-        FILTER.keep_with_project(&diag(file.to_str().unwrap()), Some(&source), &project)
+        FILTER.keep_with_project(
+            &diag(file.to_str().unwrap()),
+            &file,
+            Some(&source),
+            &project,
+        )
     }
 
     const LUXON_PKG: &str = r#"{"name":"luxon","main":"./src/luxon.js"}"#;

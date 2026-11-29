@@ -135,7 +135,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if ctx.file.path_segments.in_test_dir || is_test_path(ctx.path) {
+        if ctx.file.path_segments.in_test_dir || is_test_path(&ctx.match_path()) {
             return;
         }
 

@@ -268,16 +268,16 @@ mod tests {
         let cfg = Config::default();
         let requested = vec![comment_duplicate_detection::RULE_ID.to_string()];
 
-        let diags = run_cross_file_rules(&requested, &[&a, &b], &cfg);
+        let diags = run_cross_file_rules(&requested, &[&a, &b], None, &cfg);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule_id, comment_duplicate_detection::RULE_ID);
 
         // A detector not named in the filter is not dispatched.
         let unrelated = vec!["boolean-naming".to_string()];
-        assert!(run_cross_file_rules(&unrelated, &[&a, &b], &cfg).is_empty());
+        assert!(run_cross_file_rules(&unrelated, &[&a, &b], None, &cfg).is_empty());
 
         // Cross-file detectors need at least two files.
-        assert!(run_cross_file_rules(&requested, &[&a], &cfg).is_empty());
+        assert!(run_cross_file_rules(&requested, &[&a], None, &cfg).is_empty());
     }
 
     fn barrel_diagnostic(path: &std::path::Path) -> Diagnostic {
@@ -582,22 +582,34 @@ fn type_aware_rules_active(discovered: &[SourceFile], config: &Config) -> bool {
 /// Run the in-process cross-file detectors named in `filter`. They need the
 /// full file set (≥2 files) and live outside the engine, so they are
 /// dispatched here rather than through `engine::lint_files_with_project`.
+/// `root` is the scan root. The detectors read dir names below it.
 fn run_cross_file_rules(
     filter: &[String],
     files: &[&SourceFile],
+    root: Option<&std::path::Path>,
     config: &Config,
 ) -> Vec<Diagnostic> {
     let wants = |id: &str| filter.iter().any(|f| f.as_str() == id);
     let mut out = Vec::new();
     if files.len() >= 2 {
         if wants(clone_detection::RULE_ID) {
-            out.extend(clone_detection::lint_files(files, config));
+            out.extend(clone_detection::lint_files(files, root, config));
         }
         if wants(comment_duplicate_detection::RULE_ID) {
-            out.extend(comment_duplicate_detection::lint_files(files, &[], config));
+            out.extend(comment_duplicate_detection::lint_files(
+                files,
+                &[],
+                root,
+                config,
+            ));
         }
         if wants(function_duplicate_detection::RULE_ID) {
-            out.extend(function_duplicate_detection::lint_files(files, &[], config));
+            out.extend(function_duplicate_detection::lint_files(
+                files,
+                &[],
+                root,
+                config,
+            ));
         }
     }
     out
@@ -643,7 +655,8 @@ fn lint_with_rules(
         let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
         let mut diags =
             engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
-        diags.extend(run_cross_file_rules(filter, &all_refs, &config));
+        let root = project.project_root.as_deref();
+        diags.extend(run_cross_file_rules(filter, &all_refs, root, &config));
         (diags, project.clean_files_snapshot())
     };
 
@@ -883,6 +896,8 @@ fn collect_all_diagnostics(
     let func_dups_enabled = index_refs.len() >= 2
         && !config.is_rule_globally_disabled(function_duplicate_detection::RULE_ID);
 
+    // The detectors below run beside `ProjectCtx::load`: same root, computed here.
+    let scan_root = crate::project::detect_project_root(&index_refs);
     // Clone detection only needs the file list, not the import index, so its
     // `rayon::join` arm runs concurrently with the other arm's full chain:
     // `ProjectCtx::load` (index build) followed by the language engines.
@@ -961,7 +976,7 @@ fn collect_all_diagnostics(
         let t = Instant::now();
         // The first file seen is canonical, so references go first.
         let all_refs: Vec<&SourceFile> = reference.iter().copied().chain(discovered).collect();
-        let d = clone_detection::lint_files(&all_refs, config);
+        let d = clone_detection::lint_files(&all_refs, scan_root.as_deref(), config);
         (d, t.elapsed())
     };
     let dup_comments_work = || -> Vec<Diagnostic> {
@@ -969,14 +984,19 @@ fn collect_all_diagnostics(
             return Vec::new();
         }
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        comment_duplicate_detection::lint_files(&all_refs, &reference, config)
+        comment_duplicate_detection::lint_files(&all_refs, &reference, scan_root.as_deref(), config)
     };
     let func_dups_work = || -> Vec<Diagnostic> {
         if !func_dups_enabled {
             return Vec::new();
         }
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        function_duplicate_detection::lint_files(&all_refs, &reference, config)
+        function_duplicate_detection::lint_files(
+            &all_refs,
+            &reference,
+            scan_root.as_deref(),
+            config,
+        )
     };
 
     let (engine_res, ((clone_diags, clones_elapsed), (dup_diags, func_dup_diags))) =

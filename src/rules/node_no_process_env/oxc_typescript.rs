@@ -25,8 +25,8 @@ fn is_config_file(ctx: &CheckCtx) -> bool {
     // A file directly under a `config/` (or `env/`, `environment/`) directory is
     // the central configuration location the rule points users toward, e.g.
     // `config/app.js`, `config/database.ts`.
-    let parent_dir = ctx
-        .path
+    let path = ctx.match_path();
+    let parent_dir = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())

@@ -34,7 +34,7 @@ impl OxcCheck for Check {
         if !ctx.project.has_framework("playwright") {
             return;
         }
-        if !is_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) {
             return;
         }
         if !crate::rules::playwright::imports_playwright_test(ctx.source) {

@@ -169,4 +169,17 @@ mod tests {
         let diags = check("/config/settings.json", json);
         assert!(diags.is_empty());
     }
+
+    // Outside a locale dir, a short stem must read `xx-YY`.
+    // The first three names counted before the shared detector.
+    #[test]
+    fn a_short_stem_counts_only_when_it_starts_with_a_language_code() {
+        let json = r#"{"nested": {"key": "value"}}"#;
+        for stem in ["api_v1", "a-b-c", "foo-ba"] {
+            assert!(check(&format!("/config/{stem}.json"), json).is_empty(), "{stem}");
+        }
+        for stem in ["en-US", "pt_BR", "es-419", "my-app", "db-cfg"] {
+            assert_eq!(check(&format!("/config/{stem}.json"), json).len(), 1, "{stem}");
+        }
+    }
 }

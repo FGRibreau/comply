@@ -272,7 +272,8 @@ fn module_export_name<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
 /// True when the file path matches any configured glob for `key`. An invalid
 /// glob in config is skipped rather than aborting the rule.
 fn path_matches(ctx: &CheckCtx, key: &str) -> bool {
-    let path = ctx.path.to_string_lossy();
+    let path = ctx.relative_path();
+    let path = path.to_string_lossy();
     ctx.config
         .string_list(super::META.id, key, ctx.lang)
         .iter()

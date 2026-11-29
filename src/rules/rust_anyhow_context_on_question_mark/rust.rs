@@ -27,11 +27,11 @@ fn return_type_context_applies(sig: &str) -> bool {
 }
 
 crate::ast_check! { on ["try_expression"] => |node, source, ctx, diagnostics|
-    let path_str = ctx.path.to_string_lossy();
+    let path_str = ctx.match_path().to_string_lossy().into_owned();
     // `cli` must match as a real path segment — a `cli/` directory or a `cli.rs`
     // file — so library files like `src/client.rs` aren't mistaken for CLI code.
     let is_cli = ctx
-        .path
+        .match_path()
         .components()
         .any(|c| matches!(c.as_os_str().to_str(), Some("cli" | "cli.rs")));
     if !path_str.contains("main.rs") && !path_str.contains("src/bin/") && !is_cli {

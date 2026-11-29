@@ -24,7 +24,7 @@ fn is_server_side_image_render(ctx: &CheckCtx) -> bool {
     if ctx.source_contains("ImageResponse") || imports_from_deno_url(ctx.source) {
         return true;
     }
-    is_metadata_image_route(ctx.path) || in_supabase_functions_dir(ctx.path)
+    is_metadata_image_route(ctx.path) || in_supabase_functions_dir(&ctx.match_path())
 }
 
 /// True when `source` has an ES import whose specifier is a Deno URL: a

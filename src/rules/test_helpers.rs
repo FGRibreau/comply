@@ -33,6 +33,43 @@ use oxc_allocator::Allocator;
 use oxc_parser::Parser as OxcParser;
 use oxc_semantic::SemanticBuilder;
 
+/// A scan root under no dir name a predicate reads.
+const NEUTRAL_ROOT: &str = "/w/depot";
+/// A scan root under every dir name a predicate reads.
+const TRAP_ROOT: &str = "/w/fixtures/__fixtures__/mocks/__mocks__/mock/generated/vendor/test/tests/__tests__/e2e/examples/samples/scripts/migrations/app/pages/routes/components/ui/lib/api/src/server/locales/i18n/docs/dist/build/public/testing/node_modules/.storybook/depot";
+
+/// Asserts `run` reports the same findings under both roots.
+/// Dir-name checks must read the path below the scan root.
+fn assert_same_findings_under_a_trap_root(
+    path: &Path,
+    project: &ProjectCtx,
+    run: &dyn Fn(&Path, &ProjectCtx) -> Vec<Diagnostic>,
+) {
+    // Absolute paths and custom projects set their own root.
+    if path.is_absolute() || !std::ptr::eq(project, crate::project::default_static_project_ctx()) {
+        return;
+    }
+    static NEUTRAL: std::sync::OnceLock<ProjectCtx> = std::sync::OnceLock::new();
+    static TRAP: std::sync::OnceLock<ProjectCtx> = std::sync::OnceLock::new();
+    let rooted = |root: &str| {
+        let mut project = ProjectCtx::empty();
+        project.project_root = Some(PathBuf::from(root));
+        project
+    };
+    let findings = |root: &str, project: &ProjectCtx| -> Vec<(String, usize, usize)> {
+        run(&Path::new(root).join(path), project)
+            .iter()
+            .map(|d| (d.rule_id.to_string(), d.line, d.column))
+            .collect()
+    };
+    assert_eq!(
+        findings(NEUTRAL_ROOT, NEUTRAL.get_or_init(|| rooted(NEUTRAL_ROOT))),
+        findings(TRAP_ROOT, TRAP.get_or_init(|| rooted(TRAP_ROOT))),
+        "{} under a root below dirs that predicates name",
+        path.display()
+    );
+}
+
 // ── RunRule unified entry points ──────────────────────────────────────
 
 /// Backend-agnostic test-dispatch trait. Each rule's backend file implements
@@ -62,6 +99,9 @@ pub(crate) fn run_ast_check(
     let Some(tree) = crate::parsing::parse_with_grammar(&mut parser, lang, src.as_bytes()) else {
         return vec![];
     };
+    assert_same_findings_under_a_trap_root(path, project, &|p: &Path, pr: &ProjectCtx| {
+        check.check(&CheckCtx::for_test_full(p, src, pr, file), &tree)
+    });
     check.check(&CheckCtx::for_test_full(path, src, project, file), &tree)
 }
 
@@ -73,6 +113,9 @@ pub(crate) fn run_oxc_check(
     project: &ProjectCtx,
     file: &FileCtx,
 ) -> Vec<Diagnostic> {
+    assert_same_findings_under_a_trap_root(path, project, &|p: &Path, pr: &ProjectCtx| {
+        run_oxc_check_in(check, &CheckCtx::for_test_full(p, src, pr, file))
+    });
     run_oxc_check_in(check, &CheckCtx::for_test_full(path, src, project, file))
 }
 

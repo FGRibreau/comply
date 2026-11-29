@@ -473,7 +473,7 @@ fn strip_declaration_keyword(line: &str) -> Option<&str> {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !is_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) {
             return Vec::new();
         }
         if has_test_content(ctx.source) {
@@ -482,10 +482,10 @@ impl TextCheck for Check {
         // Type-compilation tests (e.g. node-mysql2's `test/tsc-build/`) re-export
         // or annotate the public API to confirm it type-checks; they carry no
         // runtime test cases by design, so an absent `test(`/`expect(` is correct.
-        if crate::rules::path_utils::is_type_compilation_test_path(ctx.path) {
+        if crate::rules::path_utils::is_type_compilation_test_path(&ctx.match_path()) {
             return Vec::new();
         }
-        if is_test_infrastructure(ctx.path, ctx.source) {
+        if is_test_infrastructure(&ctx.match_path(), ctx.source) {
             return Vec::new();
         }
         vec![Diagnostic {

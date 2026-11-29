@@ -27,7 +27,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !path_is_drizzle_config(ctx.path) {
+        if !path_is_drizzle_config(&ctx.match_path()) {
             return;
         }
         let AstKind::VariableDeclarator(decl) = node.kind() else { return };

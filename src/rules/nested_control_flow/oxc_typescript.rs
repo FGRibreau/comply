@@ -38,7 +38,7 @@ impl OxcCheck for Check {
         let mut diagnostics = Vec::new();
         // Narrow scripts/bin/migrations exemption only — NOT the broad
         // `in_aux_dir`, which would wrongly exempt config/examples/templates.
-        if path_utils::is_developer_script_path(ctx.path) {
+        if path_utils::is_developer_script_path(&ctx.match_path()) {
             return diagnostics;
         }
         let nodes = semantic.nodes();

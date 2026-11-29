@@ -6,7 +6,7 @@ pub struct Check;
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !crate::rules::sql_helpers::is_migration_path(ctx.path) {
+        if !crate::rules::sql_helpers::is_migration_path(&ctx.match_path()) {
             return vec![];
         }
         let mut diags = Vec::new();

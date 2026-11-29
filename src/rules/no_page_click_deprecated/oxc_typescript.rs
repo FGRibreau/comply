@@ -24,7 +24,7 @@ impl OxcCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         // Only fire in test files.
-        let path_str = ctx.path.to_string_lossy();
+        let path_str = ctx.match_path().to_string_lossy().into_owned();
         if !TEST_MARKERS.iter().any(|m| path_str.contains(m)) {
             return;
         }

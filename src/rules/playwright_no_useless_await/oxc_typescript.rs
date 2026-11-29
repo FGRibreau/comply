@@ -126,7 +126,7 @@ impl OxcCheck for Check {
         let AstKind::AwaitExpression(await_expr) = node.kind() else {
             return;
         };
-        if !is_test_file(ctx.path) {
+        if !is_test_file(&ctx.match_path()) {
             return;
         }
         if !crate::rules::playwright::is_playwright_context(ctx) {

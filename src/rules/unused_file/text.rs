@@ -79,7 +79,7 @@ impl TextCheck for Check {
             let rel = relative_to_root(path, canon_root.as_deref());
             if is_declaration_file(path)
                 || is_markdown_doc_file(path)
-                || is_config_file(path)
+                || is_config_file(&rel)
                 || is_test_file(&rel)
                 || is_auto_mock_dir_path(&rel)
                 || is_in_ui_library(&rel)
@@ -325,7 +325,7 @@ fn is_entry_point(
         return true;
     }
 
-    if is_config_file(path) {
+    if is_config_file(&rel) {
         return true;
     }
 

@@ -317,7 +317,7 @@ impl OxcCheck for Check {
         // (`client/Button.tsx`) stays flagged. A component built purely by
         // composition (e.g. `styled.button`) renders no JSX literal and is
         // accepted as exempt here — the conservative FP-over-FN direction.
-        if is_in_client_boundary_dir(ctx.path) && !renders_jsx(semantic) {
+        if is_in_client_boundary_dir(&ctx.match_path()) && !renders_jsx(semantic) {
             return Vec::new();
         }
 

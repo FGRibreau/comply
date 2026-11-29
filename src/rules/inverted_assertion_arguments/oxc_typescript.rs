@@ -43,7 +43,7 @@ impl OxcCheck for Check {
         };
 
         // Only test files.
-        let path_str = ctx.path.to_string_lossy();
+        let path_str = ctx.match_path().to_string_lossy().into_owned();
         if !path_str.contains(".test.")
             && !path_str.contains(".spec.")
             && !path_str.contains("__tests__")

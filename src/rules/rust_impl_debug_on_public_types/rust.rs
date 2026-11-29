@@ -143,7 +143,7 @@ impl AstCheck for Check {
     ) {
         let source_bytes = ctx.source.as_bytes();
         let kind = node.kind();
-        if ctx.path.components().any(|c| {
+        if ctx.match_path().components().any(|c| {
             c.as_os_str() == "tests" || c.as_os_str() == "benches"
         }) {
             return;
@@ -169,7 +169,7 @@ impl AstCheck for Check {
         // form where the file is pulled in by a non-`pub` `mod foo;` in its
         // parent. It reads those parent files from disk, so it runs after the
         // cheap guards above.
-        if !is_effectively_pub(node, source_bytes, ctx.path) {
+        if !is_effectively_pub(node, source_bytes, ctx.path, ctx.project.project_root.as_deref()) {
             return;
         }
         if has_doc_hidden(node, source_bytes) {
