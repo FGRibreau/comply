@@ -833,7 +833,22 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
     // `comply <dir>` lists `<dir>/test/x`, here under `app/test/`.
     // Directory predicates must reach one verdict for each spelling.
     // Parent dirs named by predicates must not change it either.
-    let mut verdicts = Vec::new();
+    // The exact set: `deploy/app.conf` is no nginx config.
+    let expected: std::collections::BTreeSet<String> = [
+        "api/db.ts:2 drizzle-serverless-pool-max-one",
+        "e2e/login.spec.js:3 playwright-no-wait-for-timeout",
+        "lib/find.ts:1 unused-file",
+        "lib/find.ts:2 dead-export",
+        "lib/limits.ts:1 dead-export",
+        "lib/limits.ts:1 screaming-snake-for-constants",
+        "lib/limits.ts:1 unused-file",
+        "locales/common.json:1 i18n-json-no-empty-values",
+        "locales/common.json:1 i18n-json-no-nesting",
+        "migrations/001.ts:1 unused-file",
+        "nginx/site.conf:1 nginx-add-header-always",
+    ]
+    .map(String::from)
+    .into();
     for parent in ["app/test", "fixtures", "generated", "nginx"] {
         let dir = TempDir::new().unwrap();
         let repo = format!("{parent}/depot");
@@ -845,6 +860,7 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         git(root, &["init", "-q"]);
         git(root, &["add", "-A"]);
         let full = root_dir_findings(root, ".");
+        assert_eq!(full, expected, "{parent}: comply .");
         assert_eq!(
             root_dir_findings(root, "--staged"),
             full,
@@ -854,22 +870,7 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         assert_eq!(relative, full, "{parent}: comply {repo}");
         let absolute = root_dir_findings(dir.path(), root.to_str().unwrap());
         assert_eq!(absolute, full, "{parent}: comply <absolute path>");
-        verdicts.push(full);
     }
-    let sentinels = [
-        "playwright-no-wait-for-timeout",
-        "unused-file",
-        "dead-export",
-        "screaming-snake-for-constants",
-        "nginx-add-header-always",
-    ];
-    for sentinel in sentinels {
-        assert!(
-            verdicts[0].iter().any(|f| f.ends_with(sentinel)),
-            "{verdicts:?}"
-        );
-    }
-    assert!(verdicts.iter().all(|v| *v == verdicts[0]), "{verdicts:#?}");
 }
 
 /// Packages nested in the repo of [`ROOT_DIR_FILES`].

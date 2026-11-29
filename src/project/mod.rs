@@ -4369,6 +4369,31 @@ impl ProjectCtx {
         ctx
     }
 
+    /// This project moved under `root`, its manifests and probes kept.
+    /// The indexes stay behind: they hold paths below the old root.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rerooted(&self, root: &Path) -> Self {
+        let below = |dir: &PathBuf| {
+            let rel = dir.strip_prefix(self.match_root()?).ok()?;
+            Some(root.join(rel))
+        };
+        ProjectCtx {
+            project_root: Some(root.to_path_buf()),
+            repo_root: Some(root.to_path_buf()),
+            workspace_roots: self.workspace_roots.iter().filter_map(below).collect(),
+            package_json: self.package_json.clone(),
+            tsconfig: self.tsconfig.clone(),
+            framework: self.framework,
+            detected_frameworks: self.detected_frameworks.clone(),
+            entrypoint_globs: self.entrypoint_globs.clone(),
+            tailwind_theme: self.tailwind_theme.clone(),
+            uses_tailwind: self.uses_tailwind.clone(),
+            cloudflare_target: self.cloudflare_target.clone(),
+            ..ProjectCtx::default()
+        }
+    }
+
     /// Walk up from `path` to the nearest *substantive* `package.json` and
     /// return the *directory* containing it. Marker-only manifests (see
     /// [`PackageJson::is_marker_only`]) are transparent — the walk continues

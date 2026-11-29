@@ -36,38 +36,40 @@ use oxc_semantic::SemanticBuilder;
 /// A scan root under no dir name a predicate reads.
 const NEUTRAL_ROOT: &str = "/w/depot";
 /// A scan root under every dir name a predicate reads.
-const TRAP_ROOT: &str = "/w/fixtures/__fixtures__/mocks/__mocks__/mock/generated/vendor/test/tests/__tests__/e2e/examples/samples/scripts/migrations/app/pages/routes/components/ui/lib/api/src/server/locales/i18n/docs/dist/build/public/testing/node_modules/.storybook/depot";
+const TRAP_ROOT: &str = concat!(
+    "/w/fixtures/__fixtures__/__testfixtures__/mocks/__mocks__/mock/generated/vendor",
+    "/test/tests/__tests__/test-d/dtslint/tap/spec/integration/e2e/fuzz_targets/benches",
+    "/examples/samples/scripts/tools/bin/cli/migrations/config/plugins/entities",
+    "/app/pages/routes/components/ui/lib/api/src/server/workers/functions/supabase/nginx",
+    "/locales/i18n/docs/dist/build/public/testing/node_modules/.storybook/depot",
+);
 
 /// Asserts `run` reports the same findings under both roots.
 /// Dir-name checks must read the path below the scan root.
+/// Each root gets its own project and file context.
 fn assert_same_findings_under_a_trap_root(
     path: &Path,
+    src: &str,
     project: &ProjectCtx,
-    run: &dyn Fn(&Path, &ProjectCtx) -> Vec<Diagnostic>,
+    run: &dyn Fn(&Path, &ProjectCtx, &FileCtx) -> Vec<Diagnostic>,
 ) {
-    // Custom projects set their own root.
-    if !std::ptr::eq(project, crate::project::default_static_project_ctx()) {
-        return;
-    }
-    let path = path.strip_prefix("/").unwrap_or(path);
-    static NEUTRAL: std::sync::OnceLock<ProjectCtx> = std::sync::OnceLock::new();
-    static TRAP: std::sync::OnceLock<ProjectCtx> = std::sync::OnceLock::new();
-    let rooted = |root: &str| {
-        let mut project = ProjectCtx::empty();
-        project.project_root = Some(PathBuf::from(root));
-        project
-    };
-    let findings = |root: &str, project: &ProjectCtx| -> Vec<(String, usize, usize)> {
-        run(&Path::new(root).join(path), project)
+    let rel = crate::rules::path_utils::relative_to_root(path, project.match_root());
+    let rel = rel.strip_prefix("/").unwrap_or(&rel);
+    let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
+    let findings = |root: &str| -> Vec<(String, usize, usize)> {
+        let project = project.rerooted(Path::new(root));
+        let path = Path::new(root).join(rel);
+        let file = FileCtx::build(&path, src, lang, &project);
+        run(&path, &project, &file)
             .iter()
             .map(|d| (d.rule_id.to_string(), d.line, d.column))
             .collect()
     };
     assert_eq!(
-        findings(NEUTRAL_ROOT, NEUTRAL.get_or_init(|| rooted(NEUTRAL_ROOT))),
-        findings(TRAP_ROOT, TRAP.get_or_init(|| rooted(TRAP_ROOT))),
+        findings(NEUTRAL_ROOT),
+        findings(TRAP_ROOT),
         "{} under a root below dirs that predicates name",
-        path.display()
+        rel.display()
     );
 }
 
@@ -100,8 +102,8 @@ pub(crate) fn run_ast_check(
     let Some(tree) = crate::parsing::parse_with_grammar(&mut parser, lang, src.as_bytes()) else {
         return vec![];
     };
-    assert_same_findings_under_a_trap_root(path, project, &|p: &Path, pr: &ProjectCtx| {
-        check.check(&CheckCtx::for_test_full(p, src, pr, file), &tree)
+    assert_same_findings_under_a_trap_root(path, src, project, &|p, pr, f| {
+        check.check(&CheckCtx::for_test_full(p, src, pr, f), &tree)
     });
     check.check(&CheckCtx::for_test_full(path, src, project, file), &tree)
 }
@@ -114,8 +116,8 @@ pub(crate) fn run_oxc_check(
     project: &ProjectCtx,
     file: &FileCtx,
 ) -> Vec<Diagnostic> {
-    assert_same_findings_under_a_trap_root(path, project, &|p: &Path, pr: &ProjectCtx| {
-        run_oxc_check_in(check, &CheckCtx::for_test_full(p, src, pr, file))
+    assert_same_findings_under_a_trap_root(path, src, project, &|p, pr, f| {
+        run_oxc_check_in(check, &CheckCtx::for_test_full(p, src, pr, f))
     });
     run_oxc_check_in(check, &CheckCtx::for_test_full(path, src, project, file))
 }
