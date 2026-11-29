@@ -1027,6 +1027,157 @@ fn scans_root_at_the_repo_under_a_stray_package_json() {
     assert_eq!(pwd, in_sub, "cd test && comply $PWD");
 }
 
+/// Diagnostics `comply lsp` publishes for `files` below `workspace`.
+/// Written `path:line rule`, paths below the workspace.
+/// `with_folder` announces the workspace at `initialize`.
+/// Bounded waits: a silent server fails.
+fn lsp_findings(
+    workspace: &std::path::Path,
+    files: &[&str],
+    with_folder: bool,
+) -> std::collections::BTreeSet<String> {
+    use std::io::{BufRead, Read, Write};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_comply"))
+        .arg("lsp")
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .current_dir(env!("CARGO_TARGET_TMPDIR"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        loop {
+            let mut len = 0;
+            let mut line = String::new();
+            while stdout.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                if let Some(n) = line.trim_end().strip_prefix("Content-Length: ") {
+                    len = n.parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; len];
+            if len == 0 || stdout.read_exact(&mut body).is_err() {
+                return;
+            }
+            if tx.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut send = |message: serde_json::Value| {
+        let body = message.to_string();
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let wait = std::time::Duration::from_secs(30);
+    let root = format!("file://{}", workspace.display());
+    let folders = if with_folder {
+        serde_json::json!([{"uri": root, "name": "depot"}])
+    } else {
+        serde_json::Value::Null
+    };
+    send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"capabilities": {}, "workspaceFolders": folders},
+    }));
+    while rx.recv_timeout(wait).unwrap()["id"] != 1 {}
+    send(serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+    let mut pending = std::collections::BTreeSet::new();
+    for file in files {
+        let uri = format!("{root}/{file}");
+        let text = fs::read_to_string(workspace.join(file)).unwrap();
+        let document =
+            serde_json::json!({"uri": uri, "languageId": "", "version": 1, "text": text});
+        send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": document},
+        }));
+        pending.insert(uri);
+    }
+    let mut findings = std::collections::BTreeSet::new();
+    while !pending.is_empty() {
+        let message = rx.recv_timeout(wait).unwrap();
+        if message["method"] != "textDocument/publishDiagnostics" {
+            continue;
+        }
+        let uri = message["params"]["uri"].as_str().unwrap();
+        assert!(pending.remove(uri), "published twice: {uri}");
+        let path = uri.strip_prefix(&format!("{root}/")).unwrap();
+        for d in message["params"]["diagnostics"].as_array().unwrap() {
+            let line = d["range"]["start"]["line"].as_u64().unwrap();
+            let line = line.checked_add(1).unwrap();
+            findings.insert(format!("{path}:{line} {}", d["code"].as_str().unwrap()));
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    findings
+}
+
+/// Rules of [`ROOT_DIR_FILES`] that `comply lsp` runs.
+/// In process, file by file. No oxlint, no project index.
+const LSP_RULES: &[&str] = &[
+    "newline-after-import",
+    "sql-require-transaction-timeout",
+    "html-require-button-type",
+    "react-button-has-type",
+    "no-wait-for-timeout",
+    "numeric-separators-style",
+    "api-branded-id-types",
+    "option-vs-result",
+    "screaming-snake-for-constants",
+    "filename-naming-convention",
+    "no-generic-names",
+];
+
+fn on_lsp_rules(
+    findings: std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    findings
+        .into_iter()
+        .filter(|f| {
+            f.rsplit_once(' ')
+                .is_some_and(|(_, rule)| LSP_RULES.contains(&rule))
+        })
+        .collect()
+}
+
+#[test]
+fn lsp_reads_dirs_below_the_workspace_like_the_cli() {
+    // Below `fixtures/`, the editor keeps the repo's dir names.
+    // With no workspace folder, the file's repo roots them.
+    let files: Vec<&str> = ROOT_DIR_FILES
+        .iter()
+        .map(|(path, _)| *path)
+        .filter(|path| !path.ends_with(".conf"))
+        .collect();
+    for parent in ["work", "fixtures"] {
+        let dir = TempDir::new().unwrap();
+        let root = &dir.path().join(parent).join("depot");
+        write_files(
+            root,
+            ROOT_DIR_FILES.iter().map(|(p, c)| (p.to_string(), *c)),
+        );
+        git(root, &["init", "-q"]);
+        let cli = on_lsp_rules(findings_below_repo(root, root, "."));
+        assert!(
+            cli.contains("lib/limits.ts:1 screaming-snake-for-constants"),
+            "{cli:#?}"
+        );
+        for workspace in [true, false] {
+            let lsp = on_lsp_rules(lsp_findings(root, &files, workspace));
+            assert_eq!(lsp, cli, "{parent}/depot, workspace folder: {workspace}");
+        }
+    }
+}
+
 /// A one-crate workspace holding `files` (path, content).
 fn rust_crate(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();

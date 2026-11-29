@@ -320,6 +320,8 @@ pub fn lint_in_memory(
 /// Called by the LSP server, which caches the dispatch table across keystrokes
 /// so the full `LangDispatch::build` cost is paid at most once per language
 /// per session, not on every keystroke.
+/// Dir names are read below `root`.
+/// The CLI reads them below the repo.
 #[must_use = "diagnostics from in-memory lint must be reported"]
 pub(crate) fn lint_in_memory_with_dispatch(
     path: &std::path::Path,
@@ -327,22 +329,16 @@ pub(crate) fn lint_in_memory_with_dispatch(
     source: &str,
     config: &Config,
     dispatch: &LangDispatch<'_>,
-    project: Option<&ProjectCtx>,
+    root: &std::path::Path,
 ) -> Vec<Diagnostic> {
     let file = SourceFile {
         path: path.to_path_buf(),
         language,
     };
     let mut worker = WorkerState::new();
-    let empty;
-    let project = match project {
-        Some(p) => p,
-        None => {
-            empty = ProjectCtx::empty();
-            &empty
-        }
-    };
-    dispatch_with_lang(&file, source, dispatch, &mut worker, config, project)
+    let mut project = ProjectCtx::empty();
+    project.repo_root = Some(root.to_path_buf());
+    dispatch_with_lang(&file, source, dispatch, &mut worker, config, &project)
 }
 
 /// Build a `LangDispatch<'static>` for the LSP dispatch cache.

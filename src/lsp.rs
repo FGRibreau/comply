@@ -49,6 +49,7 @@ pub async fn run() {
         client,
         config: RwLock::new(Arc::new(Config::default())),
         dispatch_cache: RwLock::new(FxHashMap::default()),
+        workspace_root: RwLock::new(None),
     });
     Server::new(stdin, stdout, socket).serve(service).await;
 }
@@ -67,6 +68,8 @@ struct Backend {
     client: Client,
     config: RwLock<Arc<Config>>,
     dispatch_cache: RwLock<FxHashMap<Language, Arc<LangDispatch<'static>>>>,
+    /// The editor's workspace folder, read at `initialize`.
+    workspace_root: RwLock<Option<PathBuf>>,
 }
 
 #[tower_lsp::async_trait]
@@ -76,8 +79,11 @@ impl LanguageServer for Backend {
         // params and load `comply.toml` from there. We prefer
         // workspace_folders (modern LSP), fall back to root_uri
         // (legacy), and finally to the cwd.
-        let anchor = workspace_anchor(&params)
+        let workspace = workspace_anchor(&params);
+        let anchor = workspace
+            .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        *self.workspace_root.write().await = workspace;
         match Config::load_from(&anchor) {
             Ok(cfg) => {
                 *self.config.write().await = Arc::new(cfg);
@@ -197,8 +203,13 @@ impl Backend {
             }
         };
 
+        // The workspace folder, else the file's repo: never none.
+        let root =
+            self.workspace_root.read().await.clone().unwrap_or_else(|| {
+                crate::project::match_root_above(path.parent().unwrap_or(&path))
+            });
         let diagnostics =
-            engine::lint_in_memory_with_dispatch(&path, language, text, &cfg, &dispatch, None);
+            engine::lint_in_memory_with_dispatch(&path, language, text, &cfg, &dispatch, &root);
         let lsp_diagnostics: Vec<LspDiagnostic> =
             diagnostics.iter().map(comply_to_lsp_diagnostic).collect();
         self.client
