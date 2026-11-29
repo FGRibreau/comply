@@ -711,8 +711,6 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
     // `comply .` lists `./test/x`, `--staged` lists `test/x`.
     // `comply <dir>` lists `<dir>/test/x`, here under `app/test/`.
     // Directory predicates must reach one verdict for each spelling.
-    let dir = TempDir::new().unwrap();
-    let root = &dir.path().join("app/test/depot");
     let files = [
         (
             "package.json",
@@ -779,15 +777,8 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
             "import { test } from \"./fixtures.js\";\n\
              test(\"login\", async ({ page }) => {\n  await page.waitForTimeout(1000);\n});\n",
         ),
+        ("lib/limits.ts", "export const maxUsers = 10;\n"),
     ];
-    for (path, content) in files {
-        let path = root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-    git(root, &["init", "-q"]);
-    git(root, &["add", "-A"]);
-
     let rules = [
         "no-side-effects-in-initialization",
         "perf-route-level-code-split",
@@ -803,6 +794,7 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         "drizzle-serverless-pool-max-one",
         "no-magic-numbers",
         "unused-file",
+        "screaming-snake-for-constants",
     ];
     let findings = |cwd: &std::path::Path, scope: &str| -> std::collections::BTreeSet<String> {
         let out = common::comply()
@@ -821,15 +813,40 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
             })
             .collect()
     };
-    let full = findings(root, ".");
-    for sentinel in ["playwright-no-wait-for-timeout", "unused-file"] {
-        assert!(full.iter().any(|f| f.ends_with(sentinel)), "{full:?}");
+    // Parent dirs named by predicates must not change it either.
+    let mut verdicts = Vec::new();
+    for parent in ["app/test", "fixtures", "generated"] {
+        let dir = TempDir::new().unwrap();
+        let repo = format!("{parent}/depot");
+        let root = &dir.path().join(&repo);
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        git(root, &["init", "-q"]);
+        git(root, &["add", "-A"]);
+        let full = findings(root, ".");
+        assert_eq!(findings(root, "--staged"), full, "{parent}: --staged");
+        let relative = findings(dir.path(), &repo);
+        assert_eq!(relative, full, "{parent}: comply {repo}");
+        let absolute = findings(dir.path(), root.to_str().unwrap());
+        assert_eq!(absolute, full, "{parent}: comply <absolute path>");
+        verdicts.push(full);
     }
-    assert_eq!(findings(root, "--staged"), full, "--staged");
-    let relative = findings(dir.path(), "app/test/depot");
-    assert_eq!(relative, full, "comply app/test/depot");
-    let absolute = findings(dir.path(), root.to_str().unwrap());
-    assert_eq!(absolute, full, "comply <absolute path>");
+    let sentinels = [
+        "playwright-no-wait-for-timeout",
+        "unused-file",
+        "dead-export",
+        "screaming-snake-for-constants",
+    ];
+    for sentinel in sentinels {
+        assert!(
+            verdicts[0].iter().any(|f| f.ends_with(sentinel)),
+            "{verdicts:?}"
+        );
+    }
+    assert!(verdicts.iter().all(|v| *v == verdicts[0]), "{verdicts:#?}");
 }
 
 /// A one-crate workspace holding `files` (path, content).
