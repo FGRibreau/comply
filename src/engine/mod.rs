@@ -25,8 +25,8 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tree_sitter::Parser;
 
@@ -42,7 +42,9 @@ use crate::toolchain::ToolchainError;
 
 const LARGE_PROJECT_FILE_COUNT: usize = 1_000;
 const ENGINE_LARGE_PROJECT_BUDGET: Duration = Duration::from_secs(55);
-const ENGINE_MAX_FILE_LINES: usize = 10_000;
+/// Line count past which the engine refuses a file.
+/// The pinning test records the measure behind it.
+const ENGINE_MAX_FILE_LINES: usize = 30_000;
 
 /// Pre-computed per-language dispatch table. Built once in `lint_files`,
 /// shared read-only across all rayon workers.
@@ -309,7 +311,8 @@ pub fn lint_in_memory(
         language,
     };
     let mut worker = WorkerState::new();
-    dispatch_with_lang(&file, source, &ld, &mut worker, config, project)
+    // An editor gets no finding past the line cap.
+    dispatch_with_lang(&file, source, &ld, &mut worker, config, project).unwrap_or_default()
 }
 
 /// Lint in-memory text using a pre-built `LangDispatch`.
@@ -339,7 +342,8 @@ pub(crate) fn lint_in_memory_with_dispatch(
             &empty
         }
     };
-    dispatch_with_lang(&file, source, dispatch, &mut worker, config, project)
+    // An editor gets no finding past the line cap.
+    dispatch_with_lang(&file, source, dispatch, &mut worker, config, project).unwrap_or_default()
 }
 
 /// Build a `LangDispatch<'static>` for the LSP dispatch cache.
@@ -380,7 +384,7 @@ fn dispatch_with_lang(
     worker: &mut WorkerState,
     config: &Config,
     project: &ProjectCtx,
-) -> Vec<Diagnostic> {
+) -> Result<Vec<Diagnostic>> {
     let path = &file.path;
 
     // Test-only seam to exercise the per-file panic isolation in
@@ -395,14 +399,6 @@ fn dispatch_with_lang(
         panic!("injected per-file analysis panic (test seam)");
     }
 
-    let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
-    if line_count > ENGINE_MAX_FILE_LINES {
-        static TOO_LONG: OnceLock<String> = OnceLock::new();
-        let why = TOO_LONG.get_or_init(|| format!("over {ENGINE_MAX_FILE_LINES} lines"));
-        project.note_unlinted(path, why);
-        return Vec::new();
-    }
-
     let file_ctx = FileCtx::build(path, source, file.language, project);
     // A file held back is named in the run's output.
     let held_as = [
@@ -415,7 +411,15 @@ fn dispatch_with_lang(
     ];
     if let Some((_, why)) = held_as.into_iter().find(|(is_held, _)| *is_held) {
         project.note_unlinted(path, why);
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    // Past the cap, a file is refused, not passed.
+    let line_count = source.lines().count();
+    if line_count > ENGINE_MAX_FILE_LINES {
+        anyhow::bail!(
+            "{}: {line_count} lines, over the {ENGINE_MAX_FILE_LINES}-line cap",
+            path.display()
+        );
     }
 
     // Fresh per-file memos (source_contains hits, line-start index) before any
@@ -541,13 +545,13 @@ fn dispatch_with_lang(
         run_legacy_checks(ld, t, &ctx, source, path, config, &mut diagnostics);
     }
 
-    diagnostics
+    Ok(diagnostics)
 }
 
 /// Cap on the unread files one refusal names.
 const UNREAD_FILES_NAMED: usize = 20;
 
-/// Refuses a run that could not read a linted file.
+/// Refuses a run that left a linted file unanalyzed.
 fn ensure_all_read(unread: &[anyhow::Error]) -> Result<()> {
     if unread.is_empty() {
         return Ok(());
@@ -557,7 +561,8 @@ fn ensure_all_read(unread: &[anyhow::Error]) -> Result<()> {
     Err(ToolchainError::Unusable {
         what: format!(
             "{} file(s) could not be linted.\n{}\n\
-             Save each as UTF-8, or list it in `.complyignore`",
+             Save each unreadable file as UTF-8, split each file past the line cap, \
+             or list it in `.complyignore`",
             unread.len(),
             named.join("\n")
         ),
@@ -662,7 +667,7 @@ fn lint_one_file_with_dispatch(
     }));
     worker.source_buf = source;
     match result {
-        Ok(diagnostics) => Ok(diagnostics),
+        Ok(linted) => linted,
         Err(_) => {
             eprintln!(
                 "comply: skipping {} (analysis panicked); other files still analyzed",
@@ -1176,19 +1181,49 @@ key = "válue é 💡"
         }
     }
 
+    /// A TS file of `lines` lines whose first line throws.
+    fn throwing_file(lines: usize) -> String {
+        let mut source = String::from("export function boom() { throw new Error('x'); }\n");
+        source.push_str(&"\n".repeat(lines.saturating_sub(1)));
+        source
+    }
+
+    // The biggest real file holds 15533 lines.
+    // A release build lints it in 5 s.
+    // Cost grows with the length squared.
+    // 20 s at the cap fits the commit hook.
+    #[test]
+    fn the_line_cap_is_pinned() {
+        assert_eq!(super::ENGINE_MAX_FILE_LINES, 30_000);
+    }
+
+    // The cap counts lines as `wc -l` does.
+    #[test]
+    fn a_file_at_the_line_cap_is_linted() {
+        use crate::files::SourceFile;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("boom.ts");
+        let source = throwing_file(super::ENGINE_MAX_FILE_LINES);
+        std::fs::write(&path, source).expect("write");
+        let files = [SourceFile {
+            path,
+            language: Language::TypeScript,
+        }];
+        let refs: Vec<&SourceFile> = files.iter().collect();
+        let project = Arc::new(ProjectCtx::load(&refs, default_static_config()));
+        let diagnostics =
+            super::lint_files_with_project(&refs, default_static_config(), &project, None)
+                .expect("a file at the cap is linted");
+        assert!(!diagnostics.is_empty(), "the throw must be reported");
+    }
+
     #[test]
     fn oversized_file_is_skipped() {
-        // A valid TS file of 10 001 lines must be skipped entirely — no diagnostics.
-        let mut source = String::from("export const names = [\n");
-        for _ in 0..9_999 {
-            source.push_str("  \"value\",\n");
-        }
-        source.push_str("];\n");
-        // source now has 10 001 lines (1 header + 9 999 values + 1 closing)
-
+        let source = throwing_file(super::ENGINE_MAX_FILE_LINES.saturating_add(1));
         let project = ProjectCtx::empty();
         let diagnostics = lint_in_memory(
-            Path::new("src/generated.ts"),
+            Path::new("src/boom.ts"),
             Language::TypeScript,
             &source,
             default_static_config(),
