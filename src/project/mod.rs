@@ -7215,12 +7215,14 @@ pub(crate) fn match_root_above(start: &Path) -> PathBuf {
     walk_up_finding(start, ".git").unwrap_or_else(|| project_root_above(start))
 }
 
-/// The nearest dir at or above `start` holding a `package.json`.
-/// Else the nearest holding a `.git`, else `start` itself.
+/// The first dir up from `start` with a `package.json` or a `.git`.
+/// The repo bounds the walk: no package.json above it roots the project.
+/// Else `start` itself.
 pub(crate) fn project_root_above(start: &Path) -> PathBuf {
-    walk_up_finding(start, "package.json")
-        .or_else(|| walk_up_finding(start, ".git"))
-        .unwrap_or_else(|| start.to_path_buf())
+    walk_up(start, |dir| {
+        dir.join("package.json").exists() || dir.join(".git").exists()
+    })
+    .unwrap_or_else(|| start.to_path_buf())
 }
 
 fn common_ancestor(files: &[&SourceFile]) -> Option<PathBuf> {
@@ -7535,15 +7537,27 @@ fn debug_impl_base_type_name<'a>(target: tree_sitter::Node, source: &'a [u8]) ->
     }
 }
 
+/// The nearest dir at or above `start` holding `target`.
 pub(crate) fn walk_up_finding(start: &Path, target: &str) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        if dir.join(target).exists() {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
+    walk_up(start, |dir| dir.join(target).exists())
+}
+
+/// The nearest dir at or above `start` where `found` holds.
+/// A relative `start` climbs past the working dir, like an absolute one.
+/// `comply .` in a subdir then finds what `comply $PWD` finds.
+/// Dirs above the working dir come back absolute.
+fn walk_up(start: &Path, found: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if let Some(dir) = start.ancestors().find(|dir| found(dir)) {
+        return Some(dir.to_path_buf());
     }
-    None
+    if start.is_absolute() {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    cwd.ancestors()
+        .skip(1)
+        .find(|dir| found(dir))
+        .map(Path::to_path_buf)
 }
 
 /// Names of the TypeScript/JavaScript compiler-config file, in precedence order.
@@ -7963,6 +7977,26 @@ mod tests {
         let language = crate::files::Language::TypeScript;
         let file_ctx = crate::rules::file_ctx::FileCtx::build(&path, "", language, &ctx);
         assert!(file_ctx.path_segments.in_test_dir);
+    }
+
+    // A package.json above the repo never roots the project.
+    #[test]
+    fn a_stray_package_json_above_the_repo_is_not_its_root() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        let repo = dir.path().join("test/depot");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        assert_eq!(project_root_above(&repo.join("src")), repo);
+        let path = repo.join("src/lib.rs");
+        std::fs::write(&path, "pub fn f() {}\n").unwrap();
+        let file = SourceFile {
+            path,
+            language: crate::files::Language::Rust,
+        };
+        let ctx = ProjectCtx::load(&[&file], &Config::default());
+        assert_eq!(ctx.project_root.as_deref(), Some(repo.as_path()));
+        assert!(ctx.package_json.is_none());
     }
 
     use super::*;

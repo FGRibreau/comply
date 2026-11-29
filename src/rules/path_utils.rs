@@ -236,6 +236,7 @@ fn has_path_segment(path: &Path, names: &[&str]) -> bool {
 /// A path outside the root comes back unchanged.
 /// An empty root is the working directory.
 /// Absolute paths also try the canonical root.
+/// Under an absolute root, relative paths start at the cwd.
 pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path> {
     let Some(root) = root else {
         return Cow::Borrowed(path);
@@ -249,7 +250,19 @@ pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path
         return Cow::Borrowed(rel);
     }
     if !path.is_absolute() {
-        return Cow::Borrowed(path);
+        if !root.is_absolute() {
+            return Cow::Borrowed(path);
+        }
+        // `comply .` run in a subdir of the root.
+        let Ok(abs) = std::path::absolute(path) else {
+            return Cow::Borrowed(path);
+        };
+        let rel = relative_to_root(&abs, Some(root));
+        return if rel.is_absolute() {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(rel.into_owned())
+        };
     }
     let canon_root = canonicalize_cached(root);
     if let Ok(rel) = path.strip_prefix(&canon_root) {
@@ -3345,6 +3358,20 @@ mod aux_path_tests {
                 );
             }
         }
+    }
+
+    // `comply .` run below the root lists paths from the working dir.
+    #[test]
+    fn a_relative_path_below_an_absolute_root_reads_from_the_working_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.parent().unwrap();
+        let below = Path::new(cwd.file_name().unwrap()).join("src/x.rs");
+        for path in ["src/x.rs", "./src/x.rs"] {
+            let rel = relative_to_root(Path::new(path), Some(root));
+            assert_eq!(rel.as_ref(), below.as_path(), "{path}");
+        }
+        let elsewhere = relative_to_root(Path::new("src/x.rs"), Some(Path::new("/w/depot")));
+        assert_eq!(elsewhere.as_ref(), Path::new("src/x.rs"));
     }
 
     /// One `framework` project per scan root. One per path is slow.

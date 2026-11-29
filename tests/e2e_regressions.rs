@@ -952,6 +952,81 @@ fn staged_scans_read_dirs_below_the_repo_in_nested_packages() {
     }
 }
 
+/// `comply <scope>` findings in `cwd`, as `path:line rule`.
+/// Paths are below `repo`, whatever the spelling.
+fn findings_below_repo(
+    repo: &std::path::Path,
+    cwd: &std::path::Path,
+    scope: &str,
+) -> std::collections::BTreeSet<String> {
+    let out = common::comply()
+        .current_dir(cwd)
+        .args([scope, "--json"])
+        .output()
+        .unwrap();
+    let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let repo = fs::canonicalize(repo).unwrap();
+    all.iter()
+        .map(|f| {
+            let path = fs::canonicalize(cwd.join(f["path"].as_str().unwrap())).unwrap();
+            let path = path.strip_prefix(&repo).unwrap().display().to_string();
+            format!("{path}:{} {}", f["line"], f["ruleId"].as_str().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn scans_root_at_the_repo_under_a_stray_package_json() {
+    // A package.json above the repo never roots its scan.
+    // The repo sits below a `test/` dir.
+    // It holds its own `test/` dir too.
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+    let repo = &dir.path().join("test/depot");
+    write_files(
+        repo,
+        [
+            (
+                "Cargo.toml".to_string(),
+                "[package]\nname = \"depot\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            ),
+            (
+                "src/lib.rs".to_string(),
+                "pub struct Config {\n    pub port: u16,\n}\n",
+            ),
+            (
+                "test/helpers.rs".to_string(),
+                "pub fn pause() {\n    std::thread::sleep(std::time::Duration::from_secs(1));\n}\n",
+            ),
+        ],
+    );
+    git(repo, &["init", "-q"]);
+    let full = findings_below_repo(repo, repo, ".");
+    for sentinel in [
+        "src/lib.rs:1 rust-impl-debug-on-public-types",
+        "test/helpers.rs:2 rust-no-sleep-in-test",
+    ] {
+        assert!(full.contains(sentinel), "{sentinel}: {full:#?}");
+    }
+    let absolute = findings_below_repo(repo, repo, repo.to_str().unwrap());
+    assert_eq!(absolute, full, "comply <absolute path>");
+
+    // Run in `test/`, which stays a test dir.
+    let sub = &repo.join("test");
+    let in_sub: std::collections::BTreeSet<String> = full
+        .iter()
+        .filter(|f| f.starts_with("test/"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        findings_below_repo(repo, sub, "."),
+        in_sub,
+        "cd test && comply ."
+    );
+    let pwd = findings_below_repo(repo, sub, sub.to_str().unwrap());
+    assert_eq!(pwd, in_sub, "cd test && comply $PWD");
+}
+
 /// A one-crate workspace holding `files` (path, content).
 fn rust_crate(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
