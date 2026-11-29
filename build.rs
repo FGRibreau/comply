@@ -42,13 +42,17 @@ fn main() {
 
     rule_names.sort();
 
-    let mut out = String::new();
+    // Names only, never a path.
+    // Checkouts sharing a target dir reuse this output.
+    let mut out = String::from(
+        "macro_rules! with_rule_modules {\n    ($declare:ident) => {\n        $declare! {\n",
+    );
     for name in &rule_names {
-        let mod_path = rules_dir.join(name).join("mod.rs");
-        out.push_str(&format!("#[path = {:?}]\n", mod_path));
-        out.push_str(&format!("pub mod {};\n", name));
+        out.push_str("            ");
+        out.push_str(name);
+        out.push_str(",\n");
     }
-    out.push('\n');
+    out.push_str("        }\n    };\n}\n\n");
     out.push_str("pub fn all_rule_defs() -> Vec<RuleDef> {\n");
     out.push_str("    let mut rules = vec![\n");
     for name in &rule_names {

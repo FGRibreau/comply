@@ -74,8 +74,14 @@ pub mod zod_helpers;
 
 pub mod delegated;
 
-// Generated: all `pub mod <rule>;` declarations and `pub fn all_rule_defs()`.
+// Generated: the `with_rule_modules!` name list and `pub fn all_rule_defs()`.
 include!(concat!(env!("OUT_DIR"), "/generated_rules.rs"));
+
+// Declared here, so each `mod` loads from src/rules/, not OUT_DIR.
+macro_rules! declare_rule_modules {
+    ($($name:ident,)*) => { $(pub mod $name;)* };
+}
+with_rule_modules!(declare_rule_modules);
 
 /// Language slice for the TS-family. Used by rules that apply to all three
 /// variants identically (either via the TS grammar or oxlint delegation).
@@ -275,6 +281,15 @@ mod tests {
             let dups: Vec<_> = ids.iter().filter(|id| !seen.insert(*id)).collect();
             panic!("duplicate rule IDs detected: {:?}", dups);
         }
+    }
+
+    #[test]
+    fn generated_rules_never_name_the_checkout() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/generated_rules.rs"));
+        assert!(
+            !generated.contains(env!("CARGO_MANIFEST_DIR")),
+            "generated_rules.rs names this checkout: another checkout sharing the target dir would compile its rules",
+        );
     }
 
     #[test]
