@@ -65,7 +65,7 @@ fn find_line_for_key(source: &str, key: &str) -> usize {
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
         // Only check i18n JSON files
-        if !is_locale_file(ctx.path) {
+        if !is_locale_file(ctx.path, ctx.project.project_root.as_deref()) {
             return vec![];
         }
 

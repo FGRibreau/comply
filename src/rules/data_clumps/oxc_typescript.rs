@@ -35,8 +35,8 @@ fn is_framework_middleware_subset(subset: &[String]) -> bool {
         .any(|sig| subset.iter().all(|name| sig.contains(&name.as_str())))
 }
 
-fn is_test_path(path: &std::path::Path) -> bool {
-    let lower = crate::rules::path_utils::path_for_matching(path);
+fn is_test_path(path: &std::path::Path, root: Option<&std::path::Path>) -> bool {
+    let lower = crate::rules::path_utils::path_for_matching(path, root);
     lower.contains("/tests/")
         || lower.contains("/test/")
         || lower.contains("/fixtures/")
@@ -235,7 +235,8 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if ctx.file.path_segments.in_test_dir || is_test_path(ctx.path) {
+        let root = ctx.project.project_root.as_deref();
+        if ctx.file.path_segments.in_test_dir || is_test_path(ctx.path, root) {
             return Vec::new();
         }
 
@@ -854,5 +855,11 @@ function connect(host: string, port: number, proto: string, timeout: number) { r
             let d = crate::rules::test_helpers::run_rule(&Check, CLUMP, path);
             assert_eq!(d.len(), 2, "{path}: {d:?}");
         }
+    }
+
+    // Neither scan mode nor clone location changes the verdict.
+    #[test]
+    fn test_paths_ignore_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_test_path);
     }
 }

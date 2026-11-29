@@ -4,31 +4,12 @@
 //! Over:   `{"errors": {"notFound": "Not found"}}`
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::locale_index::is_in_locale_dir;
+use crate::project::locale_index::is_locale_file;
 use crate::rules::backend::{CheckCtx, TextCheck};
 use serde_json::Value;
-use std::path::Path;
 
 #[derive(Debug)]
 pub struct Check;
-
-fn is_locale_file(path: &Path) -> bool {
-    if path.extension().and_then(|e| e.to_str()) != Some("json") {
-        return false;
-    }
-    if is_in_locale_dir(path) {
-        return true;
-    }
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        if stem.len() == 2 && stem.chars().all(|c| c.is_ascii_lowercase()) {
-            return true;
-        }
-        if (stem.len() == 5 || stem.len() == 6) && (stem.contains('-') || stem.contains('_')) {
-            return true;
-        }
-    }
-    false
-}
 
 fn find_nested_objects(value: &Value, prefix: &str, results: &mut Vec<String>) {
     if let Value::Object(map) = value {
@@ -63,7 +44,7 @@ fn find_line_for_key(source: &str, key: &str) -> usize {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !is_locale_file(ctx.path) {
+        if !is_locale_file(ctx.path, ctx.project.project_root.as_deref()) {
             return vec![];
         }
 

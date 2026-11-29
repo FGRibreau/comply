@@ -11,8 +11,8 @@ fn imports_better_result(source: &str) -> bool {
     crate::oxc_helpers::source_contains(source, "better-result") || crate::oxc_helpers::source_contains(source, "@better-result")
 }
 
-fn is_helper_path(path: &std::path::Path) -> bool {
-    let s = crate::rules::path_utils::path_for_matching(path);
+fn is_helper_path(path: &std::path::Path, root: Option<&std::path::Path>) -> bool {
+    let s = crate::rules::path_utils::path_for_matching(path, root);
     s.contains("/lib/") || s.contains("/utils/") || s.contains("/helpers/")
 }
 
@@ -107,7 +107,7 @@ impl OxcCheck for Check {
             // Exempt helper paths (lib/, utils/, helpers/) and helper function names
             // (to*, from*, map*, transform*) — these are building-block composers,
             // not route handlers with observable HTTP responses.
-            if is_helper_path(ctx.path) {
+            if is_helper_path(ctx.path, ctx.project.project_root.as_deref()) {
                 continue;
             }
             let func_name: Option<&str> = match node.kind() {
@@ -381,12 +381,18 @@ export async function loadUser(id: string): Promise<User | null> {
     // `--staged` lists a root `lib/` file without `./`.
     #[test]
     fn root_lib_dir_is_a_helper_path() {
-        assert!(is_helper_path(std::path::Path::new("lib/find.ts")));
+        assert!(is_helper_path(std::path::Path::new("lib/find.ts"), None));
     }
 
     // A partial `lib` match stays a handler path.
     #[test]
     fn dir_near_a_lib_substring_is_not_a_helper_path() {
-        assert!(!is_helper_path(std::path::Path::new("mylib/find.ts")));
+        assert!(!is_helper_path(std::path::Path::new("mylib/find.ts"), None));
+    }
+
+    // Neither scan mode nor clone location changes the verdict.
+    #[test]
+    fn helper_paths_ignore_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_helper_path);
     }
 }

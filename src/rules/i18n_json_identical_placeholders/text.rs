@@ -147,7 +147,8 @@ impl TextCheck for Check {
             return vec![];
         }
 
-        if !is_in_locale_dir(ctx.path) && !is_locale_filename(ctx.path) {
+        let root = ctx.project.project_root.as_deref();
+        if !is_in_locale_dir(ctx.path, root) && !is_locale_filename(ctx.path) {
             return vec![];
         }
 

@@ -194,8 +194,8 @@ const RULE_ID: &str = "dead-export";
 /// Matched against `path_for_matching`, so a root `components/ui/` counts.
 const UI_LIBRARY_DIRS: &[&str] = &["/components/ui/", "/lib/ui/", "/src/components/ui/"];
 
-fn is_in_ui_library(path: &Path) -> bool {
-    let normalised = crate::rules::path_utils::path_for_matching(path);
+fn is_in_ui_library(path: &Path, root: Option<&Path>) -> bool {
+    let normalised = crate::rules::path_utils::path_for_matching(path, root);
     UI_LIBRARY_DIRS.iter().any(|seg| normalised.contains(seg))
 }
 
@@ -619,7 +619,7 @@ impl TextCheck for Check {
         if is_config_file(ctx.path) {
             return Vec::new();
         }
-        if is_in_ui_library(ctx.path) {
+        if is_in_ui_library(ctx.path, ctx.project.project_root.as_deref()) {
             return Vec::new();
         }
         if is_generated(ctx.source) {
@@ -5483,13 +5483,19 @@ mod tests {
     // `--staged` lists a root `components/ui/` file without `./`.
     #[test]
     fn root_ui_library_dirs_are_ui_libraries() {
-        assert!(is_in_ui_library(Path::new("components/ui/button.tsx")));
-        assert!(is_in_ui_library(Path::new("lib/ui/card.tsx")));
+        assert!(is_in_ui_library(Path::new("components/ui/button.tsx"), None));
+        assert!(is_in_ui_library(Path::new("lib/ui/card.tsx"), None));
     }
 
     // A partial `components` match stays application code.
     #[test]
     fn dir_near_a_ui_library_substring_is_not_one() {
-        assert!(!is_in_ui_library(Path::new("mycomponents/ui/button.tsx")));
+        assert!(!is_in_ui_library(Path::new("mycomponents/ui/button.tsx"), None));
+    }
+
+    // Neither scan mode nor clone location changes the verdict.
+    #[test]
+    fn ui_libraries_ignore_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_in_ui_library);
     }
 }

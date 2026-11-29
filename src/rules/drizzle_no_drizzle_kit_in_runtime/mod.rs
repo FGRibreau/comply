@@ -17,8 +17,11 @@ use crate::rules::meta::RuleMeta;
 /// or `.config`. This covers `drizzle.config.ts`, `drizzle.test-config.ts`,
 /// `drizzle.staging-config.ts`, and `drizzle-config.ts`, while a runtime helper
 /// like `useDrizzleConfig.ts` (no `-`/`.` separator before `config`) is not.
-pub(crate) fn is_config_or_migration_file(path: &std::path::Path) -> bool {
-    let s = crate::rules::path_utils::path_for_matching(path);
+pub(crate) fn is_config_or_migration_file(
+    path: &std::path::Path,
+    root: Option<&std::path::Path>,
+) -> bool {
+    let s = crate::rules::path_utils::path_for_matching(path, root);
     if s.contains("/migrate")
         || s.contains("/migrations/")
         || s.ends_with("migrate.ts")
@@ -64,12 +67,21 @@ mod tests {
     // `--staged` lists a root `migrations/` file without `./`.
     #[test]
     fn root_migrations_dir_is_migration_tooling() {
-        assert!(is_config_or_migration_file(std::path::Path::new("migrations/001.ts")));
+        assert!(is_config_or_migration_file(std::path::Path::new("migrations/001.ts"), None));
     }
 
     // A partial `migrations` match stays runtime code.
     #[test]
     fn dir_near_a_migrations_substring_is_runtime_code() {
-        assert!(!is_config_or_migration_file(std::path::Path::new("src/premigrations/001.ts")));
+        assert!(!is_config_or_migration_file(
+            std::path::Path::new("src/premigrations/001.ts"),
+            None,
+        ));
+    }
+
+    // Neither scan mode nor clone location changes the verdict.
+    #[test]
+    fn migration_tooling_ignores_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_config_or_migration_file);
     }
 }

@@ -168,7 +168,10 @@ impl OxcCheck for Check {
         // top level, not only inside a wrapper call, so only a file-level check
         // catches them.
         if crate::rules::path_utils::has_test_d_infix(ctx.path)
-            || crate::rules::path_utils::is_extraneous_test_file(ctx.path)
+            || crate::rules::path_utils::is_extraneous_test_file(
+                ctx.path,
+                ctx.project.project_root.as_deref(),
+            )
             || ctx.file.in_benchmark_dir()
         {
             return;

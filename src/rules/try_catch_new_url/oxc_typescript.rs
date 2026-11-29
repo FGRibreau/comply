@@ -45,7 +45,8 @@ impl OxcCheck for Check {
         // Test files build URLs from controlled fixtures and the framework-under-test's
         // own output; a throw there surfaces a test bug, not mishandling of untrusted
         // input, so the defensive try/catch requirement does not apply.
-        if crate::rules::path_utils::is_extraneous_test_file(ctx.path) {
+        let root = ctx.project.project_root.as_deref();
+        if crate::rules::path_utils::is_extraneous_test_file(ctx.path, root) {
             return;
         }
 

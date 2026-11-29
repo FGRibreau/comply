@@ -3,8 +3,9 @@
 //! Centralised so `unused-file` and `dead-export` agree on what counts as a
 //! config file and don't drift apart over time.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
@@ -228,11 +229,55 @@ fn has_path_segment(path: &Path, names: &[&str]) -> bool {
     })
 }
 
-/// `path` with `/` separators and a leading `/`.
-/// So `contains("/dir/")` also matches the first segment.
-/// `--staged` and `comply <dir>` list paths without `./`.
-pub fn path_for_matching(path: &Path) -> String {
-    format!("/{}", path.to_string_lossy().replace('\\', "/"))
+/// The part of `path` below the scan `root`.
+/// A path outside the root comes back unchanged.
+/// An empty root is the working directory.
+/// Absolute paths also try the canonical root.
+pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path> {
+    let Some(root) = root else {
+        return Cow::Borrowed(path);
+    };
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Cow::Borrowed(rel);
+    }
+    if !path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+    let canon_root = canonicalize_cached(root);
+    if let Ok(rel) = path.strip_prefix(&canon_root) {
+        return Cow::Borrowed(rel);
+    }
+    let canon_path = canonicalize_cached(path);
+    canon_path
+        .strip_prefix(&canon_root)
+        .map_or(Cow::Borrowed(path), |rel| Cow::Owned(rel.to_path_buf()))
+}
+
+/// `path` relative to `root`, written `/a/b`.
+/// The leading `/` lets `contains("/dir/")` match the first segment.
+/// Dropping the root keeps its parent dirs from matching.
+/// Idempotent: no `.` segment, no `\`, no doubled `/`.
+pub fn path_for_matching(path: &Path, root: Option<&Path>) -> String {
+    let mut out = String::new();
+    for comp in relative_to_root(path, root).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let seg = seg.to_string_lossy();
+                for part in seg.split('\\').filter(|p| !p.is_empty() && *p != ".") {
+                    out.push('/');
+                    out.push_str(part);
+                }
+            }
+            Component::ParentDir => out.push_str("/.."),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    out
 }
 
 /// Directory names where dev-only tooling lives and rules that exempt
@@ -822,7 +867,9 @@ pub fn is_in_client_boundary_dir(path: &Path) -> bool {
 /// with a test-runner tooling prefix (`vitest-`/`jest-`, e.g.
 /// `vitest-custom-reporter.ts`). Consumed by `no-extraneous-import` to allow
 /// test-only devDependency imports.
-pub fn is_extraneous_test_file(path: &Path) -> bool {
+/// Only the part of `path` below the scan `root` counts.
+pub fn is_extraneous_test_file(path: &Path, root: Option<&Path>) -> bool {
+    let path = &*relative_to_root(path, root);
     let path_str = path.to_string_lossy();
     let is_marked = path_str.contains("__tests__")
         || path_str.contains("__testUtils__")
@@ -1443,7 +1490,7 @@ pub fn is_framework_specific_entry_point(path: &Path, project: &ProjectCtx) -> b
 /// `/app/`, Remix `routes/`) is recognized even when the framework dependency
 /// lives only in a nested sub-package, invisible to root-anchored detection.
 pub fn is_in_framework_entry_dir(path: &Path, project: &ProjectCtx) -> bool {
-    let path_str = path_for_matching(path);
+    let path_str = path_for_matching(path, project.project_root.as_deref());
     if project
         .framework_entry_dirs()
         .any(|dir| path_str.contains(dir))
@@ -1733,7 +1780,7 @@ pub fn is_framework_entry_point(path: &Path, project: &ProjectCtx) -> bool {
         return true;
     }
 
-    let path_str = path_for_matching(path);
+    let path_str = path_for_matching(path, project.project_root.as_deref());
     if project
         .framework_entry_dirs()
         .any(|dir| path_str.contains(dir))
@@ -1794,6 +1841,99 @@ pub fn is_framework_entry_point(path: &Path, project: &ProjectCtx) -> bool {
 
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     project.framework_root_files().any(|entry| entry == stem)
+}
+
+/// Relative paths of up to two dirs and a file.
+/// The dirs are matched names and their near misses.
+/// `test/x.cjs` comes first: `--staged` once missed its `test/` dir.
+#[cfg(test)]
+pub(crate) fn generated_relative_paths() -> Vec<String> {
+    const SEGMENTS: &[&str] = &[
+        "test",
+        "tests",
+        "__tests__",
+        "e2e",
+        "app",
+        "pages",
+        "routes",
+        "components",
+        "ui",
+        "locales",
+        "i18n",
+        "messages",
+        "lib",
+        "utils",
+        "migrations",
+        "api",
+        "functions",
+        "examples",
+        "samples",
+        "fixtures",
+        "__mocks__",
+        ".storybook",
+        "src",
+        "contest",
+        "mylocales",
+        "webapp",
+    ];
+    const FILES: &[&str] = &["x.cjs", "x.ts", "page.tsx", "common.json", "x.spec.ts"];
+    let mut dirs = vec![String::new()];
+    for first in SEGMENTS {
+        dirs.push(format!("{first}/"));
+        dirs.extend(SEGMENTS.iter().map(|second| format!("{first}/{second}/")));
+    }
+    let spelled = dirs
+        .iter()
+        .flat_map(|dir| FILES.iter().map(move |file| format!("{dir}{file}")));
+    std::iter::once("test/x.cjs".to_string())
+        .chain(spelled)
+        .collect()
+}
+
+/// Each spelling of `rel`, with its scan mode's root.
+/// `p` is `--staged`, `./p` is `comply .`, `<root>/p` is `comply <root>`.
+/// Most roots sit under `app/`, `test/`, `lib/` or `e2e/`.
+#[cfg(test)]
+pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
+    const ROOTS: &[&str] = &[
+        "depot",
+        "app/test/depot",
+        "/w/depot",
+        "/home/runner/work/app/app",
+        "/builds/groupe/test/projet",
+        "/w/app/test/lib/e2e/depot",
+        "/w/fixtures/components/ui/locales/lib/api/migrations/examples/__mocks__/depot",
+    ];
+    let mut out = vec![
+        (PathBuf::from(rel), PathBuf::new()),
+        (Path::new(".").join(rel), PathBuf::from(".")),
+    ];
+    out.extend(
+        ROOTS
+            .iter()
+            .map(|root| (Path::new(root).join(rel), PathBuf::from(root))),
+    );
+    out
+}
+
+/// Asserts `pred` answers alike for each spelling of a path.
+#[cfg(test)]
+pub(crate) fn assert_same_verdict_for_any_spelling<T: PartialEq + std::fmt::Debug>(
+    pred: impl Fn(&Path, Option<&Path>) -> T,
+) {
+    for rel in generated_relative_paths() {
+        let staged = pred(Path::new(&rel), Some(Path::new("")));
+        for (path, root) in spellings(&rel) {
+            let verdict = pred(&path, Some(&root));
+            assert_eq!(
+                verdict,
+                staged,
+                "{} under {}",
+                path.display(),
+                root.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2576,55 +2716,86 @@ mod aux_path_tests {
 
     #[test]
     fn extraneous_test_file_union() {
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "src/login-form.test.tsx"
-        )));
-        assert!(is_extraneous_test_file(&PathBuf::from("src/foo.spec.ts")));
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "src/__testUtils__/expectJSON.ts"
-        )));
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "src/endOfWeek/test.ts"
-        )));
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "src/startOfWeek/spec.ts"
-        )));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("src/login-form.test.tsx"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("src/foo.spec.ts"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("src/__testUtils__/expectJSON.ts"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("src/endOfWeek/test.ts"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("src/startOfWeek/spec.ts"),
+            None
+        ));
         // Issue #1915: date-fns `.tp.` type-probe convention.
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "src/addBusinessDays/test.tp.ts"
-        )));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("src/addBusinessDays/test.tp.ts"),
+            None
+        ));
         // Issue #1891: root-level test-runner tooling named with a framework prefix.
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "vitest-custom-reporter.ts"
-        )));
-        assert!(is_extraneous_test_file(&PathBuf::from("jest-setup.ts")));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("vitest-custom-reporter.ts"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("jest-setup.ts"),
+            None
+        ));
         // Issue #2118: package-root global setup files named by the setup-file
         // convention (no test directory, no `.setup.` infix).
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "packages/react-query/test-setup.ts"
-        )));
-        assert!(is_extraneous_test_file(&PathBuf::from("test-setup.mts")));
-        assert!(is_extraneous_test_file(&PathBuf::from("setup-tests.js")));
-        assert!(is_extraneous_test_file(&PathBuf::from("setupTests.ts")));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("packages/react-query/test-setup.ts"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("test-setup.mts"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("setup-tests.js"),
+            None
+        ));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("setupTests.ts"),
+            None
+        ));
         // Issue #4736: test infrastructure housed under a `vitest/` directory
         // (setup files, custom environments) is loaded only by the test runner.
-        assert!(is_extraneous_test_file(&PathBuf::from(
-            "packages/plugins/ui-theme/vitest/setup.ts"
-        )));
-        assert!(!is_extraneous_test_file(&PathBuf::from("src/app/login.ts")));
+        assert!(is_extraneous_test_file(
+            &PathBuf::from("packages/plugins/ui-theme/vitest/setup.ts"),
+            None
+        ));
+        assert!(!is_extraneous_test_file(
+            &PathBuf::from("src/app/login.ts"),
+            None
+        ));
         // Guard: `vitest` must be a `/vitest/` directory segment, not a substring
         // of an unrelated production file or directory name.
-        assert!(!is_extraneous_test_file(&PathBuf::from(
-            "src/vitestHelper.ts"
-        )));
+        assert!(!is_extraneous_test_file(
+            &PathBuf::from("src/vitestHelper.ts"),
+            None
+        ));
         // Guard: the prefix must be a real `vitest-`/`jest-` name boundary, not a
         // substring of an unrelated production file name.
-        assert!(!is_extraneous_test_file(&PathBuf::from("src/jester.ts")));
+        assert!(!is_extraneous_test_file(
+            &PathBuf::from("src/jester.ts"),
+            None
+        ));
         // Guard: a production file whose name merely contains "setup" as part of
         // a larger word must not match the setup-file convention.
-        assert!(!is_extraneous_test_file(&PathBuf::from(
-            "src/setupStore.ts"
-        )));
+        assert!(!is_extraneous_test_file(
+            &PathBuf::from("src/setupStore.ts"),
+            None
+        ));
     }
 
     #[test]
@@ -3101,5 +3272,63 @@ mod aux_path_tests {
             &PathBuf::from("webapp/page.tsx"),
             &nextjs
         ));
+    }
+
+    // Every form of one file gives one string.
+    // A second pass keeps that string.
+    #[test]
+    fn path_for_matching_is_idempotent_and_root_relative() {
+        let root = Path::new("/w/app/depot");
+        for (path, want) in [
+            ("test/x.cjs", "/test/x.cjs"),
+            ("./test/x.cjs", "/test/x.cjs"),
+            (".\\test\\x.cjs", "/test/x.cjs"),
+            ("test//x.cjs", "/test/x.cjs"),
+            ("/w/app/depot/test/x.cjs", "/test/x.cjs"),
+            ("/w/app/depot/src/x.ts", "/src/x.ts"),
+        ] {
+            let once = path_for_matching(Path::new(path), Some(root));
+            assert_eq!(once, want, "{path}");
+            assert_eq!(path_for_matching(Path::new(&once), Some(root)), once);
+        }
+        for rel in generated_relative_paths() {
+            for (path, root) in spellings(&rel) {
+                let once = path_for_matching(&path, Some(&root));
+                assert_eq!(path_for_matching(Path::new(&once), None), once, "{once}");
+                assert_eq!(
+                    path_for_matching(Path::new(&once), Some(&root)),
+                    once,
+                    "{once}"
+                );
+            }
+        }
+    }
+
+    // Neither scan mode nor clone location changes a verdict.
+    #[test]
+    fn shared_dir_predicates_ignore_the_spelling_and_the_root() {
+        assert_same_verdict_for_any_spelling(path_for_matching);
+        assert_same_verdict_for_any_spelling(is_extraneous_test_file);
+        for name in ["nextjs", "shadcn"] {
+            // One project per root: building one per path is slow.
+            let projects: Vec<ProjectCtx> = spellings("")
+                .into_iter()
+                .map(|(_, root)| {
+                    let mut project = ProjectCtx::for_test_with_framework(name);
+                    project.project_root = Some(root);
+                    project
+                })
+                .collect();
+            assert_same_verdict_for_any_spelling(|path, root| {
+                let Some(project) = projects.iter().find(|p| p.project_root.as_deref() == root)
+                else {
+                    panic!("no project for root {root:?}");
+                };
+                (
+                    is_framework_entry_point(path, project),
+                    is_in_framework_entry_dir(path, project),
+                )
+            });
+        }
     }
 }

@@ -33,7 +33,8 @@ impl TextCheck for Check {
         }
 
         // Only check locale files
-        if !is_in_locale_dir(ctx.path) && !is_locale_filename(ctx.path) {
+        let root = ctx.project.project_root.as_deref();
+        if !is_in_locale_dir(ctx.path, root) && !is_locale_filename(ctx.path) {
             return vec![];
         }
 
@@ -42,7 +43,7 @@ impl TextCheck for Check {
         };
 
         // Build index for this directory
-        let index = LocaleIndex::build_from_dir(dir);
+        let index = LocaleIndex::build_from_dir(dir, root);
 
         // Get missing keys for this file
         let missing = index.get_missing_keys(ctx.path);

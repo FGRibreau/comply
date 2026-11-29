@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 pub struct Check;
 
-fn is_serverless(path: &std::path::Path, source: &str) -> bool {
-    let p = crate::rules::path_utils::path_for_matching(path);
+fn is_serverless(path: &std::path::Path, root: Option<&std::path::Path>, source: &str) -> bool {
+    let p = crate::rules::path_utils::path_for_matching(path, root);
     let path_hint = p.contains("/api/")
         || p.contains("lambda")
         || p.contains("edge")
@@ -65,7 +65,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        if !is_serverless(ctx.path, ctx.source) {
+        if !is_serverless(ctx.path, ctx.project.project_root.as_deref(), ctx.source) {
             return;
         }
 
@@ -142,12 +142,20 @@ mod tests {
     // `--staged` lists a root `api/` file without `./`.
     #[test]
     fn root_api_dir_is_serverless() {
-        assert!(is_serverless(std::path::Path::new("api/db.ts"), ""));
+        assert!(is_serverless(std::path::Path::new("api/db.ts"), None, ""));
     }
 
     // A partial `api` match is not a serverless hint.
     #[test]
     fn dir_near_an_api_substring_is_not_serverless() {
-        assert!(!is_serverless(std::path::Path::new("src/myapi/db.ts"), ""));
+        assert!(!is_serverless(std::path::Path::new("src/myapi/db.ts"), None, ""));
+    }
+
+    // Neither scan mode nor clone location changes the verdict.
+    #[test]
+    fn serverless_paths_ignore_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(|path, root| {
+            is_serverless(path, root, "")
+        });
     }
 }

@@ -64,7 +64,10 @@ impl OxcCheck for Check {
         // the path-segment fields are false in tests — fall back to the pure
         // path predicate, which reads `ctx.path` directly.
         if ctx.file.path_segments.in_test_dir
-            || crate::rules::path_utils::is_extraneous_test_file(ctx.path)
+            || crate::rules::path_utils::is_extraneous_test_file(
+                ctx.path,
+                ctx.project.project_root.as_deref(),
+            )
             || crate::rules::path_utils::is_auto_mock_dir_path(ctx.path)
             || crate::rules::path_utils::is_test_infra_dir_path(ctx.path)
         {

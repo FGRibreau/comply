@@ -147,7 +147,8 @@ impl FileCtx {
 
     pub fn build(path: &Path, source: &str, language: Language, project: &ProjectCtx) -> Self {
         let directives = scan_directives(source);
-        let mut path_segments = scan_path(path);
+        let rel = crate::rules::path_utils::relative_to_root(path, project.project_root.as_deref());
+        let mut path_segments = scan_path(&rel);
         // `scan_path` is pure path manipulation, and a `story/` segment on its
         // own means nothing: telling a story catalog from a `story/` domain
         // directory needs the files sitting next to this one.
@@ -686,11 +687,14 @@ fn has_test_internal_dir(normalized: &str) -> bool {
         .any(|pair| TEST_ROOT_SEGMENTS.contains(&pair[0]) && pair[1] == "internal")
 }
 
+/// Directory and name markers of `path`.
+/// `path` is relative to the scan root.
+/// `lower` starts with `/`, so `contains("/dir/")` also matches the first segment.
 pub(crate) fn scan_path(path: &Path) -> PathSegments {
-    let lower = path.to_string_lossy().replace('\\', "/");
+    let lower = crate::rules::path_utils::path_for_matching(path, None);
     PathSegments {
-        in_app_router: lower.contains("/app/") || lower.starts_with("app/"),
-        in_pages_router: lower.contains("/pages/") || lower.starts_with("pages/"),
+        in_app_router: lower.contains("/app/"),
+        in_pages_router: lower.contains("/pages/"),
         in_test_dir: lower.contains("/tests/")
             || lower.contains("/test/")
             || lower.contains("/tests-")
@@ -698,45 +702,27 @@ pub(crate) fn scan_path(path: &Path) -> PathSegments {
             || lower.contains("/test-helpers/")
             || lower.contains("/test-helper/")
             || lower.contains("/test-vr/")
-            || lower.starts_with("test-vr/")
-            || lower.starts_with("tests/")
-            || lower.starts_with("test/")
-            || lower.starts_with("tests-")
-            || lower.starts_with("test-helpers/")
-            || lower.starts_with("test-helper/")
             || lower.contains("/test-d/")
-            || lower.starts_with("test-d/")
             || lower.contains("/test-tsd/")
-            || lower.starts_with("test-tsd/")
             || lower.contains("/spec/")
-            || lower.starts_with("spec/")
             // node-tap discovers tests under a `tap/` directory by default
             // (e.g. panva/oauth4webapi `tap/modulus_length.ts`).
             || lower.contains("/tap/")
-            || lower.starts_with("tap/")
             || crate::rules::path_utils::has_test_d_infix(path)
             || crate::rules::path_utils::has_type_probe_infix(path)
             || crate::rules::path_utils::has_codemod_snapshot_infix(path)
             || crate::rules::path_utils::has_test_suite_factory_suffix(path)
             || crate::rules::path_utils::is_test_support_module_file(path)
             || lower.contains("/dtslint/")
-            || lower.starts_with("dtslint/")
             || lower.contains("/spec-dtslint/")
-            || lower.starts_with("spec-dtslint/")
             || lower.contains("/__tests_dts__/")
-            || lower.starts_with("__tests_dts__/")
             || lower.contains("/__tests__/")
-            || lower.starts_with("__tests__/")
             || lower.contains("/fixtures/")
-            || lower.starts_with("fixtures/")
             || has_integration_fixture_app_shape(&lower)
             || is_top_level_integration_dir(&lower)
             || lower.contains("/__mocks__/")
-            || lower.starts_with("__mocks__/")
             || lower.contains("/mocks/")
-            || lower.starts_with("mocks/")
             || lower.contains("/e2e/")
-            || lower.starts_with("e2e/")
             || lower.contains(".test.")
             || lower.contains(".spec.")
             || lower.contains(".unit.")
@@ -747,11 +733,7 @@ pub(crate) fn scan_path(path: &Path) -> PathSegments {
             || lower.ends_with("/test.ts")
             || lower.ends_with("/test.tsx")
             || lower.ends_with("/test.js")
-            || lower.ends_with("/test.jsx")
-            || lower == "test.ts"
-            || lower == "test.tsx"
-            || lower == "test.js"
-            || lower == "test.jsx",
+            || lower.ends_with("/test.jsx"),
         in_test_internal_dir: has_test_internal_dir(&lower),
         in_node_modules: lower.contains("/node_modules/"),
         in_storybook: lower.contains(".stories.")
@@ -964,6 +946,16 @@ mod tests {
     fn path_near_a_fixture_dir_substring_is_not_a_test_dir() {
         assert!(!scan_path(&PathBuf::from("myfixtures/data.ts")).in_test_dir);
         assert!(!scan_path(&PathBuf::from("src/__mocks__x/fs.ts")).in_test_dir);
+    }
+
+    // Neither scan mode nor clone location changes the path markers.
+    #[test]
+    fn path_segments_ignore_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(|path, root| {
+            let mut project = ProjectCtx::empty();
+            project.project_root = root.map(Path::to_path_buf);
+            FileCtx::build(path, "", Language::TypeScript, &project).path_segments
+        });
     }
 
     #[test]

@@ -26,7 +26,7 @@ impl LocaleIndex {
         let mut index = Self::new();
 
         for (path, content) in files {
-            if !is_locale_file(path) {
+            if !is_locale_file(path, None) {
                 continue;
             }
 
@@ -53,7 +53,8 @@ impl LocaleIndex {
     }
 
     /// Build index by scanning a directory for locale JSON files.
-    pub fn build_from_dir(dir: &Path) -> Self {
+    /// `root` is the scan root, as for [`is_in_locale_dir`].
+    pub fn build_from_dir(dir: &Path, root: Option<&Path>) -> Self {
         let mut index = Self::new();
 
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -62,7 +63,7 @@ impl LocaleIndex {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if !is_locale_file(&path) {
+            if !is_locale_file(&path, root) {
                 continue;
             }
 
@@ -97,7 +98,7 @@ impl LocaleIndex {
         if self.dirs.contains_key(dir) {
             return;
         }
-        let dir_index = Self::build_from_dir(dir);
+        let dir_index = Self::build_from_dir(dir, None);
         self.dirs.extend(dir_index.dirs);
     }
 
@@ -216,19 +217,20 @@ const LOCALE_DIRS: &[&str] = &[
 ];
 
 /// True when `path` sits under a translation directory.
-pub(crate) fn is_in_locale_dir(path: &Path) -> bool {
-    let path_str = crate::rules::path_utils::path_for_matching(path);
+/// Only the part below the scan `root` counts.
+pub(crate) fn is_in_locale_dir(path: &Path, root: Option<&Path>) -> bool {
+    let path_str = crate::rules::path_utils::path_for_matching(path, root);
     LOCALE_DIRS.iter().any(|dir| path_str.contains(dir))
 }
 
 /// True when `path` is a JSON translation file.
 /// Found by its directory or its locale name (`fr-FR.json`).
-pub(crate) fn is_locale_file(path: &Path) -> bool {
+pub(crate) fn is_locale_file(path: &Path, root: Option<&Path>) -> bool {
     if path.extension().and_then(|e| e.to_str()) != Some("json") {
         return false;
     }
 
-    if is_in_locale_dir(path) {
+    if is_in_locale_dir(path, root) {
         return true;
     }
 
@@ -409,14 +411,22 @@ mod tests {
     // `--staged` lists a root `locales/` file without `./`.
     #[test]
     fn root_locales_dir_holds_locale_files() {
-        assert!(is_in_locale_dir(Path::new("locales/common.json")));
-        assert!(is_locale_file(Path::new("locales/common.json")));
+        assert!(is_in_locale_dir(Path::new("locales/common.json"), None));
+        assert!(is_locale_file(Path::new("locales/common.json"), None));
     }
 
     // A partial `locales` match is not a locale directory.
     #[test]
     fn dir_near_a_locales_substring_holds_no_locale_file() {
-        assert!(!is_in_locale_dir(Path::new("mylocales/common.json")));
-        assert!(!is_locale_file(Path::new("mylocales/common.json")));
+        assert!(!is_in_locale_dir(Path::new("mylocales/common.json"), None));
+        assert!(!is_locale_file(Path::new("mylocales/common.json"), None));
+    }
+
+    // Neither scan mode nor clone location changes the verdict.
+    #[test]
+    fn locale_files_ignore_the_spelling_and_the_root() {
+        crate::rules::path_utils::assert_same_verdict_for_any_spelling(|path, root| {
+            (is_in_locale_dir(path, root), is_locale_file(path, root))
+        });
     }
 }
