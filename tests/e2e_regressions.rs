@@ -778,6 +778,8 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
              test(\"login\", async ({ page }) => {\n  await page.waitForTimeout(1000);\n});\n",
         ),
         ("lib/limits.ts", "export const maxUsers = 10;\n"),
+        ("deploy/app.conf", "add_header X-Frame-Options DENY;\n"),
+        ("nginx/site.conf", "add_header X-Frame-Options DENY;\n"),
     ];
     let rules = [
         "no-side-effects-in-initialization",
@@ -795,6 +797,7 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         "no-magic-numbers",
         "unused-file",
         "screaming-snake-for-constants",
+        "nginx-add-header-always",
     ];
     let findings = |cwd: &std::path::Path, scope: &str| -> std::collections::BTreeSet<String> {
         let out = common::comply()
@@ -815,7 +818,7 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
     };
     // Parent dirs named by predicates must not change it either.
     let mut verdicts = Vec::new();
-    for parent in ["app/test", "fixtures", "generated"] {
+    for parent in ["app/test", "fixtures", "generated", "nginx"] {
         let dir = TempDir::new().unwrap();
         let repo = format!("{parent}/depot");
         let root = &dir.path().join(&repo);
@@ -839,6 +842,7 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         "unused-file",
         "dead-export",
         "screaming-snake-for-constants",
+        "nginx-add-header-always",
     ];
     for sentinel in sentinels {
         assert!(
