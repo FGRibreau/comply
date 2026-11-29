@@ -1326,18 +1326,17 @@ fn collect_all_diagnostics(
     Ok((diagnostics, project))
 }
 
-/// Names each file the engine held back, grouped by why.
+/// Names the files the engine held back, grouped by why.
+/// Each group names twenty files at most.
 fn report_unlinted(project: &crate::project::ProjectCtx) {
-    let mut by_why: std::collections::BTreeMap<&str, Vec<std::path::PathBuf>> =
+    let snapshot = project.unlinted_snapshot();
+    let mut by_why: std::collections::BTreeMap<&str, Vec<&std::path::Path>> =
         std::collections::BTreeMap::new();
-    for (path, why) in project.unlinted_snapshot() {
+    for (path, why) in &snapshot {
         by_why.entry(why).or_default().push(path);
     }
     for (why, paths) in by_why {
-        let names: String = paths
-            .iter()
-            .map(|path| format!("\n  {}", path.display()))
-            .collect();
+        let names = toolchain::named_paths(&paths, toolchain::NAMED_FILES);
         eprintln!("comply: {} file(s) {why}, not linted:{names}", paths.len());
     }
 }

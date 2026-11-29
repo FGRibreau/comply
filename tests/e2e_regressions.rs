@@ -2255,6 +2255,50 @@ fn a_generated_file_is_named_in_the_output() {
     assert!(stderr.contains(named), "{stderr}");
 }
 
+// A file name cannot forge lines or terminal sequences.
+#[test]
+fn a_held_file_name_prints_its_control_characters_escaped() {
+    let dir = TempDir::new().unwrap();
+    let name = "x\u{1b}[31m\nfake.sql";
+    fs::write(
+        dir.path().join(name),
+        format!("-- @generated\n{SELECT_STAR}"),
+    )
+    .unwrap();
+    let output = common::comply()
+        .current_dir(dir.path())
+        .arg(".")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("x\\u{1b}[31m\\nfake.sql"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("fake")),
+        "{stderr}"
+    );
+}
+
+// Past twenty held files, the rest is counted.
+#[test]
+fn held_files_are_named_up_to_twenty() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    for n in 1..=21 {
+        let file = root.join(format!("q{n:02}.sql"));
+        fs::write(file, format!("-- @generated\n{SELECT_STAR}")).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    let (code, stdout, stderr) = comply_staged(root);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stderr.contains("21 file(s) held as generated"), "{stderr}");
+    let named = stderr.lines().filter(|line| line.ends_with(".sql"));
+    assert_eq!(named.count(), 20, "{stderr}");
+    assert!(stderr.contains("\n  and 1 more file(s)"), "{stderr}");
+}
+
 #[test]
 fn an_unread_path_comply_lints_nothing_of_stops_no_run() {
     // A submodule can be named like a script.
@@ -3542,9 +3586,44 @@ fn index_modes_refuse_a_crate_outside_the_workspace() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
-        assert!(stderr.contains("x: "), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("\nx (tools/x/Cargo.toml)\n"),
+            "{args:?}: {stderr}"
+        );
         assert!(stderr.contains("tools/x/src/lib.rs"), "{args:?}: {stderr}");
     }
+}
+
+// The refusal names twenty files, whatever the crate holds.
+// Its length does not grow with the files.
+#[test]
+fn the_refusal_of_an_outside_crate_stays_bounded() {
+    let refusal = |count: usize| {
+        let dir = crate_outside_the_workspace("/// Kept.\npub const KEEP: u8 = 1;\n");
+        for n in 1..=count {
+            let file = dir.path().join(format!("tools/x/src/f{n:03}.rs"));
+            fs::write(file, format!("/// One.\npub const F{n}: usize = {n};\n")).unwrap();
+        }
+        let output = common::comply()
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .arg(".")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        let at = stderr
+            .find("these file(s) were not analyzed")
+            .expect(&stderr);
+        stderr[at..].to_owned()
+    };
+    let (few, many) = (refusal(21), refusal(200));
+    for message in [&few, &many] {
+        let named = message.matches("tools/x/src/").count();
+        assert_eq!(named, 20, "{message}");
+        assert!(message.contains("\nx (tools/x/Cargo.toml)\n"), "{message}");
+    }
+    assert!(many.len().abs_diff(few.len()) <= 8, "{few}\n{many}");
 }
 
 // No crate holds a loose Rust file.

@@ -639,7 +639,8 @@ fn lint_one_file_with_dispatch(
             let why = format!("{failure}. Make it readable UTF-8, or list it in `.complyignore`");
             project.note_unanalyzed(&file.path, why);
         } else {
-            eprintln!("comply: skipping {}: {failure}", file.path.display());
+            let path = crate::toolchain::printable_path(&file.path);
+            eprintln!("comply: skipping {path}: {failure}");
         }
         return Vec::new();
     }

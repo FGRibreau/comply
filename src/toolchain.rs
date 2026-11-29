@@ -31,8 +31,35 @@ pub enum Unanalyzed<'p> {
     Note(&'p crate::project::ProjectCtx),
 }
 
-/// How many unanalyzed files a message names.
-const NAMED_FILES: usize = 20;
+/// How many files, or reasons, a message names.
+pub(crate) const NAMED_FILES: usize = 20;
+
+/// `path` as printed, each control character escaped.
+/// A file name cannot forge lines or terminal sequences.
+pub(crate) fn printable_path(path: &std::path::Path) -> String {
+    let mut out = String::new();
+    for c in path.display().to_string().chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// At most `budget` of `paths`, one per line.
+/// Then the count of the others.
+pub(crate) fn named_paths(paths: &[&std::path::Path], budget: usize) -> String {
+    let hidden = paths.len().saturating_sub(budget);
+    let more = (hidden > 0).then(|| format!("\n  and {hidden} more file(s)"));
+    paths
+        .iter()
+        .take(budget)
+        .map(|path| format!("\n  {}", printable_path(path)))
+        .chain(more)
+        .collect()
+}
 
 /// Names the `files` a pass did not analyze, and why.
 pub fn report_unanalyzed(
@@ -65,30 +92,33 @@ pub fn report_gaps(
 
 /// Refuses a run that left `unanalyzed` files, with exit code 2.
 /// Each named file sits under its reason.
+/// The message names twenty paths and twenty reasons at most.
 pub fn refuse_unanalyzed(unanalyzed: &[(std::path::PathBuf, String)]) -> anyhow::Result<()> {
     if unanalyzed.is_empty() {
         return Ok(());
     }
     let mut by_why: std::collections::BTreeMap<&str, Vec<&std::path::Path>> =
         std::collections::BTreeMap::new();
-    for (path, why) in unanalyzed.iter().take(NAMED_FILES) {
+    for (path, why) in unanalyzed {
         by_why.entry(why).or_default().push(path);
     }
+    // Reasons are grouped before the cut, so none is lost.
+    let mut budget = NAMED_FILES;
     let groups: Vec<String> = by_why
-        .into_iter()
+        .iter()
+        .take(NAMED_FILES)
         .map(|(why, paths)| {
-            let names: String = paths
-                .iter()
-                .map(|path| format!("\n  {}", path.display()))
-                .collect();
+            let names = named_paths(paths, budget);
+            budget = budget.saturating_sub(paths.len());
             format!("{names}\n{why}")
         })
         .collect();
-    let more = unanalyzed.len().saturating_sub(NAMED_FILES);
-    let rest = if more == 0 {
+    let left: usize = by_why.values().skip(NAMED_FILES).map(Vec::len).sum();
+    let rest = if left == 0 {
         String::new()
     } else {
-        format!(".\nand {more} more file(s)")
+        let reasons = by_why.len().saturating_sub(NAMED_FILES);
+        format!(".\nand {left} more file(s), under {reasons} other reason(s)")
     };
     // Paths first, one per line; each reason takes a dot.
     let what = format!("these file(s) were not analyzed:{}{rest}", groups.join("."));
@@ -149,7 +179,7 @@ mod tests {
                 .count();
             assert_eq!(named, count.min(NAMED_FILES), "{message}");
             assert_eq!(
-                message.contains("and 1 more"),
+                message.contains("\n  and 1 more file(s)\na pass failed"),
                 count > NAMED_FILES,
                 "{message}"
             );
@@ -182,6 +212,52 @@ mod tests {
             "these file(s) were not analyzed:\n  src/a.rs\n  src/c.rs\nfirst reason.\n  \
              src/b.rs\nsecond reason."
         );
+    }
+
+    // The reason of a file past the cut stays named.
+    #[test]
+    fn a_refusal_keeps_each_reason_past_twenty_files() {
+        let mut gaps: Vec<(std::path::PathBuf, String)> = (1..=NAMED_FILES)
+            .map(|n| (format!("src/f{n}.rs").into(), "a pass failed".to_owned()))
+            .collect();
+        gaps.push(("src/late.rs".into(), "another reason".to_owned()));
+        let Err(error) = refuse_unanalyzed(&gaps) else {
+            panic!("the gaps passed");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("\n  and 1 more file(s)\nanother reason"),
+            "{message}"
+        );
+        let named = message.lines().filter(|line| line.starts_with("  src/"));
+        assert_eq!(named.count(), NAMED_FILES, "{message}");
+    }
+
+    // Distinct reasons are capped too.
+    #[test]
+    fn a_refusal_names_twenty_reasons_at_most() {
+        let count = NAMED_FILES.saturating_add(5);
+        let gaps: Vec<(std::path::PathBuf, String)> = (1..=count)
+            .map(|n| (format!("src/f{n:02}.rs").into(), format!("reason {n:02}")))
+            .collect();
+        let Err(error) = refuse_unanalyzed(&gaps) else {
+            panic!("the gaps passed");
+        };
+        let message = error.to_string();
+        let reasons = message.lines().filter(|line| line.starts_with("reason "));
+        assert_eq!(reasons.count(), NAMED_FILES, "{message}");
+        assert!(
+            message.ends_with("\nand 5 more file(s), under 5 other reason(s)."),
+            "{message}"
+        );
+    }
+
+    // A control character cannot forge a line.
+    #[test]
+    fn a_printed_path_escapes_its_control_characters() {
+        let path = std::path::Path::new("src/a\nb\u{1b}[31m.rs");
+        assert_eq!(printable_path(path), "src/a\\nb\\u{1b}[31m.rs");
+        assert_eq!(printable_path(std::path::Path::new("café.ts")), "café.ts");
     }
 
     // A full scan lists its gaps; the run refuses later.

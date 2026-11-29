@@ -21,7 +21,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::import_index::{ImportIndex, is_conventional_rust_crate_root};
 use crate::rules::meta::RuleMeta;
-use crate::toolchain::{Unanalyzed, report_gaps, report_unanalyzed};
+use crate::toolchain::{Unanalyzed, printable_path, report_gaps, report_unanalyzed};
 use schema::{CargoMessage, RustcDiagnostic, RustcSpan};
 
 /// The manifest file of a cargo package.
@@ -541,19 +541,22 @@ fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
         .collect())
 }
 
+/// A crate by its package name and manifest.
+type Crate = (String, PathBuf);
+
 /// The files of `members`' packages, then the others by crate.
 /// A file outside every package stays with the first.
 fn split_by_membership<'a>(
     workspace: &Path,
     files: &[&'a SourceFile],
     members: &FxHashSet<PathBuf>,
-) -> (Vec<&'a SourceFile>, BTreeMap<String, Vec<&'a SourceFile>>) {
+) -> (Vec<&'a SourceFile>, BTreeMap<Crate, Vec<&'a SourceFile>>) {
     let mut inside = Vec::with_capacity(files.len());
-    let mut outside: BTreeMap<String, Vec<&SourceFile>> = BTreeMap::new();
+    let mut outside: BTreeMap<Crate, Vec<&SourceFile>> = BTreeMap::new();
     for &file in files {
         match crate::runner_helpers::owning_manifest(workspace, &file.path) {
             Some((manifest, package)) if !members.contains(&manifest) => {
-                outside.entry(package).or_default().push(file);
+                outside.entry((package, manifest)).or_default().push(file);
             }
             _ => inside.push(file),
         }
@@ -561,25 +564,27 @@ fn split_by_membership<'a>(
     (inside, outside)
 }
 
-/// Names the crates cargo leaves out, and their files.
+/// Names the crates cargo leaves out, by package and manifest.
 /// Neither clippy nor cargo-shear sees them.
-fn outside_message(workspace: &Path, outside: &BTreeMap<String, Vec<&SourceFile>>) -> String {
-    let crates: Vec<String> = outside
-        .iter()
-        .map(|(package, files)| {
-            let paths: Vec<String> = files
-                .iter()
-                .map(|file| file.path.display().to_string())
-                .collect();
-            format!("{package}: {}", paths.join(", "))
+/// The refusal names their files, within its bound.
+fn outside_message(workspace: &Path, outside: &BTreeMap<Crate, Vec<&SourceFile>>) -> String {
+    let named = crate::toolchain::NAMED_FILES;
+    let hidden = outside.len().saturating_sub(named);
+    let more = (hidden > 0).then(|| format!("\nand {hidden} more crate(s)"));
+    let crates: String = outside
+        .keys()
+        .take(named)
+        .map(|(package, manifest)| {
+            let manifest = manifest.strip_prefix(workspace).unwrap_or(manifest);
+            format!("\n{package} ({})", printable_path(manifest))
         })
+        .chain(more)
         .collect();
     format!(
         "cargo clippy and cargo-shear did not analyze {} crate(s) outside the cargo \
-         workspace {}:\n{}\nMake them members, or give them a [workspace] table",
+         workspace {}:{crates}\nMake them members, or give them a [workspace] table",
         outside.len(),
-        workspace.display(),
-        crates.join("\n")
+        printable_path(workspace),
     )
 }
 
@@ -1143,7 +1148,7 @@ mod tests {
         ];
         let outside_paths: Vec<(&str, Vec<String>)> = outside
             .iter()
-            .map(|(package, files)| {
+            .map(|((package, _), files)| {
                 let paths = files.iter().map(|f| f.path.display().to_string());
                 (package.as_str(), paths.collect())
             })
@@ -1152,10 +1157,35 @@ mod tests {
         let message = outside_message(&root, &outside);
         assert!(message.contains("1 crate(s) outside"), "{message}");
         assert!(message.ends_with("[workspace] table"), "{message}");
-        assert!(
-            message.contains(&format!("x: {}, {}", x[0], x[1])),
-            "{message}"
-        );
+        assert!(message.contains("\nx (tools/x/Cargo.toml)\n"), "{message}");
+        assert!(!message.contains("src/"), "{message}");
+    }
+
+    // The message names crates, never files.
+    // Its crates are capped.
+    #[test]
+    fn the_outside_message_is_bounded_by_crates() {
+        let root = Path::new("/w");
+        let files: Vec<SourceFile> = (0..200)
+            .map(|n| SourceFile {
+                path: root.join(format!("c{}/src/f{n}.rs", n % 30)),
+                language: crate::files::Language::Rust,
+            })
+            .collect();
+        let mut outside: BTreeMap<Crate, Vec<&SourceFile>> = BTreeMap::new();
+        for (n, file) in files.iter().enumerate() {
+            let package = format!("c{:02}", n % 30);
+            let manifest = root.join(format!("c{}/Cargo.toml", n % 30));
+            outside.entry((package, manifest)).or_default().push(file);
+        }
+        let message = outside_message(root, &outside);
+        assert!(message.contains("30 crate(s) outside"), "{message}");
+        let named = message
+            .lines()
+            .filter(|line| line.ends_with("/Cargo.toml)"));
+        assert_eq!(named.count(), crate::toolchain::NAMED_FILES, "{message}");
+        assert!(message.contains("\nand 10 more crate(s)\n"), "{message}");
+        assert!(!message.contains("src/"), "{message}");
     }
 
     #[test]
