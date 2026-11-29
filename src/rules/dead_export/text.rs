@@ -1400,14 +1400,14 @@ mod tests {
         let target_path: PathBuf = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx, lang: crate::files::Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            crate::files::Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
         (dir, diags)
     }
@@ -1439,15 +1439,14 @@ mod tests {
         let target_path: PathBuf = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx,
-            lang: crate::files::Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            crate::files::Language::TypeScript,
+        );
         (dir, Check.check(&ctx))
     }
 
@@ -1567,15 +1566,14 @@ mod tests {
         let target_path = dir.path().join("src").join("core").join("index.ts");
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx,
-            lang: Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
         assert!(
             diags.is_empty(),
@@ -1643,15 +1641,14 @@ mod tests {
         let target_path = pkg.join("src").join("animation.ts");
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx,
-            lang: Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
         assert!(
             diags.is_empty(),
@@ -4290,15 +4287,15 @@ mod tests {
         let target_path: PathBuf = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &Config::default(),
-            project: &project,
-            file: &file_ctx,
-            lang: crate::files::Language::TypeScript,
-        };
+        let config = Config::default();
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            crate::files::Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
         (dir, diags)
     }

@@ -88,7 +88,7 @@ impl OxcCheck for Check {
             _ => return,
         };
 
-        let path_str = ctx.match_path().to_string_lossy().into_owned();
+        let path_str = ctx.match_path().to_string_lossy();
         let Some(file_layer) = detect_layer(&path_str) else {
             return;
         };

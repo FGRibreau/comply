@@ -165,15 +165,14 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, SourceType::ts()).parse();
         let semantic = oxc_semantic::SemanticBuilder::new().build(&parse_ret.program).semantic;
         let path = Path::new("t.ts");
-        let ctx = CheckCtx {
+        let ctx = CheckCtx::new(
             path,
-            path_arc: std::sync::Arc::from(path),
             source,
-            config: &config,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: crate::files::Language::TypeScript,
-        };
+            &config,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            crate::files::Language::TypeScript,
+        );
         Check.run_on_semantic(&semantic, &ctx)
     }
 

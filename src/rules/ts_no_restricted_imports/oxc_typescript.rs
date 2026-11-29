@@ -271,15 +271,7 @@ mod tests {
         let path = root.join(rel);
         let lang = Language::from_path(&path).unwrap();
         let file = FileCtx::build(&path, source, lang, &project);
-        let ctx = CheckCtx {
-            path: &path,
-            path_arc: Arc::from(path.as_path()),
-            source,
-            config: &config,
-            project: &project,
-            file: &file,
-            lang,
-        };
+        let ctx = CheckCtx::new(&path, source, &config, &project, &file, lang);
         let allocator = oxc_allocator::Allocator::default();
         let source_type = crate::oxc_helpers::source_type_for_path(&path);
         let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();

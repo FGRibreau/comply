@@ -433,16 +433,7 @@ fn dispatch_with_lang(
     } else {
         None
     };
-    let path_arc: std::sync::Arc<std::path::Path> = std::sync::Arc::from(path.as_path());
-    let ctx = CheckCtx {
-        path,
-        path_arc,
-        source,
-        config,
-        project,
-        file: &file_ctx,
-        lang: file.language,
-    };
+    let ctx = CheckCtx::new(path, source, config, project, &file_ctx, file.language);
     let mut diagnostics = Vec::new();
 
     for (&(meta, ref backend), pf) in ld.applicable.iter().zip(&ld.applicable_prefilters) {

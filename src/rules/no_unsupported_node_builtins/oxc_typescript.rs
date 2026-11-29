@@ -25,7 +25,7 @@ impl OxcCheck for Check {
             return Vec::new();
         };
 
-        let path_str = ctx.match_path().to_string_lossy().into_owned();
+        let path_str = ctx.match_path().to_string_lossy();
         if super::NON_NODE_RUNTIME_DIRS.iter().any(|p| path_str.contains(p)) {
             return Vec::new();
         }

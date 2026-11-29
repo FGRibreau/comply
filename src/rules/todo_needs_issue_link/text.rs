@@ -320,10 +320,8 @@ mod tests {
         )
         .expect("write cfg");
         let config = crate::config::Config::load_from(project_dir.path()).expect("load cfg");
-        let ctx = CheckCtx {
-            config: &config,
-            ..CheckCtx::for_test(Path::new("t.ts"), source)
-        };
+        let mut ctx = CheckCtx::for_test(Path::new("t.ts"), source);
+        ctx.config = &config;
         Check.check(&ctx)
     }
 

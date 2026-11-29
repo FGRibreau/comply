@@ -152,10 +152,8 @@ mod tests {
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .expect("grammar");
         let tree = parser.parse(src, None).expect("parse");
-        let ctx = CheckCtx {
-            config: &cfg,
-            ..CheckCtx::for_test(&path, src)
-        };
+        let mut ctx = CheckCtx::for_test(&path, src);
+        ctx.config = &cfg;
         let found: Vec<(usize, String)> = Check
             .check(&ctx, &tree)
             .into_iter()

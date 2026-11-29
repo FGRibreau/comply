@@ -99,7 +99,7 @@ impl OxcCheck for Check {
         if call.arguments.len() >= 2 {
             return;
         }
-        let path_str = ctx.match_path().to_string_lossy().into_owned();
+        let path_str = ctx.match_path().to_string_lossy();
         if !TEST_MARKERS.iter().any(|m| path_str.contains(m)) {
             return;
         }

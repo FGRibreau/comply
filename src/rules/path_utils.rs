@@ -23,6 +23,10 @@ thread_local! {
         RefCell::new(FxHashMap::default());
 }
 
+/// The most paths one thread's memo holds.
+/// A full memo empties before the next insert.
+const CANON_CACHE_MAX: usize = 4096;
+
 /// `std::fs::canonicalize(p)` with a per-thread memo, falling back to `p`
 /// itself on error (same as the previous inline `unwrap_or_else`).
 pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
@@ -31,7 +35,11 @@ pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
             return v.clone();
         }
         let v = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        c.borrow_mut().insert(p.to_path_buf(), v.clone());
+        let mut memo = c.borrow_mut();
+        if memo.len() >= CANON_CACHE_MAX {
+            memo.clear();
+        }
+        memo.insert(p.to_path_buf(), v.clone());
         v
     })
 }
@@ -1994,6 +2002,22 @@ mod aux_path_tests {
     use std::path::PathBuf;
 
     #[test]
+    fn the_canonicalize_memo_stays_bounded() {
+        let missing = Path::new("/comply-no-such-dir");
+        for i in 0..=CANON_CACHE_MAX {
+            canonicalize_cached(&missing.join(i.to_string()));
+        }
+        let held = CANON_CACHE.with(|memo| memo.borrow().len());
+        assert!(held <= CANON_CACHE_MAX, "{held} paths held");
+        let probe = missing.join("probe");
+        assert_eq!(
+            canonicalize_cached(&probe),
+            probe,
+            "a missing path stays as is"
+        );
+    }
+
+    #[test]
     fn exact_config_basename_is_config_file() {
         // Issue #6218: VitePress auto-discovers `<locale>/config.ts` (and the
         // root `config.ts`) by filesystem convention; no static `import` points
@@ -3482,8 +3506,8 @@ mod aux_path_tests {
         assert_same_verdict_for_any_spelling(|path, root| {
             let project = project_for(&projects, root);
             let file = FileCtx::build(path, "", crate::files::Language::TypeScript, project);
-            let below = crate::rules::backend::CheckCtx::for_test_full(path, "", project, &file)
-                .match_path();
+            let ctx = crate::rules::backend::CheckCtx::for_test_full(path, "", project, &file);
+            let below = ctx.match_path();
             let verdicts = [
                 is_mock_or_fixture_dir_path(&below),
                 is_generated_path(&below),

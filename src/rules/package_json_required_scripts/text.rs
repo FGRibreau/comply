@@ -80,7 +80,6 @@ mod tests {
     use crate::config::Config;
     use std::fs;
     use std::path::Path;
-    use std::sync::Arc;
     use tempfile::TempDir;
 
     /// Run under the default config — no `scripts` configured.
@@ -105,15 +104,14 @@ mod tests {
         let cfg = Config::load_from(tmp.path()).expect("load cfg");
 
         let path = Path::new("package.json");
-        let ctx = CheckCtx {
+        let ctx = CheckCtx::new(
             path,
-            path_arc: Arc::from(path),
             source,
-            config: &cfg,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: crate::files::Language::Json,
-        };
+            &cfg,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            crate::files::Language::Json,
+        );
         Check.check(&ctx)
     }
 
@@ -192,15 +190,14 @@ mod tests {
         let cfg = Config::load_from(tmp.path()).expect("load cfg");
 
         let path = Path::new("tsconfig.json");
-        let ctx = CheckCtx {
+        let ctx = CheckCtx::new(
             path,
-            path_arc: Arc::from(path),
-            source: r#"{ "name": "pkg" }"#,
-            config: &cfg,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: crate::files::Language::Json,
-        };
+            r#"{ "name": "pkg" }"#,
+            &cfg,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            crate::files::Language::Json,
+        );
         assert!(Check.check(&ctx).is_empty());
     }
 }

@@ -27,7 +27,7 @@ use crate::diagnostic::Diagnostic;
 use crate::files::Language;
 use crate::project::ProjectCtx;
 use crate::rules::file_ctx::FileCtx;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Post-filter for a delegated rule's false-positive narrowing logic.
@@ -84,9 +84,35 @@ pub struct CheckCtx<'a> {
     pub project: &'a ProjectCtx,
     pub file: &'a FileCtx,
     pub lang: Language,
+    /// `path` below the repo root, built once in [`CheckCtx::new`].
+    match_path: PathBuf,
 }
 
 impl<'a> CheckCtx<'a> {
+    /// The context of one file.
+    /// Its match path is computed here, once per file.
+    pub fn new(
+        path: &'a Path,
+        source: &'a str,
+        config: &'a Config,
+        project: &'a ProjectCtx,
+        file: &'a FileCtx,
+        lang: Language,
+    ) -> Self {
+        let match_path =
+            crate::rules::path_utils::path_for_matching(path, project.match_root()).into();
+        Self {
+            path,
+            path_arc: Arc::from(path),
+            source,
+            config,
+            project,
+            file,
+            lang,
+            match_path,
+        }
+    }
+
     /// Memoized `self.source.contains(needle)` — see
     /// [`crate::oxc_helpers::source_contains`]. Use this instead of
     /// `self.source.contains(...)` inside per-node `OxcCheck::run` to avoid
@@ -98,9 +124,8 @@ impl<'a> CheckCtx<'a> {
     /// `path` below the repo root, written `/a/b`.
     /// Dir-name predicates read this, never the raw `path`.
     /// The repo's own parent dirs then never match.
-    pub fn match_path(&self) -> std::path::PathBuf {
-        let root = self.project.match_root();
-        crate::rules::path_utils::path_for_matching(self.path, root).into()
+    pub fn match_path(&self) -> &Path {
+        &self.match_path
     }
 
     /// `path` below the scan root, for root-anchored globs.
@@ -118,15 +143,14 @@ impl<'a> CheckCtx<'a> {
     #[cfg(test)]
     pub fn for_test(path: &'a Path, source: &'a str) -> Self {
         let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
-        Self {
+        Self::new(
             path,
-            path_arc: Arc::from(path),
             source,
-            config: default_static_config(),
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
+            default_static_config(),
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
             lang,
-        }
+        )
     }
 
     /// Same as `for_test` but with a caller-owned `ProjectCtx`. Use when a
@@ -136,15 +160,14 @@ impl<'a> CheckCtx<'a> {
     #[allow(dead_code)] // Chantier #2+ rules adopt this as they migrate.
     pub fn for_test_with_project(path: &'a Path, source: &'a str, project: &'a ProjectCtx) -> Self {
         let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
-        Self {
+        Self::new(
             path,
-            path_arc: Arc::from(path),
             source,
-            config: default_static_config(),
+            default_static_config(),
             project,
-            file: crate::rules::file_ctx::default_static_file_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
             lang,
-        }
+        )
     }
 
     /// Same as `for_test` but with a caller-owned `FileCtx`. Use when a rule
@@ -156,15 +179,14 @@ impl<'a> CheckCtx<'a> {
         file: &'a crate::rules::file_ctx::FileCtx,
     ) -> Self {
         let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
-        Self {
+        Self::new(
             path,
-            path_arc: Arc::from(path),
             source,
-            config: default_static_config(),
-            project: crate::project::default_static_project_ctx(),
+            default_static_config(),
+            crate::project::default_static_project_ctx(),
             file,
             lang,
-        }
+        )
     }
 
     /// Full-control variant for tests that need both a custom `ProjectCtx`
@@ -177,15 +199,7 @@ impl<'a> CheckCtx<'a> {
         file: &'a crate::rules::file_ctx::FileCtx,
     ) -> Self {
         let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
-        Self {
-            path,
-            path_arc: Arc::from(path),
-            source,
-            config: default_static_config(),
-            project,
-            file,
-            lang,
-        }
+        Self::new(path, source, default_static_config(), project, file, lang)
     }
 }
 
@@ -363,6 +377,22 @@ impl std::fmt::Debug for Backend {
 #[cfg(test)]
 mod backend_tests {
     use super::*;
+
+    #[test]
+    fn match_path_is_built_once_per_file() {
+        let mut project = ProjectCtx::empty();
+        project.project_root = Some(std::path::PathBuf::from("/w/test/depot"));
+        let ctx =
+            CheckCtx::for_test_with_project(Path::new("/w/test/depot/src/a.ts"), "", &project);
+        let first = ctx.match_path();
+        let second = ctx.match_path();
+        assert_eq!(AsRef::<Path>::as_ref(&first), Path::new("/src/a.ts"));
+        let (first, second) = (
+            AsRef::<Path>::as_ref(&first),
+            AsRef::<Path>::as_ref(&second),
+        );
+        assert!(std::ptr::eq(first, second), "built again on each call");
+    }
 
     struct DefaultAst;
     impl AstCheck for DefaultAst {}

@@ -38,7 +38,7 @@ impl OxcCheck for Check {
     ) {
         // Dual-read: the unit-test harness injects an empty default FileCtx, so
         // `in_test_dir` is false in tests — fall back to the local marker scan.
-        let current_path = ctx.match_path().to_string_lossy().into_owned();
+        let current_path = ctx.match_path().to_string_lossy();
         if ctx.file.path_segments.in_test_dir || is_test_path(&current_path) {
             return;
         }

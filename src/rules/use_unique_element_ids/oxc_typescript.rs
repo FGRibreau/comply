@@ -442,15 +442,7 @@ mod tests {
 
         let project = crate::project::default_static_project_ctx();
         let file = crate::rules::file_ctx::default_static_file_ctx();
-        let ctx = CheckCtx {
-            path,
-            path_arc: std::sync::Arc::from(path),
-            source: src,
-            config: &config,
-            project,
-            file,
-            lang: Language::Tsx,
-        };
+        let ctx = CheckCtx::new(path, src, &config, project, file, Language::Tsx);
         Check.run_on_semantic(&semantic, &ctx)
     }
 

@@ -254,7 +254,6 @@ mod tests {
     use crate::rules::file_ctx::FileCtx;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use tempfile::TempDir;
 
     fn run_on_project(
@@ -285,14 +284,14 @@ mod tests {
         let target_path: PathBuf = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx, lang: crate::files::Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            crate::files::Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
         (dir, diags)
     }
@@ -528,15 +527,14 @@ mod tests {
         let anchor = project.anchor_path().expect("anchor path");
         let source = fs::read_to_string(&anchor).unwrap();
         let file_ctx = FileCtx::build(&anchor, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &anchor,
-            path_arc: Arc::from(anchor.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx,
-            lang: Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &anchor,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
 
         assert!(
@@ -747,15 +745,14 @@ mod tests {
         let anchor = project.anchor_path().expect("anchor path");
         let source = fs::read_to_string(&anchor).unwrap();
         let file_ctx = FileCtx::build(&anchor, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &anchor,
-            path_arc: Arc::from(anchor.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx,
-            lang: Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &anchor,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
 
         assert_eq!(

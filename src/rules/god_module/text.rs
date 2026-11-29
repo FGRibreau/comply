@@ -479,14 +479,14 @@ mod tests {
         let target_path: PathBuf = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::empty();
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx, lang: crate::files::Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            crate::files::Language::TypeScript,
+        );
         let diags = Check.check(&ctx);
         (dir, diags)
     }

@@ -66,15 +66,14 @@ mod tests {
         let target_path = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
         let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
-        let ctx = CheckCtx {
-            path: &target_path,
-            path_arc: std::sync::Arc::from(target_path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: &file_ctx,
-            lang: Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &target_path,
+            &source,
+            &config,
+            &project,
+            &file_ctx,
+            Language::TypeScript,
+        );
         let diags = super::text::Check.check(&ctx);
         (dir, diags)
     }

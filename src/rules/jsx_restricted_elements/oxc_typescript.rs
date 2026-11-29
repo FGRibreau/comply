@@ -451,15 +451,14 @@ forbid_attr = "title"
         let config = config_from(TWO_ACTIONS);
         let path = Path::new("t.tsx");
         let src = "const x = <select />;";
-        let ctx = crate::rules::backend::CheckCtx {
+        let ctx = crate::rules::backend::CheckCtx::new(
             path,
-            path_arc: std::sync::Arc::from(path),
-            source: src,
-            config: &config,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: Language::Tsx,
-        };
+            src,
+            &config,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            Language::Tsx,
+        );
         crate::oxc_helpers::with_oxc_parse(src, path, |semantic| {
             crate::rules::backend::OxcCheck::run_on_semantic(&super::Check, semantic, &ctx)
         });

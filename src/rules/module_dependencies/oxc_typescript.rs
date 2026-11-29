@@ -165,15 +165,14 @@ mod tests {
         )
         .parse();
         let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-        let ctx = CheckCtx {
-            path: &path,
-            path_arc: Arc::from(path.as_path()),
-            source: &source,
-            config: &config,
-            project: &project,
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: Language::TypeScript,
-        };
+        let ctx = CheckCtx::new(
+            &path,
+            &source,
+            &config,
+            &project,
+            crate::rules::file_ctx::default_static_file_ctx(),
+            Language::TypeScript,
+        );
         Check.run_on_semantic(&semantic, &ctx)
     }
 

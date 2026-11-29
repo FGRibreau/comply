@@ -27,7 +27,7 @@ fn return_type_context_applies(sig: &str) -> bool {
 }
 
 crate::ast_check! { on ["try_expression"] => |node, source, ctx, diagnostics|
-    let path_str = ctx.match_path().to_string_lossy().into_owned();
+    let path_str = ctx.match_path().to_string_lossy();
     // `cli` must match as a real path segment — a `cli/` directory or a `cli.rs`
     // file — so library files like `src/client.rs` aren't mistaken for CLI code.
     let is_cli = ctx

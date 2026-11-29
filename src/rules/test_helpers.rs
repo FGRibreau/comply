@@ -133,10 +133,8 @@ pub fn run_oxc_rule_with_toml(
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("comply.toml"), toml).unwrap();
     let config = crate::config::Config::load_from(dir.path()).unwrap();
-    let ctx = CheckCtx {
-        config: &config,
-        ..CheckCtx::for_test(path.as_ref(), src)
-    };
+    let mut ctx = CheckCtx::for_test(path.as_ref(), src);
+    ctx.config = &config;
     run_oxc_check_in(check, &ctx)
 }
 
@@ -170,15 +168,14 @@ pub fn run_oxc_check_with_config(
     std::fs::write(project_dir.path().join("comply.toml"), comply_toml).expect("write cfg");
     let config = crate::config::Config::load_from(project_dir.path()).expect("load cfg");
     let path = Path::new("t.ts");
-    let ctx = CheckCtx {
+    let ctx = CheckCtx::new(
         path,
-        path_arc: std::sync::Arc::from(path),
-        source: src,
-        config: &config,
-        project: crate::project::default_static_project_ctx(),
-        file: crate::rules::file_ctx::default_static_file_ctx(),
-        lang: Language::TypeScript,
-    };
+        src,
+        &config,
+        crate::project::default_static_project_ctx(),
+        crate::rules::file_ctx::default_static_file_ctx(),
+        Language::TypeScript,
+    );
     run_oxc_check_in(check, &ctx)
 }
 

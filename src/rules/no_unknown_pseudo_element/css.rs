@@ -407,15 +407,14 @@ mod tests {
             .set_language(&tree_sitter_css::LANGUAGE.into())
             .expect("grammar");
         let tree = parser.parse(source, None).expect("parse");
-        let ctx = CheckCtx {
-            path: std::path::Path::new("t.css"),
-            path_arc: std::sync::Arc::from(std::path::Path::new("t.css")),
+        let ctx = CheckCtx::new(
+            std::path::Path::new("t.css"),
             source,
-            config: &cfg,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: crate::files::Language::Css,
-        };
+            &cfg,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            crate::files::Language::Css,
+        );
         Check.check(&ctx, &tree)
     }
 

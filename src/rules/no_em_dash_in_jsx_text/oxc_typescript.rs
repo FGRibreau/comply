@@ -190,15 +190,14 @@ mod tests {
         let semantic = oxc_semantic::SemanticBuilder::new()
             .build(&parsed.program)
             .semantic;
-        let ctx = CheckCtx {
+        let ctx = CheckCtx::new(
             path,
-            path_arc: Arc::from(path),
             source,
-            config: &config,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: crate::files::Language::Tsx,
-        };
+            &config,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            crate::files::Language::Tsx,
+        );
         Check.run_on_semantic(&semantic, &ctx)
     }
 

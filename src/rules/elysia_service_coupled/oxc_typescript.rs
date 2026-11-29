@@ -23,8 +23,9 @@ impl OxcCheck for Check {
             return;
         }
 
-        let path_str = ctx.match_path().to_string_lossy().to_lowercase();
-        if !path_str.contains("service") {
+        const SERVICE: &[u8] = b"service";
+        let path = ctx.match_path().as_os_str().as_encoded_bytes();
+        if !path.windows(SERVICE.len()).any(|w| w.eq_ignore_ascii_case(SERVICE)) {
             return;
         }
 

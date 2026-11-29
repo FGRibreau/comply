@@ -334,15 +334,14 @@ when_values = ["x"]
         );
         let path = Path::new("t.tsx");
         let src = "const t = {};";
-        let ctx = CheckCtx {
+        let ctx = CheckCtx::new(
             path,
-            path_arc: Arc::from(path),
-            source: src,
-            config: &config,
-            project: crate::project::default_static_project_ctx(),
-            file: crate::rules::file_ctx::default_static_file_ctx(),
-            lang: Language::Tsx,
-        };
+            src,
+            &config,
+            crate::project::default_static_project_ctx(),
+            crate::rules::file_ctx::default_static_file_ctx(),
+            Language::Tsx,
+        );
         crate::oxc_helpers::with_oxc_parse(src, path, |semantic| {
             Check.run_on_semantic(semantic, &ctx)
         });

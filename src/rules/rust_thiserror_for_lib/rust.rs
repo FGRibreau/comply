@@ -52,7 +52,7 @@ const ERROR_DERIVE_IMPORT_ROOTS: &[&str] =
     &["thiserror", "snafu", "miette", "derive_more", "error_stack"];
 
 crate::ast_check! { on ["enum_item"] => |node, source, ctx, diagnostics|
-    let path_str = ctx.match_path().to_string_lossy().into_owned();
+    let path_str = ctx.match_path().to_string_lossy();
     if path_str.contains("main.rs") || path_str.contains("src/bin/") { return; }
     // A file using any error-derive library already satisfies the rule's intent;
     // only the absence of every such library is a true hand-rolled error type.

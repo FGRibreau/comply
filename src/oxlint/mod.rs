@@ -179,7 +179,8 @@ pub fn lint_files(
     // characters), so the delegated rules drop them exactly as the engine does.
     let root = project.match_root();
     all.retain(|d| {
-        if crate::rules::file_ctx::is_generated_path(&below_root_view(d, root).path) {
+        let below_root = crate::rules::path_utils::path_for_matching(&d.path, root);
+        if crate::rules::file_ctx::is_generated_path(Path::new(&below_root)) {
             return false;
         }
         let source = source_cache
@@ -195,7 +196,7 @@ pub fn lint_files(
 
     let filters = crate::rules::collect_delegated_post_filters();
     if !filters.is_empty() {
-        all.retain(|d| {
+        all.retain_mut(|d| {
             let Some(filter_vec) = filters.get(d.rule_id.as_ref()) else {
                 return true;
             };
@@ -203,10 +204,15 @@ pub fn lint_files(
                 .entry(d.path.to_path_buf())
                 .or_insert_with(|| std::fs::read_to_string(d.path.as_ref()).ok())
                 .as_deref();
-            let below_root = below_root_view(d, root);
-            filter_vec
+            // The filters read `d` with its path below the root.
+            // The path on disk comes back after them.
+            let below_root = crate::rules::path_utils::path_for_matching(&d.path, root);
+            let on_disk = std::mem::replace(&mut d.path, Path::new(&below_root).into());
+            let keep = filter_vec
                 .iter()
-                .all(|f| f.keep_with_project(&below_root, &d.path, source, project))
+                .all(|f| f.keep_with_project(d, &on_disk, source, project));
+            d.path = on_disk;
+            keep
         });
     }
 
@@ -215,18 +221,6 @@ pub fn lint_files(
     all.retain(|d| keep_jest_no_export(d, project));
 
     Ok(all)
-}
-
-/// `diag`, its path written `/a/b` below the scan root.
-/// Dir-name checks read this form, never the path on disk.
-fn below_root_view(diag: &Diagnostic, root: Option<&Path>) -> Diagnostic {
-    let path = crate::rules::path_utils::path_for_matching(&diag.path, root);
-    Diagnostic {
-        path: Path::new(&path).into(),
-        rule_id: diag.rule_id.clone(),
-        message: diag.message.clone(),
-        ..*diag
-    }
 }
 
 /// `jest-no-export` flags every `export` from a `.spec.`/`.test.` file because a
