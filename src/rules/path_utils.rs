@@ -1494,7 +1494,7 @@ pub fn is_framework_specific_entry_point(path: &Path, project: &ProjectCtx) -> b
 /// `/app/`, Remix `routes/`) is recognized even when the framework dependency
 /// lives only in a nested sub-package, invisible to root-anchored detection.
 pub fn is_in_framework_entry_dir(path: &Path, project: &ProjectCtx) -> bool {
-    let path_str = path_for_matching(path, project.project_root.as_deref());
+    let path_str = path_for_matching(path, project.match_root());
     if project
         .framework_entry_dirs()
         .any(|dir| path_str.contains(dir))
@@ -1550,7 +1550,7 @@ const NUXT_MODULE_DEPS: &[&str] = &["@nuxt/kit", "@nuxt/module-builder"];
 /// the exemption to module build code, keeping a Nuxt *application* (which has no
 /// `@nuxt/kit`/`@nuxt/module-builder` dependency) subject to the rule.
 pub fn is_nuxt_module_runtime_file(path: &Path, project: &ProjectCtx) -> bool {
-    let rel = relative_to_root(path, project.project_root.as_deref());
+    let rel = relative_to_root(path, project.match_root());
     let is_runtime_seg = rel.components().any(|c| {
         matches!(c, std::path::Component::Normal(s)
         if s.to_str().is_some_and(|seg| {
@@ -1771,7 +1771,7 @@ const NUXT_AUTO_LOADED_DIRS: &[&str] = &[
 /// in the file's nearest `package.json` directory, or a `nuxt` dependency) keeps
 /// these directory names flaggable in a project that is not Nuxt.
 fn is_nuxt_framework_entry(path: &Path, project: &ProjectCtx) -> bool {
-    let rel = relative_to_root(path, project.project_root.as_deref());
+    let rel = relative_to_root(path, project.match_root());
     if !has_path_segment(&rel, NUXT_AUTO_LOADED_DIRS) && !is_nuxt_server_route_file(&rel) {
         return false;
     }
@@ -1786,7 +1786,7 @@ pub fn is_framework_entry_point(path: &Path, project: &ProjectCtx) -> bool {
         return true;
     }
 
-    let path_str = path_for_matching(path, project.project_root.as_deref());
+    let path_str = path_for_matching(path, project.match_root());
     if project
         .framework_entry_dirs()
         .any(|dir| path_str.contains(dir))

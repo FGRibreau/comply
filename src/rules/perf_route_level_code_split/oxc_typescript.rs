@@ -96,7 +96,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        if is_test_or_e2e(ctx.path, ctx.project.project_root.as_deref()) {
+        if is_test_or_e2e(ctx.path, ctx.project.match_root()) {
             return;
         }
 

@@ -65,7 +65,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        if !is_serverless(ctx.path, ctx.project.project_root.as_deref(), ctx.source) {
+        if !is_serverless(ctx.path, ctx.project.match_root(), ctx.source) {
             return;
         }
 

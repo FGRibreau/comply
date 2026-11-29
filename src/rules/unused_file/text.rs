@@ -76,7 +76,7 @@ impl TextCheck for Check {
             if is_entry_point(path, ctx.project, canon_root.as_deref(), &canon_workspace_roots) {
                 continue;
             }
-            let rel = relative_to_root(path, canon_root.as_deref());
+            let rel = relative_to_root(path, ctx.project.match_root());
             if is_declaration_file(path)
                 || is_markdown_doc_file(path)
                 || is_config_file(&rel)
@@ -113,7 +113,7 @@ fn detect_entry_points<'a>(
     index
         .indexed_paths()
         .filter(|p| {
-            let rel = relative_to_root(p, canon_root);
+            let rel = relative_to_root(p, project.match_root());
             is_entry_point(p, project, canon_root, canon_workspace_roots)
                 || is_test_file(&rel)
                 || is_typeorm_glob_loaded_file(p, &rel)
@@ -316,8 +316,8 @@ fn is_entry_point(
     canon_workspace_roots: &FxHashSet<std::path::PathBuf>,
 ) -> bool {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    // Directory checks see only the part below the root.
-    let rel = relative_to_root(path, canon_root);
+    // Directory checks see only the part below the repo root.
+    let rel = relative_to_root(path, project.match_root());
 
     if is_rust_entry_point(path) {
         return true;

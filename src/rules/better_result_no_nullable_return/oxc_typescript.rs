@@ -107,7 +107,7 @@ impl OxcCheck for Check {
             // Exempt helper paths (lib/, utils/, helpers/) and helper function names
             // (to*, from*, map*, transform*) — these are building-block composers,
             // not route handlers with observable HTTP responses.
-            if is_helper_path(ctx.path, ctx.project.project_root.as_deref()) {
+            if is_helper_path(ctx.path, ctx.project.match_root()) {
                 continue;
             }
             let func_name: Option<&str> = match node.kind() {

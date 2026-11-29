@@ -66,7 +66,7 @@ impl OxcCheck for Check {
         if ctx.file.path_segments.in_test_dir
             || crate::rules::path_utils::is_extraneous_test_file(
                 ctx.path,
-                ctx.project.project_root.as_deref(),
+                ctx.project.match_root(),
             )
             || crate::rules::path_utils::is_auto_mock_dir_path(&ctx.match_path())
             || crate::rules::path_utils::is_test_infra_dir_path(&ctx.match_path())
@@ -108,7 +108,7 @@ impl OxcCheck for Check {
             || crate::rules::path_utils::is_build_script_path(
                 ctx.path,
                 &project_root,
-                ctx.project.project_root.as_deref(),
+                ctx.project.match_root(),
             )
             || crate::rules::path_utils::is_sample_dir_path(&ctx.match_path())
             || crate::rules::path_utils::is_top_level_resources_dir_path(ctx.path, &project_root)

@@ -35,7 +35,7 @@ impl OxcCheck for Check {
         // Test files deliberately combine `.optional().default()` to exercise the
         // interaction (e.g. `.required()` unwrapping) — the combination is intentional
         // there, not a redundancy to fix.
-        let root = ctx.project.project_root.as_deref();
+        let root = ctx.project.match_root();
         if crate::rules::path_utils::is_extraneous_test_file(ctx.path, root) {
             return;
         }

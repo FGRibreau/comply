@@ -1568,7 +1568,7 @@ fn is_tanstack_start_entry(path: &std::path::Path, project: &crate::project::Pro
     if !matches!(stem, "client" | "router" | "server" | "ssr") {
         return false;
     }
-    let s = crate::rules::path_utils::path_for_matching(path, project.project_root.as_deref());
+    let s = crate::rules::path_utils::path_for_matching(path, project.match_root());
     s.contains("/app/client.") || s.contains("/app/router.")
         || s.contains("/app/server.") || s.contains("/app/ssr.")
 }

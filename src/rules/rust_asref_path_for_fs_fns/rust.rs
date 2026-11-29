@@ -19,7 +19,7 @@ crate::ast_check! { on ["function_item"] => |node, source, ctx, diagnostics|
     let Some(body) = node.child_by_field_name("body") else { return; };
     let Ok(body_text) = body.utf8_text(source) else { return; };
     if !body_uses_fs(body_text) { return; }
-    if !is_effectively_pub(node, source, ctx.path, ctx.project.project_root.as_deref()) { return; }
+    if !is_effectively_pub(node, source, ctx.path, ctx.project.match_root()) { return; }
 
     let Some(params) = node.child_by_field_name("parameters") else { return; };
     let mut cursor = params.walk();

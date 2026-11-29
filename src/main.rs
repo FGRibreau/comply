@@ -655,7 +655,7 @@ fn lint_with_rules(
         let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
         let mut diags =
             engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
-        let root = project.project_root.as_deref();
+        let root = project.match_root();
         diags.extend(run_cross_file_rules(filter, &all_refs, root, &config));
         (diags, project.clean_files_snapshot())
     };
@@ -841,17 +841,10 @@ fn collect_all_diagnostics(
     // ProjectCtx when running a partial scan.
     let full_project_files: Vec<SourceFile>;
     let index_refs: Vec<&SourceFile> = if is_partial {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let start = discovered
-            .first()
-            .map(|f| {
-                let p = f.path.parent().unwrap_or(std::path::Path::new("."));
-                if p.as_os_str().is_empty() { &cwd } else { p }
-            })
-            .unwrap_or(&cwd);
-        let root = crate::project::walk_up_finding(start, "package.json")
-            .or_else(|| crate::project::walk_up_finding(start, ".git"))
-            .unwrap_or_else(|| start.to_path_buf());
+        // Rooted at all the changed files, not the first one.
+        let changed: Vec<&SourceFile> = discovered.iter().collect();
+        let root = crate::project::detect_project_root(&changed)
+            .unwrap_or_else(|| crate::project::project_root_above(std::path::Path::new(".")));
         let root = if root.as_os_str().is_empty() {
             std::path::PathBuf::from(".")
         } else {
@@ -897,7 +890,7 @@ fn collect_all_diagnostics(
         && !config.is_rule_globally_disabled(function_duplicate_detection::RULE_ID);
 
     // The detectors below run beside `ProjectCtx::load`: same root, computed here.
-    let scan_root = crate::project::detect_project_root(&index_refs);
+    let scan_root = crate::project::detect_match_root(&index_refs);
     // Clone detection only needs the file list, not the import index, so its
     // `rayon::join` arm runs concurrently with the other arm's full chain:
     // `ProjectCtx::load` (index build) followed by the language engines.

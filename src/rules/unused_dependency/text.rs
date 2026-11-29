@@ -86,7 +86,7 @@ impl TextCheck for Check {
             .unwrap_or_else(|| ctx.path.to_path_buf());
         let mut diagnostics = Vec::new();
         let extra_tooling: FxHashSet<&str> = ctx.project.framework_tooling_deps().collect();
-        let root = ctx.project.project_root.as_deref();
+        let root = ctx.project.match_root();
         let config_refs = config_string_refs(index.indexed_paths(), root);
         let dts_refs = ctx
             .project

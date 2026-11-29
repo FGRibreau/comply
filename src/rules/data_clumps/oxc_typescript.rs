@@ -235,7 +235,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        let root = ctx.project.project_root.as_deref();
+        let root = ctx.project.match_root();
         if ctx.file.path_segments.in_test_dir || is_test_path(ctx.path, root) {
             return Vec::new();
         }

@@ -706,134 +706,153 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
     }
 }
 
+/// A repo whose files sit in dirs that predicates name.
+/// Each rule of [`ROOT_DIR_RULES`] reads one of them.
+const ROOT_DIR_FILES: &[(&str, &str)] = &[
+    (
+        "package.json",
+        r#"{"name":"t","private":true,"dependencies":{"next":"14.2.0","express":"4.21.0","react":"18.3.1","tailwindcss":"3.4.0","i18next":"23.0.0","better-result":"1.0.0","drizzle-orm":"0.33.0","pg":"8.12.0"},"devDependencies":{"@playwright/test":"1.48.0","drizzle-kit":"0.24.0"}}"#,
+    ),
+    (
+        "components/ui/button.jsx",
+        "export function Button() {\n  return <button className=\"px-4\">ok</button>;\n}\n",
+    ),
+    (
+        "locales/common.json",
+        "{\"home\":{\"title\":\"x\"},\"empty\":\"\"}\n",
+    ),
+    (
+        "lib/find.ts",
+        "import { Result } from \"better-result\";\n\
+             export async function findUser(id: string): Promise<string | null> {\n  \
+             await Result.ok(id);\n  return null;\n}\n",
+    ),
+    (
+        "migrations/001.ts",
+        "import { defineConfig } from \"drizzle-kit\";\nexport default defineConfig({});\n",
+    ),
+    (
+        "api/db.ts",
+        "import { Pool } from \"pg\";\nexport const pool = new Pool({ max: 10 });\n",
+    ),
+    (
+        "examples/demo.ts",
+        "export function f() {\n  return foo(86400);\n}\n",
+    ),
+    (
+        "app/page.jsx",
+        "console.log(\"boot\");\nexport default function Page() {\n  return <div>page</div>;\n}\n",
+    ),
+    (
+        "routes/users.js",
+        "console.log(\"routes\");\nexport function list() {\n  return [];\n}\n",
+    ),
+    (
+        "src/pages/Home.jsx",
+        "export default function Home() {\n  return <div>home</div>;\n}\n",
+    ),
+    (
+        "test/route.jsx",
+        "import React from \"react\";\nimport Home from \"../src/pages/Home.jsx\";\n\
+             export function App() {\n  return <Home />;\n}\n",
+    ),
+    (
+        "fixtures/clump.js",
+        "export function sum(alpha, beta, gamma) { return alpha + beta + gamma; }\n\
+             export function product(alpha, beta, gamma) { return alpha * beta * gamma; }\n",
+    ),
+    (
+        "__mocks__/re.js",
+        "export function build(x) {\n  return new RegExp(x);\n}\n",
+    ),
+    (
+        "e2e/fixtures.js",
+        "export { test } from \"@playwright/test\";\n",
+    ),
+    (
+        "e2e/login.spec.js",
+        "import { test } from \"./fixtures.js\";\n\
+             test(\"login\", async ({ page }) => {\n  await page.waitForTimeout(1000);\n});\n",
+    ),
+    ("lib/limits.ts", "export const maxUsers = 10;\n"),
+    ("deploy/app.conf", "add_header X-Frame-Options DENY;\n"),
+    ("nginx/site.conf", "add_header X-Frame-Options DENY;\n"),
+];
+
+const ROOT_DIR_RULES: &[&str] = &[
+    "no-side-effects-in-initialization",
+    "perf-route-level-code-split",
+    "data-clumps",
+    "no-new-regex-with-variable",
+    "playwright-no-wait-for-timeout",
+    "tailwind-require-focus-ring",
+    "dead-export",
+    "i18n-json-no-nesting",
+    "i18n-json-no-empty-values",
+    "better-result-no-nullable-return",
+    "drizzle-no-drizzle-kit-in-runtime",
+    "drizzle-serverless-pool-max-one",
+    "no-magic-numbers",
+    "unused-file",
+    "screaming-snake-for-constants",
+    "nginx-add-header-always",
+];
+
+/// `comply <scope>` findings of [`ROOT_DIR_RULES`], as `path:line rule`.
+/// Paths are below the repo, whatever the spelling.
+fn root_dir_findings(cwd: &std::path::Path, scope: &str) -> std::collections::BTreeSet<String> {
+    let out = common::comply()
+        .current_dir(cwd)
+        .args([scope, "--json"])
+        .output()
+        .unwrap();
+    let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    all.iter()
+        .filter(|f| ROOT_DIR_RULES.contains(&f["ruleId"].as_str().unwrap()))
+        .map(|f| {
+            let path = f["path"].as_str().unwrap();
+            let path = path.rsplit_once("/depot/").map_or(path, |(_, rel)| rel);
+            let path = path.strip_prefix("./").unwrap_or(path);
+            format!("{path}:{} {}", f["line"], f["ruleId"].as_str().unwrap())
+        })
+        .collect()
+}
+
+/// Write `files` (path, content) below `root`.
+fn write_files<'a>(root: &std::path::Path, files: impl IntoIterator<Item = (String, &'a str)>) {
+    for (path, content) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
 #[test]
 fn full_and_staged_scans_agree_on_root_level_dirs() {
     // `comply .` lists `./test/x`, `--staged` lists `test/x`.
     // `comply <dir>` lists `<dir>/test/x`, here under `app/test/`.
     // Directory predicates must reach one verdict for each spelling.
-    let files = [
-        (
-            "package.json",
-            r#"{"name":"t","private":true,"dependencies":{"next":"14.2.0","express":"4.21.0","react":"18.3.1","tailwindcss":"3.4.0","i18next":"23.0.0","better-result":"1.0.0","drizzle-orm":"0.33.0","pg":"8.12.0"},"devDependencies":{"@playwright/test":"1.48.0","drizzle-kit":"0.24.0"}}"#,
-        ),
-        (
-            "components/ui/button.jsx",
-            "export function Button() {\n  return <button className=\"px-4\">ok</button>;\n}\n",
-        ),
-        (
-            "locales/common.json",
-            "{\"home\":{\"title\":\"x\"},\"empty\":\"\"}\n",
-        ),
-        (
-            "lib/find.ts",
-            "import { Result } from \"better-result\";\n\
-             export async function findUser(id: string): Promise<string | null> {\n  \
-             await Result.ok(id);\n  return null;\n}\n",
-        ),
-        (
-            "migrations/001.ts",
-            "import { defineConfig } from \"drizzle-kit\";\nexport default defineConfig({});\n",
-        ),
-        (
-            "api/db.ts",
-            "import { Pool } from \"pg\";\nexport const pool = new Pool({ max: 10 });\n",
-        ),
-        (
-            "examples/demo.ts",
-            "export function f() {\n  return foo(86400);\n}\n",
-        ),
-        (
-            "app/page.jsx",
-            "console.log(\"boot\");\nexport default function Page() {\n  return <div>page</div>;\n}\n",
-        ),
-        (
-            "routes/users.js",
-            "console.log(\"routes\");\nexport function list() {\n  return [];\n}\n",
-        ),
-        (
-            "src/pages/Home.jsx",
-            "export default function Home() {\n  return <div>home</div>;\n}\n",
-        ),
-        (
-            "test/route.jsx",
-            "import React from \"react\";\nimport Home from \"../src/pages/Home.jsx\";\n\
-             export function App() {\n  return <Home />;\n}\n",
-        ),
-        (
-            "fixtures/clump.js",
-            "export function sum(alpha, beta, gamma) { return alpha + beta + gamma; }\n\
-             export function product(alpha, beta, gamma) { return alpha * beta * gamma; }\n",
-        ),
-        (
-            "__mocks__/re.js",
-            "export function build(x) {\n  return new RegExp(x);\n}\n",
-        ),
-        (
-            "e2e/fixtures.js",
-            "export { test } from \"@playwright/test\";\n",
-        ),
-        (
-            "e2e/login.spec.js",
-            "import { test } from \"./fixtures.js\";\n\
-             test(\"login\", async ({ page }) => {\n  await page.waitForTimeout(1000);\n});\n",
-        ),
-        ("lib/limits.ts", "export const maxUsers = 10;\n"),
-        ("deploy/app.conf", "add_header X-Frame-Options DENY;\n"),
-        ("nginx/site.conf", "add_header X-Frame-Options DENY;\n"),
-    ];
-    let rules = [
-        "no-side-effects-in-initialization",
-        "perf-route-level-code-split",
-        "data-clumps",
-        "no-new-regex-with-variable",
-        "playwright-no-wait-for-timeout",
-        "tailwind-require-focus-ring",
-        "dead-export",
-        "i18n-json-no-nesting",
-        "i18n-json-no-empty-values",
-        "better-result-no-nullable-return",
-        "drizzle-no-drizzle-kit-in-runtime",
-        "drizzle-serverless-pool-max-one",
-        "no-magic-numbers",
-        "unused-file",
-        "screaming-snake-for-constants",
-        "nginx-add-header-always",
-    ];
-    let findings = |cwd: &std::path::Path, scope: &str| -> std::collections::BTreeSet<String> {
-        let out = common::comply()
-            .current_dir(cwd)
-            .args([scope, "--json"])
-            .output()
-            .unwrap();
-        let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-        all.iter()
-            .filter(|f| rules.contains(&f["ruleId"].as_str().unwrap()))
-            .map(|f| {
-                let path = f["path"].as_str().unwrap();
-                let path = path.rsplit_once("/depot/").map_or(path, |(_, rel)| rel);
-                let path = path.strip_prefix("./").unwrap_or(path);
-                format!("{path}:{} {}", f["line"], f["ruleId"].as_str().unwrap())
-            })
-            .collect()
-    };
     // Parent dirs named by predicates must not change it either.
     let mut verdicts = Vec::new();
     for parent in ["app/test", "fixtures", "generated", "nginx"] {
         let dir = TempDir::new().unwrap();
         let repo = format!("{parent}/depot");
         let root = &dir.path().join(&repo);
-        for (path, content) in files {
-            let path = root.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, content).unwrap();
-        }
+        write_files(
+            root,
+            ROOT_DIR_FILES.iter().map(|(p, c)| (p.to_string(), *c)),
+        );
         git(root, &["init", "-q"]);
         git(root, &["add", "-A"]);
-        let full = findings(root, ".");
-        assert_eq!(findings(root, "--staged"), full, "{parent}: --staged");
-        let relative = findings(dir.path(), &repo);
+        let full = root_dir_findings(root, ".");
+        assert_eq!(
+            root_dir_findings(root, "--staged"),
+            full,
+            "{parent}: --staged"
+        );
+        let relative = root_dir_findings(dir.path(), &repo);
         assert_eq!(relative, full, "{parent}: comply {repo}");
-        let absolute = findings(dir.path(), root.to_str().unwrap());
+        let absolute = root_dir_findings(dir.path(), root.to_str().unwrap());
         assert_eq!(absolute, full, "{parent}: comply <absolute path>");
         verdicts.push(full);
     }
@@ -851,6 +870,86 @@ fn full_and_staged_scans_agree_on_root_level_dirs() {
         );
     }
     assert!(verdicts.iter().all(|v| *v == verdicts[0]), "{verdicts:#?}");
+}
+
+/// Packages nested in the repo of [`ROOT_DIR_FILES`].
+const NESTED_PACKAGE_FILES: &[(&str, &str)] = &[
+    (
+        "test/fixtures/proj/package.json",
+        "{\"name\":\"proj\",\"private\":true,\"dependencies\":{\"i18next\":\"23.0.0\"}}\n",
+    ),
+    (
+        "test/fixtures/proj/src/limits.ts",
+        "export const maxUsers = 10;\n",
+    ),
+    (
+        "test/fixtures/proj/src/clump.js",
+        "export function sum(alpha, beta, gamma) { return alpha + beta + gamma; }\n\
+         export function product(alpha, beta, gamma) { return alpha * beta * gamma; }\n",
+    ),
+    (
+        "test/fixtures/proj/locales/en.json",
+        "{\"home\":{\"title\":\"x\"},\"empty\":\"\"}\n",
+    ),
+    ("e2e/package.json", "{\"name\":\"e2e\",\"private\":true}\n"),
+    (
+        "docs/package.json",
+        "{\"name\":\"docs\",\"private\":true}\n",
+    ),
+    ("docs/limits.ts", "export const maxUsers = 10;\n"),
+];
+
+#[test]
+fn staged_scans_read_dirs_below_the_repo_in_nested_packages() {
+    // A nested package.json roots the project, never the dir names.
+    // `--staged` took its root from the first staged file.
+    // First `docs/`, the early dirs moved under `src/`, then `__mocks__/re.js`.
+    let early = ["__mocks__/", "api/", "app/", "components/", "deploy/"];
+    for docs_first in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let root = &dir.path().join("depot");
+        let files = ROOT_DIR_FILES
+            .iter()
+            .chain(NESTED_PACKAGE_FILES)
+            .map(|(path, content)| {
+                let moved = docs_first && early.iter().any(|dir| path.starts_with(dir));
+                let path = if moved {
+                    format!("src/{path}")
+                } else {
+                    path.to_string()
+                };
+                (path, *content)
+            });
+        write_files(root, files);
+        git(root, &["init", "-q"]);
+        git(root, &["add", "-A"]);
+        let full = root_dir_findings(root, ".");
+        for nested in ["test/fixtures/proj/", "e2e/", "docs/"] {
+            assert!(
+                full.iter().any(|f| f.starts_with(nested)),
+                "{nested}: {full:#?}"
+            );
+        }
+        assert_eq!(
+            root_dir_findings(root, "--staged"),
+            full,
+            "docs first: {docs_first}"
+        );
+
+        // Staged alone, the fixture project roots the project.
+        git(root, &["rm", "-r", "-q", "--cached", "."]);
+        git(root, &["add", "test/fixtures/proj"]);
+        let in_proj = full
+            .iter()
+            .filter(|f| f.starts_with("test/fixtures/proj/"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            root_dir_findings(root, "--staged"),
+            in_proj,
+            "docs first: {docs_first}"
+        );
+    }
 }
 
 /// A one-crate workspace holding `files` (path, content).

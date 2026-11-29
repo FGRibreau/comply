@@ -170,7 +170,7 @@ impl OxcCheck for Check {
         if crate::rules::path_utils::has_test_d_infix(ctx.path)
             || crate::rules::path_utils::is_extraneous_test_file(
                 ctx.path,
-                ctx.project.project_root.as_deref(),
+                ctx.project.match_root(),
             )
             || ctx.file.in_benchmark_dir()
         {

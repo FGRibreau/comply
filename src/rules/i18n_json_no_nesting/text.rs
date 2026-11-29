@@ -44,7 +44,7 @@ fn find_line_for_key(source: &str, key: &str) -> usize {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !is_locale_file(ctx.path, ctx.project.project_root.as_deref()) {
+        if !is_locale_file(ctx.path, ctx.project.match_root()) {
             return vec![];
         }
 

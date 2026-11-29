@@ -55,7 +55,7 @@ fn is_cli_entry_point(path: &Path, source: &str, project: &ProjectCtx) -> bool {
     if source.starts_with("#!") {
         return true;
     }
-    let in_bin_dir = crate::rules::path_utils::relative_to_root(path, project.project_root.as_deref())
+    let in_bin_dir = crate::rules::path_utils::relative_to_root(path, project.match_root())
         .components()
         .any(|c| matches!(c, std::path::Component::Normal(s) if s == "bin"));
     in_bin_dir

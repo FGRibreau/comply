@@ -177,7 +177,7 @@ pub fn lint_files(
     // banner (e.g. ANTLR's `// Generated from … by …`) or minified/compiled
     // content (e.g. suffix-less Emscripten output whose lines run thousands of
     // characters), so the delegated rules drop them exactly as the engine does.
-    let root = project.project_root.as_deref();
+    let root = project.match_root();
     all.retain(|d| {
         if crate::rules::file_ctx::is_generated_path(&below_root_view(d, root).path) {
             return false;

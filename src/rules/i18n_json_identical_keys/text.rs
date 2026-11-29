@@ -33,7 +33,7 @@ impl TextCheck for Check {
         }
 
         // Only check locale files
-        let root = ctx.project.project_root.as_deref();
+        let root = ctx.project.match_root();
         if !is_in_locale_dir(ctx.path, root) && !is_locale_filename(ctx.path) {
             return vec![];
         }

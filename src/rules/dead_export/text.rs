@@ -392,7 +392,7 @@ fn is_partykit_convention_server_file(
     source: &str,
     lang: crate::files::Language,
 ) -> bool {
-    let rel = relative_to_root(path, project.project_root.as_deref());
+    let rel = relative_to_root(path, project.match_root());
     if !has_path_segment(&rel, "party") && !has_path_segment(&rel, "parties") {
         return false;
     }
@@ -620,7 +620,7 @@ impl TextCheck for Check {
         if is_config_file(&ctx.match_path()) {
             return Vec::new();
         }
-        if is_in_ui_library(ctx.path, ctx.project.project_root.as_deref()) {
+        if is_in_ui_library(ctx.path, ctx.project.match_root()) {
             return Vec::new();
         }
         if is_generated(ctx.source) {

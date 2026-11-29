@@ -409,7 +409,7 @@ fn walk_directory(path: &Path) -> Result<Vec<SourceFile>> {
     } else {
         path.parent().unwrap_or(path)
     };
-    let root = crate::project::project_root_above(dir);
+    let root = crate::project::match_root_above(dir);
     let mut files = Vec::new();
     for entry in project_walker(path) {
         let entry = entry.context("failed to read directory entry")?;

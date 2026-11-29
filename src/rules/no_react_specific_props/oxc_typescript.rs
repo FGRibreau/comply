@@ -33,7 +33,7 @@ impl OxcCheck for Check {
         // Test files deliberately use React-style props (`className`/`htmlFor`) as the
         // INPUT to a non-React JSX runtime's prop-normalization checks; flagging them
         // would defeat the test. Rewriting to `class`/`for` is wrong there.
-        let root = ctx.project.project_root.as_deref();
+        let root = ctx.project.match_root();
         if crate::rules::path_utils::is_extraneous_test_file(ctx.path, root) {
             return;
         }

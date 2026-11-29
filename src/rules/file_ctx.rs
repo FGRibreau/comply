@@ -147,7 +147,7 @@ impl FileCtx {
 
     pub fn build(path: &Path, source: &str, language: Language, project: &ProjectCtx) -> Self {
         let directives = scan_directives(source);
-        let rel = crate::rules::path_utils::relative_to_root(path, project.project_root.as_deref());
+        let rel = crate::rules::path_utils::relative_to_root(path, project.match_root());
         let mut path_segments = scan_path(&rel);
         // `scan_path` is pure path manipulation, and a `story/` segment on its
         // own means nothing: telling a story catalog from a `story/` domain

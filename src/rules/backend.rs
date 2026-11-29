@@ -95,11 +95,11 @@ impl<'a> CheckCtx<'a> {
         crate::oxc_helpers::source_contains(self.source, needle)
     }
 
-    /// `path` below the scan root, written `/a/b`.
+    /// `path` below the repo root, written `/a/b`.
     /// Dir-name predicates read this, never the raw `path`.
-    /// The root's own parent dirs then never match.
+    /// The repo's own parent dirs then never match.
     pub fn match_path(&self) -> std::path::PathBuf {
-        let root = self.project.project_root.as_deref();
+        let root = self.project.match_root();
         crate::rules::path_utils::path_for_matching(self.path, root).into()
     }
 

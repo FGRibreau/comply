@@ -3115,6 +3115,8 @@ pub struct DrizzleConfig {
 #[derive(Debug, Default)]
 pub struct ProjectCtx {
     pub project_root: Option<PathBuf>,
+    /// Nearest `.git` at or above the scanned files, `None` outside a repo.
+    pub repo_root: Option<PathBuf>,
     pub workspace_roots: Vec<PathBuf>,
     pub package_json: Option<Arc<PackageJson>>,
     pub tsconfig: Option<Arc<Tsconfig>>,
@@ -3469,6 +3471,7 @@ impl ProjectCtx {
 
         let mut ctx = ProjectCtx {
             project_root: root.clone(),
+            repo_root: common_ancestor(files).and_then(|start| walk_up_finding(&start, ".git")),
             workspace_roots,
             package_json: pkg.clone(),
             tsconfig: tsc.clone(),
@@ -3510,6 +3513,12 @@ impl ProjectCtx {
 
     pub fn set_linted_paths(&self, paths: Vec<PathBuf>) {
         let _ = self.linted_paths.set(paths);
+    }
+
+    /// Root of the dir names predicates read: the repo, else the project.
+    /// A nested package keeps its own segments, e.g. `test/fixtures/proj/`.
+    pub fn match_root(&self) -> Option<&Path> {
+        self.repo_root.as_deref().or(self.project_root.as_deref())
     }
 
     /// Deterministic anchor for once-per-project rules: the canonical
@@ -3579,7 +3588,12 @@ impl ProjectCtx {
             {
                 candidates.extend(crate::files::discover_declaration_files(root));
             }
-            GeneratedShapeIndex::build(&candidates, globs, self.project_root.as_deref())
+            GeneratedShapeIndex::build(
+                &candidates,
+                globs,
+                self.project_root.as_deref(),
+                self.match_root(),
+            )
         })
     }
 
@@ -4115,7 +4129,7 @@ impl ProjectCtx {
         // Gated on the plugin dependency so a plain `mock/` directory in a project
         // without it stays subject to the rule; scoped to `default` so an ordinary
         // named export in a mock file is still flaggable.
-        let rel = crate::rules::path_utils::relative_to_root(path, self.project_root.as_deref());
+        let rel = crate::rules::path_utils::relative_to_root(path, self.match_root());
         if crate::rules::path_utils::is_vite_fake_server_mock_file(&rel)
             && self.uses_vite_plugin_fake_server(path)
         {
@@ -4291,7 +4305,7 @@ impl ProjectCtx {
     fn extend_route_magic_exports<'a>(&'a self, path: &Path, names: &mut FxHashSet<&'a str>) {
         use crate::rules::path_utils as pu;
         // Dir-name checks read the path below the scan root.
-        let rel = pu::relative_to_root(path, self.project_root.as_deref());
+        let rel = pu::relative_to_root(path, self.match_root());
         let is_param_matcher = pu::is_param_dir_file(&rel);
         let is_nuxt_server_route = pu::is_nuxt_server_route_file(&rel);
         let is_nuxt_plugin = pu::is_nuxt_plugin_file(&rel);
@@ -5918,7 +5932,7 @@ impl ProjectCtx {
     /// and `panic!` are the deliberate crash-signaling idioms, so the
     /// discard/panic rules exempt these files across all standard fuzz layouts.
     pub fn in_fuzz_crate(&self, path: &Path) -> bool {
-        let rel = crate::rules::path_utils::relative_to_root(path, self.project_root.as_deref());
+        let rel = crate::rules::path_utils::relative_to_root(path, self.match_root());
         crate::rules::path_utils::is_fuzz_targets_path(&rel)
             || self
                 .nearest_cargo_manifest(path)
@@ -7190,6 +7204,17 @@ pub(crate) fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
     common_ancestor(files).map(|start| project_root_above(&start))
 }
 
+/// [`ProjectCtx::match_root`] of a project loaded from `files`.
+pub(crate) fn detect_match_root(files: &[&SourceFile]) -> Option<PathBuf> {
+    common_ancestor(files).map(|start| match_root_above(&start))
+}
+
+/// The nearest dir at or above `start` holding a `.git`.
+/// Else the project root above `start`.
+pub(crate) fn match_root_above(start: &Path) -> PathBuf {
+    walk_up_finding(start, ".git").unwrap_or_else(|| project_root_above(start))
+}
+
 /// The nearest dir at or above `start` holding a `package.json`.
 /// Else the nearest holding a `.git`, else `start` itself.
 pub(crate) fn project_root_above(start: &Path) -> PathBuf {
@@ -7914,6 +7939,30 @@ mod tests {
         project.project_root = Some(root.to_path_buf());
         assert!(!project.in_fuzz_crate(&root.join("src/lib.rs")));
         assert!(project.in_fuzz_crate(&root.join("fuzz/fuzz_targets/parse.rs")));
+    }
+
+    // A package.json in a repo roots the project, not the dir names.
+    #[test]
+    fn a_nested_package_keeps_its_dirs_below_the_repo() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let proj = repo.join("test/fixtures/proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("package.json"), "{}").unwrap();
+        let path = proj.join("src/limits.ts");
+        std::fs::write(&path, "export const maxUsers = 10;\n").unwrap();
+        let file = SourceFile {
+            path: path.clone(),
+            language: crate::files::Language::TypeScript,
+        };
+        let ctx = ProjectCtx::load(&[&file], &Config::default());
+        assert_eq!(ctx.project_root.as_deref(), Some(proj.as_path()));
+        assert_eq!(ctx.match_root(), Some(repo));
+        assert_eq!(detect_match_root(&[&file]).as_deref(), Some(repo));
+        let language = crate::files::Language::TypeScript;
+        let file_ctx = crate::rules::file_ctx::FileCtx::build(&path, "", language, &ctx);
+        assert!(file_ctx.path_segments.in_test_dir);
     }
 
     use super::*;
