@@ -2209,7 +2209,7 @@ fn a_file_past_the_line_cap_is_refused() {
     assert!(stdout.contains("p.sql:1:"), "{stdout}{stderr}");
     assert!(!stdout.contains("all clear"), "{stdout}");
     let lines = CAP.saturating_add(1);
-    let named = format!("q.sql: {lines} lines, over the {CAP}-line cap");
+    let named = format!("q.sql\n{lines} lines, over the {CAP}-line cap");
     assert!(stderr.contains(&named), "{stderr}");
     common::comply()
         .current_dir(root)
@@ -3474,23 +3474,28 @@ fn crate_outside_the_workspace(a_lib: &str) -> TempDir {
     ])
 }
 
-// No pass lints `x`. A full scan names it.
+// No pass lints `x`. A full scan refuses, naming it.
+// The other findings print first.
 // A denied lint of `a` changes nothing.
 #[test]
-fn a_full_scan_names_the_crates_outside_the_workspace() {
+fn a_full_scan_refuses_the_crates_outside_the_workspace() {
     for a_lib in [
         "/// Kept.\npub const KEEP: u8 = 1;\n",
         "#![deny(clippy::len_zero)]\npub fn is_old(v: &[u8]) -> bool {\n    v.len() == 0\n}\n",
     ] {
         let dir = crate_outside_the_workspace(a_lib);
+        fs::write(dir.path().join("q.sql"), SELECT_STAR).unwrap();
         let output = common::comply()
             .current_dir(dir.path())
             .env("CARGO_TARGET_DIR", dir.path().join("target"))
             .arg(".")
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_ne!(output.status.code(), Some(2), "{stderr}");
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stdout.contains("q.sql:1:"), "{stdout}");
+        assert!(!stdout.contains("all clear"), "{stdout}");
         assert!(
             stderr.contains("1 crate(s) outside the cargo workspace"),
             "{stderr}"
@@ -3543,9 +3548,9 @@ fn index_modes_refuse_a_crate_outside_the_workspace() {
 }
 
 // No crate holds a loose Rust file.
-// An index mode refuses it; a full scan notes it.
+// Every scope refuses it.
 #[test]
-fn a_loose_rust_file_is_refused_in_an_index_mode() {
+fn a_loose_rust_file_is_refused_in_every_scope() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::write(root.join("loose.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
@@ -3567,9 +3572,12 @@ fn a_loose_rust_file_is_refused_in_an_index_mode() {
         .arg(".")
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&full.stdout);
     let stderr = String::from_utf8_lossy(&full.stderr);
-    assert_ne!(full.status.code(), Some(2), "{stderr}");
+    assert_eq!(full.status.code(), Some(2), "{stderr}");
+    assert!(!stdout.contains("all clear"), "{stdout}");
     assert!(stderr.contains(".complyignore"), "{stderr}");
+    assert!(stderr.contains("loose.rs"), "{stderr}");
 }
 
 // `a` reaches `shared/s.rs` through `#[path]`; no Cargo.toml sits above it.
@@ -3626,7 +3634,7 @@ fn a_file_a_crate_reaches_through_path_is_linted_with_it() {
 }
 
 // No `mod` item reads `src/orphan.rs`, so clippy never sees it.
-// An index mode refuses it; a full scan notes it.
+// Every scope refuses it.
 #[test]
 fn a_rust_file_no_target_compiles_is_unanalyzed() {
     let dir = rust_crate(&[
@@ -3641,7 +3649,7 @@ fn a_rust_file_no_target_compiles_is_unanalyzed() {
     fs::write(root.join(".gitignore"), "target/\n").unwrap();
     git(root, &["init", "-q"]);
     git(root, &["add", "-A"]);
-    for (args, refused) in [(&["--staged"][..], true), (&["."][..], false)] {
+    for args in [&["--staged"][..], &["."][..]] {
         let output = common::comply()
             .current_dir(root)
             .env("CARGO_TARGET_DIR", root.join("target"))
@@ -3650,14 +3658,8 @@ fn a_rust_file_no_target_compiles_is_unanalyzed() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code() == Some(2),
-            refused,
-            "{args:?}: {stderr}"
-        );
-        if refused {
-            assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
-        }
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
         assert!(stderr.contains("src/orphan.rs"), "{args:?}: {stderr}");
         assert!(!stderr.contains("extra/x.rs"), "{args:?}: {stderr}");
         // Rustc never read it, as text or as code.
@@ -3670,6 +3672,7 @@ fn a_rust_file_no_target_compiles_is_unanalyzed() {
 }
 
 // `include_str!` lists a file in the dep-info as text, not code.
+// Every scope refuses it.
 #[test]
 fn a_rust_file_only_include_str_reads_is_unanalyzed() {
     let read = "//! Reads.\n#[test]\nfn reads() {\n    \
@@ -3692,18 +3695,24 @@ fn a_rust_file_only_include_str_reads_is_unanalyzed() {
     let input = "/// Two.\npub const ONE: u8 = 2;\n";
     fs::write(root.join("tests/fixtures/input.rs"), input).unwrap();
     git(root, &["add", "-A"]);
-    let output = common::comply()
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", root.join("target"))
-        .arg("--staged")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stdout}{stderr}");
-    assert!(stderr.contains("tests/fixtures/input.rs"), "{stderr}");
-    assert!(stderr.contains("include_str!"), "{stderr}");
-    assert!(!stderr.contains("compiled none"), "{stderr}");
+    for args in ["--staged", "."] {
+        let output = common::comply()
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .arg(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args}: {stdout}{stderr}");
+        assert!(!stdout.contains("all clear"), "{args}: {stdout}");
+        assert!(
+            stderr.contains("tests/fixtures/input.rs"),
+            "{args}: {stderr}"
+        );
+        assert!(stderr.contains("include_str!"), "{args}: {stderr}");
+        assert!(!stderr.contains("compiled none"), "{args}: {stderr}");
+    }
 }
 
 // The walk skips `third_party/`. Its crate is still judged whole.
@@ -3791,7 +3800,7 @@ fn a_rust_file_include_loads_is_linted_with_its_crate() {
 }
 
 // A fixtures crate nested in `a`, and excluded.
-// A full scan still lints `a`.
+// A full scan still lints `a`, then refuses `x`.
 #[test]
 fn a_nested_excluded_fixtures_crate_keeps_a_full_scan() {
     let dir = rust_crate(&[
@@ -3821,9 +3830,11 @@ fn a_nested_excluded_fixtures_crate_keeps_a_full_scan() {
         .env("CARGO_TARGET_DIR", dir.path().join("target"))
         .arg(".")
         .assert()
-        .code(1)
+        .code(2)
         .stdout(predicate::str::contains("a/src/lib.rs:4:5"))
-        .stdout(predicate::str::contains("clippy::len_zero"));
+        .stdout(predicate::str::contains("clippy::len_zero"))
+        .stderr(predicate::str::contains("a/tests/fixtures/x/src/lib.rs"))
+        .stderr(predicate::str::contains("comply: all clear").not());
 }
 
 /// Comply over a crate holding `files`, with its clippy findings.
@@ -4154,7 +4165,7 @@ fn stub_oxlint(lint: &str) -> TempDir {
     bin
 }
 
-/// `comply --staged` refuses the batch; `comply .` notes it.
+/// `comply --staged` and `comply .` both refuse the batch.
 /// The batch is `src/a.ts`, and oxlint runs the shell `lint`.
 /// Both stderr hold each of `why`.
 #[cfg(unix)]
@@ -4191,13 +4202,11 @@ fn assert_unanalyzed_batch(lint: &str, envs: &[(&str, &std::path::Path)], why: &
         let full = scope.spawn(|| run(&["."]));
         (staged.join().unwrap(), full.join().unwrap())
     });
-    for (scan, output, refused) in [("--staged", staged, true), (".", full, false)] {
+    for (scan, output) in [("--staged", staged), (".", full)] {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code() == Some(2), refused, "{scan}: {stderr}");
-        if refused {
-            assert!(!stdout.contains("all clear"), "{scan}: {stdout}");
-        }
+        assert_eq!(output.status.code(), Some(2), "{scan}: {stderr}");
+        assert!(!stdout.contains("all clear"), "{scan}: {stdout}");
         for needle in why.iter().chain(&["src/a.ts"]) {
             assert!(
                 stderr.contains(needle),
@@ -4208,7 +4217,7 @@ fn assert_unanalyzed_batch(lint: &str, envs: &[(&str, &std::path::Path)], why: &
 }
 
 // oxlint runs past its 45s budget on the plain batch.
-// An index mode refuses it; a full scan notes it.
+// Every scope refuses it.
 #[cfg(unix)]
 #[test]
 fn a_batch_oxlint_ran_past_its_budget_on_is_unanalyzed() {

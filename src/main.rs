@@ -834,7 +834,7 @@ fn lint_with_rules(
     } else {
         report_diagnostics(&after_suppressions, &unanalyzed);
     }
-    engine::ensure_all_analyzed(&unanalyzed)?;
+    toolchain::refuse_unanalyzed(&unanalyzed)?;
     Ok(has_violations)
 }
 
@@ -964,7 +964,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     if cli.timings {
         print_timings(&timings);
     }
-    engine::ensure_all_analyzed(&unanalyzed)?;
+    toolchain::refuse_unanalyzed(&unanalyzed)?;
     Ok(has_violations)
 }
 
@@ -1411,7 +1411,7 @@ fn lint_rust(
     let unanalyzed = if is_partial {
         crate::toolchain::Unanalyzed::Refuse
     } else {
-        crate::toolchain::Unanalyzed::Note
+        crate::toolchain::Unanalyzed::Note(project)
     };
     let clippy_phase = || -> PhaseOut {
         let t = Instant::now();
@@ -1516,7 +1516,7 @@ fn lint_typescript(
     let unanalyzed = if is_partial {
         crate::toolchain::Unanalyzed::Refuse
     } else {
-        crate::toolchain::Unanalyzed::Note
+        crate::toolchain::Unanalyzed::Note(project)
     };
     let project2 = std::sync::Arc::clone(project);
     let oxlint_phase = || -> PhaseOut {

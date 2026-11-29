@@ -72,7 +72,7 @@ pub fn lint_files(
     project: &ProjectCtx,
     type_aware: bool,
     type_programs: Option<&[TypeProgram]>,
-    unanalyzed: Unanalyzed,
+    unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -266,7 +266,7 @@ fn lint_programs(
     select: impl for<'f> Fn(&[&'f SourceFile]) -> Vec<&'f SourceFile>,
     bindings: &[(&'static str, &'static RuleMeta, Severity)],
     config: &crate::config::Config,
-    unanalyzed: Unanalyzed,
+    unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     let outside: Vec<&SourceFile> = changed
         .iter()
@@ -389,7 +389,7 @@ fn lint_files_with_bindings(
     config: &crate::config::Config,
     bindings: &[(&'static str, &'static RuleMeta, Severity)],
     type_aware: bool,
-    unanalyzed: Unanalyzed,
+    unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     let rule_entries: Vec<crate::oxlint_config::RuleEntry> = bindings
         .iter()
@@ -420,7 +420,7 @@ fn lint_batch(
     config_path: &Path,
     is_type_aware: bool,
     remap: &FxHashMap<String, &'static RuleMeta>,
-    unanalyzed: Unanalyzed,
+    unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     let Some(output) = invoke_oxlint(batch, Some(config_path), is_type_aware)? else {
         let limit = OXLINT_BATCH_TIMEOUT.as_secs();

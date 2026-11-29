@@ -23,11 +23,12 @@ pub enum ToolchainError {
 
 /// What becomes of files a pass could not analyze.
 #[derive(Debug, Clone, Copy)]
-pub enum Unanalyzed {
+pub enum Unanalyzed<'p> {
     /// A git file scope refuses them, with exit code 2.
     Refuse,
-    /// A full scan notes them on stderr.
-    Note,
+    /// A full scan lists them in the project.
+    /// The run refuses after its findings, with exit code 2.
+    Note(&'p crate::project::ProjectCtx),
 }
 
 /// How many unanalyzed files a message names.
@@ -37,37 +38,61 @@ const NAMED_FILES: usize = 20;
 pub fn report_unanalyzed(
     why: &str,
     files: &[&crate::files::SourceFile],
-    unanalyzed: Unanalyzed,
+    unanalyzed: Unanalyzed<'_>,
 ) -> anyhow::Result<()> {
-    refuse_or_note(unanalyzed_message(why, files), unanalyzed)
-}
-
-/// Names the `files` a pass did not analyze, then why.
-pub fn unanalyzed_message(why: &str, files: &[&crate::files::SourceFile]) -> String {
-    let names: String = files
+    let gaps = files
         .iter()
-        .take(NAMED_FILES)
-        .map(|file| format!("\n  {}", file.path.display()))
+        .map(|file| (file.path.clone(), why.to_owned()))
         .collect();
-    let more = files.len().saturating_sub(NAMED_FILES);
-    let rest = if more == 0 {
-        String::new()
-    } else {
-        format!("\n  and {more} more")
-    };
-    // Paths first, one per line; the reason takes the dot.
-    format!("these file(s) were not analyzed:{names}{rest}\n{why}")
+    report_gaps(gaps, unanalyzed)
 }
 
-/// Refuses on `what` with exit code 2. Or notes it on stderr.
-pub fn refuse_or_note(what: String, unanalyzed: Unanalyzed) -> anyhow::Result<()> {
+/// Refuses each `(path, why)` gap at once, or lists it.
+pub fn report_gaps(
+    gaps: Vec<(std::path::PathBuf, String)>,
+    unanalyzed: Unanalyzed<'_>,
+) -> anyhow::Result<()> {
     match unanalyzed {
-        Unanalyzed::Refuse => Err(ToolchainError::Unusable { what }.into()),
-        Unanalyzed::Note => {
-            eprintln!("comply: {what}.");
+        Unanalyzed::Refuse => refuse_unanalyzed(&gaps),
+        Unanalyzed::Note(project) => {
+            for (path, why) in gaps {
+                project.note_unanalyzed(&path, why);
+            }
             Ok(())
         }
     }
+}
+
+/// Refuses a run that left `unanalyzed` files, with exit code 2.
+/// Each named file sits under its reason.
+pub fn refuse_unanalyzed(unanalyzed: &[(std::path::PathBuf, String)]) -> anyhow::Result<()> {
+    if unanalyzed.is_empty() {
+        return Ok(());
+    }
+    let mut by_why: std::collections::BTreeMap<&str, Vec<&std::path::Path>> =
+        std::collections::BTreeMap::new();
+    for (path, why) in unanalyzed.iter().take(NAMED_FILES) {
+        by_why.entry(why).or_default().push(path);
+    }
+    let groups: Vec<String> = by_why
+        .into_iter()
+        .map(|(why, paths)| {
+            let names: String = paths
+                .iter()
+                .map(|path| format!("\n  {}", path.display()))
+                .collect();
+            format!("{names}\n{why}")
+        })
+        .collect();
+    let more = unanalyzed.len().saturating_sub(NAMED_FILES);
+    let rest = if more == 0 {
+        String::new()
+    } else {
+        format!(".\nand {more} more file(s)")
+    };
+    // Paths first, one per line; each reason takes a dot.
+    let what = format!("these file(s) were not analyzed:{}{rest}", groups.join("."));
+    Err(ToolchainError::Unusable { what }.into())
 }
 
 #[cfg(test)]
@@ -139,5 +164,32 @@ mod tests {
             message.lines().any(|line| line == "  src/f2.rs"),
             "{message}"
         );
+    }
+
+    // Each reason follows its own files.
+    #[test]
+    fn a_refusal_names_each_file_under_its_reason() {
+        let gaps = vec![
+            ("src/a.rs".into(), "first reason".to_owned()),
+            ("src/b.rs".into(), "second reason".to_owned()),
+            ("src/c.rs".into(), "first reason".to_owned()),
+        ];
+        let Err(error) = refuse_unanalyzed(&gaps) else {
+            panic!("three gaps passed");
+        };
+        assert_eq!(
+            error.to_string(),
+            "these file(s) were not analyzed:\n  src/a.rs\n  src/c.rs\nfirst reason.\n  \
+             src/b.rs\nsecond reason."
+        );
+    }
+
+    // A full scan lists its gaps; the run refuses later.
+    #[test]
+    fn a_full_scan_lists_its_gaps_in_the_project() {
+        let project = crate::project::ProjectCtx::default();
+        let gaps = vec![("src/a.rs".into(), "a reason".to_owned())];
+        report_gaps(gaps.clone(), Unanalyzed::Note(&project)).expect("a listed gap passes");
+        assert_eq!(project.unanalyzed_snapshot(), gaps);
     }
 }

@@ -36,7 +36,6 @@ use crate::rules::backend::AstCheck;
 use crate::rules::backend::OxcCheck;
 use crate::rules::file_ctx::{FileCtx, scan_path};
 use crate::rules::{self, RuleDef, backend::Backend, backend::CheckCtx, meta::RuleMeta};
-use crate::toolchain::ToolchainError;
 
 const LARGE_PROJECT_FILE_COUNT: usize = 1_000;
 const ENGINE_LARGE_PROJECT_BUDGET: Duration = Duration::from_secs(55);
@@ -265,7 +264,7 @@ fn lint_files_until(
             if let Some(deadline) = deadline
                 && Instant::now() > deadline
             {
-                let why = "past the engine time budget".to_owned();
+                let why = "past the engine time budget. Lint fewer files at once".to_owned();
                 project.note_unanalyzed(&file.path, why);
                 return Vec::new();
             }
@@ -427,7 +426,10 @@ fn dispatch_with_lang(
     // Past the cap, a file is refused, not passed.
     let line_count = source.lines().count();
     if line_count > ENGINE_MAX_FILE_LINES {
-        anyhow::bail!("{line_count} lines, over the {ENGINE_MAX_FILE_LINES}-line cap");
+        anyhow::bail!(
+            "{line_count} lines, over the {ENGINE_MAX_FILE_LINES}-line cap. \
+             Split it, or list it in `.complyignore`"
+        );
     }
 
     // Fresh per-file memos (source_contains hits, line-start index) before any
@@ -548,7 +550,7 @@ fn dispatch_with_lang(
         }));
         // A partial analysis refuses the run once findings print.
         if oxc_ran.is_err() {
-            project.note_unanalyzed(path, "parser panic".to_owned());
+            project.note_unanalyzed(path, panic_why("parser panic"));
         }
     }
 
@@ -562,30 +564,9 @@ fn dispatch_with_lang(
     Ok(diagnostics)
 }
 
-/// Cap on the unanalyzed files one refusal names.
-const UNANALYZED_FILES_NAMED: usize = 20;
-
-/// Refuses a run that left a linted file unanalyzed.
-pub(crate) fn ensure_all_analyzed(unanalyzed: &[(std::path::PathBuf, String)]) -> Result<()> {
-    if unanalyzed.is_empty() {
-        return Ok(());
-    }
-    let named = unanalyzed.iter().take(UNANALYZED_FILES_NAMED);
-    let named: Vec<String> = named
-        .map(|(path, why)| format!("{}: {why}", path.display()))
-        .collect();
-    Err(ToolchainError::Unusable {
-        what: format!(
-            "{} file(s) could not be linted.\n{}\n\
-             Save each unreadable file as UTF-8, split each file past the line cap, \
-             or list it in `.complyignore`.\n\
-             Past the time budget, lint fewer files at once.\n\
-             Report each panic at https://github.com/rbaumier/comply/issues",
-            unanalyzed.len(),
-            named.join("\n")
-        ),
-    }
-    .into())
+/// A panic's reason, with where to report it.
+fn panic_why(what: &str) -> String {
+    format!("{what}. Report it at https://github.com/rbaumier/comply/issues")
 }
 
 /// Whether a file that fails with `kind` hides findings.
@@ -655,7 +636,8 @@ fn lint_one_file_with_dispatch(
         std::fs::File::open(&file.path).and_then(|mut f| f.read_to_string(&mut worker.source_buf));
     if let Err(failure) = read {
         if hides_findings(failure.kind(), file, ld) {
-            project.note_unanalyzed(&file.path, failure.to_string());
+            let why = format!("{failure}. Make it readable UTF-8, or list it in `.complyignore`");
+            project.note_unanalyzed(&file.path, why);
         } else {
             eprintln!("comply: skipping {}: {failure}", file.path.display());
         }
@@ -687,7 +669,7 @@ fn lint_one_file_with_dispatch(
     let why = match result {
         Ok(Ok(linted)) => return linted,
         Ok(Err(refused)) => format!("{refused:#}"),
-        Err(_) => "analysis panic".to_owned(),
+        Err(_) => panic_why("analysis panic"),
     };
     project.note_unanalyzed(&file.path, why);
     Vec::new()
@@ -1272,7 +1254,7 @@ key = "válue é 💡"
         let project = ProjectCtx::load(&refs, default_static_config());
         let diagnostics =
             super::lint_files_until(&refs, default_static_config(), &project, None, deadline);
-        let refusal = super::ensure_all_analyzed(&project.unanalyzed_snapshot())
+        let refusal = crate::toolchain::refuse_unanalyzed(&project.unanalyzed_snapshot())
             .err()
             .map(|refusal| format!("{refusal:#}"))
             .unwrap_or_default();
@@ -1291,7 +1273,7 @@ key = "válue é 💡"
             "{diagnostics:?}"
         );
         assert!(
-            refusal.contains("comply_panic_probe.ts: analysis panic"),
+            refusal.contains("comply_panic_probe.ts\nanalysis panic. Report it at"),
             "{refusal}"
         );
     }
@@ -1310,7 +1292,7 @@ key = "válue é 💡"
             "{diagnostics:?}"
         );
         assert!(
-            refusal.contains("comply_oxc_panic_probe.ts: parser panic"),
+            refusal.contains("comply_oxc_panic_probe.ts\nparser panic. Report it at"),
             "{refusal}"
         );
     }
@@ -1325,7 +1307,7 @@ key = "válue é 💡"
         let (diagnostics, refusal) = lint_until(&[("boom.ts", &source)], Some(spent));
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert!(
-            refusal.contains("boom.ts: past the engine time budget"),
+            refusal.contains("boom.ts\npast the engine time budget. Lint fewer"),
             "{refusal}"
         );
     }

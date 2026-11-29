@@ -21,7 +21,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::import_index::{ImportIndex, is_conventional_rust_crate_root};
 use crate::rules::meta::RuleMeta;
-use crate::toolchain::{Unanalyzed, refuse_or_note, unanalyzed_message};
+use crate::toolchain::{Unanalyzed, report_gaps, report_unanalyzed};
 use schema::{CargoMessage, RustcDiagnostic, RustcSpan};
 
 /// The manifest file of a cargo package.
@@ -60,7 +60,7 @@ pub fn lint_files(
     files: &[&SourceFile],
     config: &Config,
     index: &ImportIndex,
-    unanalyzed: Unanalyzed,
+    unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -97,11 +97,12 @@ pub fn lint_files(
         let members = workspace_members(&root)?;
         let (files_in_ws, outside) = split_by_membership(&root, &files_in_ws, &members);
         if !outside.is_empty() {
-            refuse_or_note(outside_message(&root, &outside), unanalyzed)?;
+            let files: Vec<&SourceFile> = outside.values().flatten().copied().collect();
+            report_unanalyzed(&outside_message(&root, &outside), &files, unanalyzed)?;
         }
         let packages = match unanalyzed {
             Unanalyzed::Refuse => crate::runner_helpers::cargo_package_args(&root, &files_in_ws),
-            Unanalyzed::Note => vec!["--workspace".to_owned()],
+            Unanalyzed::Note(_) => vec!["--workspace".to_owned()],
         };
         let run = |pass| invoke_clippy(&root, &packages, &lint_args, &clippy_conf.dir, pass);
         let mut output = run(Pass::Lint)?;
@@ -140,17 +141,18 @@ pub fn lint_files(
             !is_module(index, &path, &roots, &mut packages)
         })
         .collect();
-    let gaps: Vec<String> = [
+    let gaps: Vec<(PathBuf, String)> = [
         (uncompiled_why(uncompiled.len()), uncompiled),
         (as_text_why(as_text.len()), as_text),
     ]
     .into_iter()
-    .filter(|(_, files)| !files.is_empty())
-    .map(|(why, files)| unanalyzed_message(&why, &files))
+    .flat_map(|(why, files)| {
+        files
+            .into_iter()
+            .map(move |file| (file.path.clone(), why.clone()))
+    })
     .collect();
-    if !gaps.is_empty() {
-        refuse_or_note(gaps.join("\n"), unanalyzed)?;
-    }
+    report_gaps(gaps, unanalyzed)?;
 
     Ok(diagnostics)
 }
@@ -545,15 +547,14 @@ fn split_by_membership<'a>(
     workspace: &Path,
     files: &[&'a SourceFile],
     members: &FxHashSet<PathBuf>,
-) -> (Vec<&'a SourceFile>, BTreeMap<String, Vec<String>>) {
+) -> (Vec<&'a SourceFile>, BTreeMap<String, Vec<&'a SourceFile>>) {
     let mut inside = Vec::with_capacity(files.len());
-    let mut outside: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut outside: BTreeMap<String, Vec<&SourceFile>> = BTreeMap::new();
     for &file in files {
         match crate::runner_helpers::owning_manifest(workspace, &file.path) {
-            Some((manifest, package)) if !members.contains(&manifest) => outside
-                .entry(package)
-                .or_default()
-                .push(file.path.display().to_string()),
+            Some((manifest, package)) if !members.contains(&manifest) => {
+                outside.entry(package).or_default().push(file);
+            }
             _ => inside.push(file),
         }
     }
@@ -562,10 +563,16 @@ fn split_by_membership<'a>(
 
 /// Names the crates cargo leaves out, and their files.
 /// Neither clippy nor cargo-shear sees them.
-fn outside_message(workspace: &Path, outside: &BTreeMap<String, Vec<String>>) -> String {
+fn outside_message(workspace: &Path, outside: &BTreeMap<String, Vec<&SourceFile>>) -> String {
     let crates: Vec<String> = outside
         .iter()
-        .map(|(package, files)| format!("{package}: {}", files.join(", ")))
+        .map(|(package, files)| {
+            let paths: Vec<String> = files
+                .iter()
+                .map(|file| file.path.display().to_string())
+                .collect();
+            format!("{package}: {}", paths.join(", "))
+        })
         .collect();
     format!(
         "cargo clippy and cargo-shear did not analyze {} crate(s) outside the cargo \
@@ -1134,7 +1141,14 @@ mod tests {
             root.join("tools/x/src/lib.rs").display().to_string(),
             root.join("tools/x/src/main.rs").display().to_string(),
         ];
-        assert_eq!(outside, BTreeMap::from([("x".to_owned(), x.to_vec())]));
+        let outside_paths: Vec<(&str, Vec<String>)> = outside
+            .iter()
+            .map(|(package, files)| {
+                let paths = files.iter().map(|f| f.path.display().to_string());
+                (package.as_str(), paths.collect())
+            })
+            .collect();
+        assert_eq!(outside_paths, [("x", x.to_vec())]);
         let message = outside_message(&root, &outside);
         assert!(message.contains("1 crate(s) outside"), "{message}");
         assert!(message.ends_with("[workspace] table"), "{message}");
