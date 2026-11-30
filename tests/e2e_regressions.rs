@@ -4856,6 +4856,36 @@ fn a_staged_scan_keeps_the_type_aware_findings() {
     assert!(stdout.contains(finding), "{stdout}{stderr}");
 }
 
+// `pkg-b` holds 3000 files of about 760 bytes of path.
+// One oxlint call for its program passes ARG_MAX (2 MiB).
+// Batches keep it under, and the finding stays.
+#[test]
+fn a_type_program_past_the_batch_bound_is_split() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    two_package_repo(root);
+    let name = "y".repeat(245);
+    for group in 0..6 {
+        let sub = root
+            .join("pkg-b")
+            .join(format!("{group}{}", "x".repeat(250)))
+            .join("z".repeat(250));
+        fs::create_dir_all(&sub).unwrap();
+        for index in 0..500 {
+            let source = format!("export const V{index} = {group};\n");
+            fs::write(sub.join(format!("{index}{name}.ts")), source).unwrap();
+        }
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "context"]);
+    fs::write(root.join("pkg-b/b.ts"), MISUSED_PROMISE).unwrap();
+    git(root, &["add", "pkg-b/b.ts"]);
+    let (code, stdout, stderr) = staged_scan(root);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let finding = "pkg-b/b.ts:6:7: error [no-misused-promises]";
+    assert!(stdout.contains(finding), "{stdout}{stderr}");
+}
+
 // `pkg-a` sorts first; `pkg-b` still gets its own program.
 #[test]
 fn a_staged_scan_type_checks_every_changed_package() {

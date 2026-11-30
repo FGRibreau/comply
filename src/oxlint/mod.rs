@@ -291,11 +291,10 @@ fn lint_programs(
             continue;
         }
         let files: Vec<&SourceFile> = program.files.iter().collect();
-        let diagnostics = lint_batch(
+        let diagnostics = lint_program_batches(
             &select(&files),
             &owned,
             oxlint_config.path(),
-            true,
             &remap,
             unanalyzed,
         )?;
@@ -305,6 +304,33 @@ fn lint_programs(
                 .into_iter()
                 .filter(|d| is_changed(&kept, d.path.as_ref())),
         );
+    }
+    Ok(all)
+}
+
+/// Run tsgolint on a program's `files`, in batches.
+/// Changed files come first, in the first batches.
+/// A batch without an `owned` file is skipped.
+fn lint_program_batches(
+    files: &[&SourceFile],
+    owned: &[&SourceFile],
+    config_path: &Path,
+    remap: &FxHashMap<String, &'static RuleMeta>,
+    unanalyzed: Unanalyzed<'_>,
+) -> Result<Vec<Diagnostic>> {
+    let mut all = Vec::new();
+    for batch in files.chunks(FILES_PER_BATCH) {
+        let held = changed_path_set(batch);
+        let named: Vec<&SourceFile> = owned
+            .iter()
+            .copied()
+            .filter(|file| is_changed(&held, &file.path))
+            .collect();
+        if named.is_empty() {
+            continue;
+        }
+        let diagnostics = lint_batch(batch, &named, config_path, true, remap, unanalyzed)?;
+        all.extend(diagnostics);
     }
     Ok(all)
 }
