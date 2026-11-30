@@ -2644,6 +2644,51 @@ fn repo_with_a_branch_named_like_a_file() -> TempDir {
     dir
 }
 
+// A merge commit's patch is combined, in `@@@` hunks.
+// --diff-only cannot read it, so it refuses.
+#[test]
+fn a_merge_commit_is_refused_with_diff_only() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let commit = |query: &str, message: &str| {
+        fs::write(root.join("q.sql"), query).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", message]);
+    };
+    commit("SELECT id FROM users;\n", "init");
+    git(root, &["checkout", "-qb", "side"]);
+    commit("SELECT id FROM side;\n", "side");
+    git(root, &["checkout", "-q", "main"]);
+    commit("SELECT id FROM main;\n", "main");
+    let merged = std::process::Command::new("git")
+        .args(["merge", "-q", "side"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "the merge should conflict");
+    commit(SELECT_STAR, "merge");
+    let run = |args: &[&str]| {
+        let output = common::comply()
+            .current_dir(root)
+            .args(["--commit", "HEAD"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stdout, stderr)
+    };
+    let (code, stdout, stderr) = run(&["--diff-only"]);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(stderr.contains("is a merge commit"), "{stderr}");
+    let (code, stdout, stderr) = run(&[]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
+}
+
 // A revision is never read as an option.
 // One that names no commit is refused.
 #[test]

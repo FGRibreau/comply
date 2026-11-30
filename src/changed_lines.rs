@@ -28,10 +28,30 @@ pub type ChangedLines = FxHashMap<PathBuf, BTreeSet<usize>>;
 /// the caller should have already rejected `--diff-only` at the CLI
 /// layer. Kept infallible here so callers don't need a separate branch.
 pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
+    if let ScanMode::Commit(sha) = mode {
+        refuse_merge(sha)?;
+    }
     let Some(mut cmd) = git_diff(mode, PATCH_FLAGS) else {
         return Ok(FxHashMap::default());
     };
     Ok(parse_unified_diff(&run_git_diff(&mut cmd)?))
+}
+
+/// Refuses `sha` when it is a merge commit.
+/// git shows a merge as a combined patch.
+/// Its `@@@` hunks name no line this reader can place.
+fn refuse_merge(sha: &str) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-list", "--no-walk", "--min-parents=2", sha]);
+    let merge = run_git_diff(&mut cmd)?;
+    if merge.is_empty() {
+        return Ok(());
+    }
+    let what = format!(
+        "{sha} is a merge commit, and --diff-only cannot tell which lines it adds. \
+         Judge it without --diff-only, or with --range <parent> {sha}"
+    );
+    Err(crate::toolchain::ToolchainError::Unusable { what }.into())
 }
 
 /// Flags of the patch `--diff-only` reads.
