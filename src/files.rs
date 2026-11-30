@@ -16,9 +16,11 @@
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use rustc_hash::FxHashMap;
-use std::path::{Path, PathBuf};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::cli::ScanMode;
 
@@ -238,7 +240,12 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
             let Ok(top) = git_toplevel(dir) else {
                 return Ok(files);
             };
-            return Ok(drop_complyignored(files, &working_directory()?, &top));
+            let files = drop_complyignored(files, &working_directory()?, &top);
+            // A git-scoped run walks here to index files.
+            // What it reads must match the judged revision.
+            let read = files.iter().map(|file| file.path.as_path());
+            refuse_divergent(read, "reads them for its cross-file rules")?;
+            return Ok(files);
         }
         ScanMode::WorkingTree => git_diff_files(&[])?,
         ScanMode::Staged => git_diff_files(&["--cached"])?,
@@ -258,56 +265,277 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
     };
     let files = drop_complyignored(files, &base, &top);
     let files = drop_eslint_ignored(files, &working_directory()?, &base);
-    refuse_stale(mode, &files)?;
+    if let Some(divergence) = Divergence::of(mode, &top)? {
+        divergence.refuse_stale(&base, &files)?;
+        divergence.refuse_decisive(&base, &files)?;
+        DIVERGENCE.get_or_init(|| divergence);
+    }
     Ok(files)
 }
 
-/// Refuses each of `files` the working tree changed.
-/// comply reads the working tree, not the scope it names.
-fn refuse_stale(mode: &ScanMode, files: &[SourceFile]) -> Result<()> {
-    let (against, why) = match mode {
-        ScanMode::All(_) | ScanMode::WorkingTree => return Ok(()),
-        ScanMode::Staged => (
-            None,
-            "their working-tree copy differs from the index, and comply reads the working \
-             tree. Stage them whole, or set the rest aside with `git stash --keep-index`"
-                .to_owned(),
-        ),
-        ScanMode::LastCommit => (Some("HEAD"), stale_why("HEAD")),
-        ScanMode::Commit(sha) => (Some(sha.as_str()), stale_why(sha)),
-        ScanMode::Range(_, to) => (Some(to.as_str()), stale_why(to)),
-    };
-    let mut cmd = Command::new("git");
-    cmd.args([
-        "diff",
-        "-z",
-        "--name-only",
-        "--no-renames",
-        "--ignore-submodules=all",
-    ]);
-    // `git show` lists a commit's paths from the repository root.
-    if !matches!(mode, ScanMode::Commit(_)) {
-        cmd.arg("--relative");
-    }
-    cmd.args(against);
-    let stale: rustc_hash::FxHashSet<PathBuf> = capture_git_output(cmd, "git diff")?
-        .into_iter()
-        .map(|file| file.path)
-        .collect();
-    let gaps: Vec<(PathBuf, String)> = files
-        .iter()
-        .filter(|file| stale.contains(&file.path))
-        .map(|file| (file.path.clone(), why.clone()))
-        .collect();
-    crate::toolchain::refuse_unanalyzed(&gaps)
+/// What differs on disk from the revision comply judges.
+/// comply reads the disk.
+/// So no file it reads may differ.
+struct Divergence {
+    /// The repository root.
+    top: PathBuf,
+    /// The differing files, untracked ones included, as absolute paths.
+    paths: FxHashSet<PathBuf>,
+    /// The judged revision: the index, or a commit.
+    against: String,
+    /// How to make the disk match it.
+    remedy: String,
 }
 
-/// Why comply refuses a file changed since `rev`.
-fn stale_why(rev: &str) -> String {
-    format!(
-        "their working-tree copy differs from {rev}, and comply reads the working tree. \
-         Check out {rev} first, or stash the changes"
-    )
+/// The divergence of the git scope this run judges.
+/// Only a run that judges the disk leaves it unset.
+static DIVERGENCE: OnceLock<Divergence> = OnceLock::new();
+
+/// The most differing files comply sorts through.
+const DIVERGENT_PATHS: usize = 100_000;
+
+impl Divergence {
+    /// What differs on disk from the revision `mode` judges.
+    /// `None` when comply judges the disk itself.
+    fn of(mode: &ScanMode, top: &Path) -> Result<Option<Self>> {
+        let rev = match mode {
+            ScanMode::All(_) | ScanMode::WorkingTree => return Ok(None),
+            ScanMode::Staged => None,
+            ScanMode::LastCommit => Some("HEAD"),
+            ScanMode::Commit(sha) => Some(sha.as_str()),
+            ScanMode::Range(_, to) => Some(to.as_str()),
+        };
+        let (against, remedy) = match rev {
+            None => (
+                "the index".to_owned(),
+                "Stage them whole, or set the rest aside with \
+                 `git stash push --keep-index --include-untracked`"
+                    .to_owned(),
+            ),
+            Some(rev) => (
+                rev.to_owned(),
+                format!(
+                    "Check out {rev} first, or set the changes aside with \
+                     `git stash push --include-untracked`"
+                ),
+            ),
+        };
+        let mut changed = Command::new("git");
+        changed.current_dir(top).args([
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--no-relative",
+        ]);
+        changed.args(rev);
+        let mut untracked = Command::new("git");
+        untracked
+            .current_dir(top)
+            .args(["ls-files", "-z", "--others", "--exclude-standard"]);
+        let mut paths = FxHashSet::default();
+        for (cmd, label) in [(changed, "git diff"), (untracked, "git ls-files --others")] {
+            let stdout = git_stdout(cmd, label)?;
+            paths.extend(git_names(&stdout)?.into_iter().map(|name| top.join(name)));
+        }
+        if paths.len() > DIVERGENT_PATHS {
+            let what = format!(
+                "more than {DIVERGENT_PATHS} files differ from {against}, so comply cannot \
+                 tell which of them it reads. {remedy}"
+            );
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        }
+        Ok(Some(Self {
+            top: top.to_path_buf(),
+            paths,
+            against,
+            remedy,
+        }))
+    }
+
+    /// Refuses each of `files` whose disk copy differs.
+    /// comply reads the disk, not the scope it names.
+    fn refuse_stale(&self, base: &Path, files: &[SourceFile]) -> Result<()> {
+        let why = format!(
+            "their working-tree copy differs from {}, and comply reads the working tree. {}",
+            self.against, self.remedy
+        );
+        let gaps: Vec<(PathBuf, String)> = files
+            .iter()
+            .filter(|file| self.paths.contains(&absolute(base, &file.path)))
+            .map(|file| (file.path.clone(), why.clone()))
+            .collect();
+        crate::toolchain::refuse_unanalyzed(&gaps)
+    }
+
+    /// Refuses the differing files comply reads to decide.
+    /// Config, exclusion and manifest files count anywhere.
+    /// So do files beside a judged one, with its extension.
+    fn refuse_decisive(&self, base: &Path, files: &[SourceFile]) -> Result<()> {
+        let beside: FxHashSet<(PathBuf, OsString)> = files
+            .iter()
+            .filter_map(|file| {
+                let path = absolute(base, &file.path);
+                Some((path.parent()?.to_path_buf(), path.extension()?.to_owned()))
+            })
+            .collect();
+        let is_beside = |path: &Path| {
+            path.parent()
+                .zip(path.extension())
+                .is_some_and(|(dir, ext)| beside.contains(&(dir.to_path_buf(), ext.to_owned())))
+        };
+        let mut found: Vec<&Path> = self
+            .paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| is_decision_file(path) || is_beside(path))
+            .collect();
+        found.sort_unstable();
+        self.refuse(&found, "reads them to decide what it lints and how")
+    }
+
+    /// Refuses `read`, differing files comply read as `how` says.
+    fn refuse(&self, read: &[&Path], how: &str) -> Result<()> {
+        if read.is_empty() {
+            return Ok(());
+        }
+        let shown: Vec<&Path> = read
+            .iter()
+            .map(|path| path.strip_prefix(&self.top).unwrap_or(path))
+            .collect();
+        let what = format!(
+            "these file(s) differ from {}, and comply {how}:{}\n{}",
+            self.against,
+            crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES),
+            self.remedy
+        );
+        Err(crate::toolchain::ToolchainError::Unusable { what }.into())
+    }
+}
+
+/// Refuses the differing files of `read`.
+/// `how` says why comply read them.
+/// A run that judges the disk refuses none.
+pub fn refuse_divergent<'a>(read: impl IntoIterator<Item = &'a Path>, how: &str) -> Result<()> {
+    let Some(divergence) = DIVERGENCE.get() else {
+        return Ok(());
+    };
+    let cwd = working_directory()?;
+    let mut found: Vec<PathBuf> = read
+        .into_iter()
+        .map(|path| absolute(&cwd, path))
+        .filter(|path| divergence.paths.contains(path))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    let found: Vec<&Path> = found.iter().map(PathBuf::as_path).collect();
+    divergence.refuse(&found, how)
+}
+
+/// Refuses the differing files under `dir` that `reads` picks.
+/// A run that judges the disk refuses none.
+pub fn refuse_divergent_under(dir: &Path, reads: impl Fn(&Path) -> bool, how: &str) -> Result<()> {
+    let Some(divergence) = DIVERGENCE.get() else {
+        return Ok(());
+    };
+    let dir = absolute(&working_directory()?, dir);
+    let mut found: Vec<&Path> = divergence
+        .paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| path.starts_with(&dir) && reads(path))
+        .collect();
+    found.sort_unstable();
+    divergence.refuse(&found, how)
+}
+
+/// The files comply reads to decide, by name.
+/// Their directory does not matter.
+/// Each list comes from the code that opens files.
+const DECISION_NAMES: &[&str] = &[
+    "comply.toml",
+    ".complyignore",
+    ".ignore",
+    ".gitignore",
+    "Cargo.toml",
+    "clippy.toml",
+    ".clippy.toml",
+    "package.json",
+    "pnpm-workspace.yaml",
+    "deno.json",
+    "deno.jsonc",
+    ".eslintignore",
+    ".eslint-ignore",
+    "book.toml",
+    "schema.prisma",
+    ".env.example",
+    "wrangler.toml",
+    "wrangler.json",
+    "wrangler.jsonc",
+    ".dev.vars",
+    "_routes.json",
+    "partykit.json",
+    "registry.json",
+    "ng-package.json",
+    "BUILD.bazel",
+    "index.html",
+];
+
+/// Name prefixes of config files, whatever their extension.
+const DECISION_PREFIXES: &[&str] = &[
+    "tsconfig",
+    "jsconfig",
+    "eslint.config.",
+    ".eslintrc",
+    ".babelrc",
+    "babel.config",
+    "vite.config",
+    "vitest.config",
+    "nuxt.config",
+    "next.config",
+    "react-router.config",
+    "tailwind.config",
+    "jest.config",
+    "playwright.config",
+    "metro.config",
+    "webpack.config",
+    "rsbuild.config",
+    "rspack.config",
+    "karma.conf",
+];
+
+/// Declaration files: never linted, but read for types and imports.
+const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".d.tsx"];
+
+/// The cargo configs comply reads, inside a `.cargo` directory.
+const CARGO_CONFIG_NAMES: &[&str] = &["config", "config.toml"];
+
+/// Whether comply reads `path` to decide, wherever it sits.
+fn is_decision_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let is_cargo_config = path
+        .parent()
+        .is_some_and(|dir| dir.ends_with(".cargo") && CARGO_CONFIG_NAMES.contains(&name));
+    DECISION_NAMES.contains(&name)
+        || DECISION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || DECLARATION_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || is_cargo_config
+}
+
+/// `path` from `cwd`, its `.` and `..` resolved by name.
+fn absolute(cwd: &Path, path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in cwd.join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
 }
 
 /// Drop what ESLint ignores, as a walk of `scan_root` does.
@@ -577,7 +805,13 @@ fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
 
 /// Spawn git, validate exit status, then classify the output paths.
 /// Centralizes the bail-on-error pattern so future git modes can't forget it.
-fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
+fn capture_git_output(cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
+    parse_git_output(&git_stdout(cmd, label)?)
+}
+
+/// The stdout of the git `cmd` named `label`.
+/// The command must succeed.
+fn git_stdout(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
     let output = run_git(&mut cmd, label)?;
     if !output.status.success() {
         bail!(
@@ -586,7 +820,7 @@ fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> 
             crate::runner_helpers::excerpt(&output.stderr)
         );
     }
-    parse_git_output(&output.stdout)
+    Ok(output.stdout)
 }
 
 /// Runs the git `cmd` named `label`, within `GIT_TIMEOUT`.
@@ -599,20 +833,27 @@ pub(crate) fn run_git(cmd: &mut Command, label: &str) -> Result<std::process::Ou
     }
 }
 
-/// Parses the NUL-separated paths of `-z` git output.
+/// The files comply lints among `-z` git output.
+fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
+    let names = git_names(stdout)?;
+    Ok(names
+        .into_iter()
+        .filter_map(|name| classify(Path::new(name)))
+        .collect())
+}
+
+/// The NUL-separated paths of `-z` git output.
 /// Git quotes no name there.
 /// A non-UTF-8 path bails, never corrupted by a lossy decode.
-fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
-    let mut files = Vec::new();
-    for entry in stdout
+fn git_names(stdout: &[u8]) -> Result<Vec<&str>> {
+    stdout
         .split(|&byte| byte == 0)
         .filter(|entry| !entry.is_empty())
-    {
-        let path = std::str::from_utf8(entry)
-            .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
-        files.extend(classify(Path::new(path)));
-    }
-    Ok(files)
+        .map(|entry| {
+            std::str::from_utf8(entry)
+                .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")
+        })
+        .collect()
 }
 
 /// The language comply reads the file at `path` in.
@@ -690,6 +931,33 @@ fn classify(path: &Path) -> Option<SourceFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_resolves_dots_by_name() {
+        let path = absolute(Path::new("/r/ws"), Path::new("./src/../build/gen.rs"));
+        assert_eq!(path, PathBuf::from("/r/ws/build/gen.rs"));
+        let path = absolute(Path::new("/r/ws"), Path::new("/c/clippy.toml"));
+        assert_eq!(path, PathBuf::from("/c/clippy.toml"));
+    }
+
+    #[test]
+    fn decision_files_are_known_by_name_wherever_they_sit() {
+        for path in [
+            "comply.toml",
+            "a/b/.complyignore",
+            "crates/x/clippy.toml",
+            ".cargo/config.toml",
+            "tools/.cargo/config",
+            "web/tsconfig.app.json",
+            "web/eslint.config.mjs",
+            "web/src/env.d.ts",
+        ] {
+            assert!(is_decision_file(Path::new(path)), "{path}");
+        }
+        for path in ["src/lib.rs", ".cargo/registry/x.toml", "config.toml", "web/a.ts"] {
+            assert!(!is_decision_file(Path::new(path)), "{path}");
+        }
+    }
 
     fn lang_for(ext: &str) -> Language {
         classify(&PathBuf::from(format!("foo.{ext}")))

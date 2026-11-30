@@ -70,6 +70,9 @@ pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
 /// argument because shear honors `CARGO_MANIFEST_DIR` and the cwd more
 /// reliably than its `PATH` argument when invoked from a child process.
 fn lint_workspace(workspace: &Path) -> Result<Vec<Diagnostic>> {
+    // cargo-shear reads every Rust file of the workspace.
+    let is_rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
+    crate::files::refuse_divergent_under(workspace, is_rust, "had cargo-shear read them")?;
     let mut cmd = Command::new("cargo");
     cmd.args(["shear", "--format=json"]).current_dir(workspace);
     let tool = format!("`cargo shear` in {}", workspace.display());

@@ -115,6 +115,9 @@ pub fn lint_files(
         ));
     }
 
+    // What cargo compiled must match the judged revision.
+    let sources = compiled.iter().map(PathBuf::as_path);
+    crate::files::refuse_divergent(sources, "had cargo compile them")?;
     // Any pass's dep-info vouches for a file, even across workspaces.
     // It also lists what `include_str!` reads: only a module counts.
     let (read, uncompiled): (Vec<&SourceFile>, Vec<&SourceFile>) = judged

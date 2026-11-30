@@ -3077,7 +3077,7 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
     common::without_type_aware_rules(root);
     fs::write(root.join("a.ts"), duplicated_module_8611()).unwrap();
     fs::write(root.join("b.ts"), duplicated_module_8611()).unwrap();
-    git(root, &["add", "a.ts", "b.ts"]);
+    git(root, &["add", "a.ts", "b.ts", "comply.toml"]);
 
     let out = common::comply()
         .current_dir(root)
@@ -4976,4 +4976,155 @@ fn oxlint_190_findings_answer_comply_rules() {
         out.contains("src/app.ts:6:3: error [no-floating-promises]"),
         "{out}"
     );
+}
+
+/// `dir` as a repository with one commit of everything.
+/// `target/` stays out of git, as in a real crate.
+fn committed(dir: TempDir) -> TempDir {
+    let root = dir.path();
+    fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    dir
+}
+
+/// A committed crate whose index changes `src/lib.rs`.
+fn crate_with_a_staged_change() -> TempDir {
+    let dir = committed(rust_crate(&[(
+        "src/lib.rs",
+        "//! Fixture.\n#![deny(missing_docs)]\n/// One.\npub const ONE: u8 = 1;\n",
+    )]));
+    let lib = dir.path().join("src/lib.rs");
+    fs::write(lib, "//! Fixture.\n#![deny(missing_docs)]\n/// Two.\npub const TWO: u8 = 2;\n").unwrap();
+    git(dir.path(), &["add", "src/lib.rs"]);
+    dir
+}
+
+/// comply's exit code, stdout and stderr for `args` in `root`.
+fn comply_in(root: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = common::comply()
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), stdout, stderr)
+}
+
+/// comply refuses `args`, naming `path` and why it read it.
+fn refuses_the_divergent(root: &std::path::Path, args: &[&str], path: &str, why: &str) {
+    let (code, stdout, stderr) = comply_in(root, args);
+    assert_eq!(code, Some(2), "{args:?}: {stdout}{stderr}");
+    assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
+    assert!(stderr.contains("differ from"), "{args:?}: {stderr}");
+    assert!(stderr.contains(&format!("\n  {path}\n")), "{args:?}: {stderr}");
+    assert!(stderr.contains(why), "{args:?}: {stderr}");
+}
+
+/// A nested ternary, which `no-nested-ternary` reports.
+const NESTED_TERNARY: &str = "export const two = a ? b ? 1 : 2 : 3;\n";
+
+/// Why comply reads a config or exclusion file.
+const TO_DECIDE: &str = "to decide what it lints";
+
+// An untracked `.complyignore` drops the staged ternary.
+// Once staged, it decides, and the run goes on.
+#[test]
+fn an_untracked_complyignore_is_refused() {
+    let dir = TempDir::new().unwrap();
+    common::without_type_aware_rules(dir.path());
+    let dir = committed(dir);
+    let root = dir.path();
+    fs::write(root.join("bad.ts"), NESTED_TERNARY).unwrap();
+    git(root, &["add", "bad.ts"]);
+    fs::write(root.join(".complyignore"), "bad.ts\n").unwrap();
+    refuses_the_divergent(root, &["--staged"], ".complyignore", TO_DECIDE);
+    git(root, &["add", ".complyignore"]);
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("differ from"), "{stderr}");
+}
+
+// The working-tree comply.toml turns the ternary's rule off.
+// Set aside as told, the staged ternary is reported.
+#[test]
+fn an_unstaged_comply_toml_is_refused() {
+    let dir = TempDir::new().unwrap();
+    common::without_type_aware_rules(dir.path());
+    let dir = committed(dir);
+    let root = dir.path();
+    fs::write(root.join("bad.ts"), NESTED_TERNARY).unwrap();
+    git(root, &["add", "bad.ts"]);
+    let off = "[rules.no-nested-ternary]\ndisabled = true\n";
+    common::config_without_type_aware_rules(root, off);
+    refuses_the_divergent(root, &["--staged"], "comply.toml", TO_DECIDE);
+    let aside = ["stash", "push", "-q", "--keep-index", "--include-untracked"];
+    git(root, &aside);
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("bad.ts:1:"), "{stdout}");
+    assert!(stdout.contains("no-nested-ternary"), "{stdout}");
+}
+
+// clippy reads an untracked clippy.toml for its thresholds.
+#[test]
+fn an_untracked_clippy_toml_is_refused() {
+    let dir = crate_with_a_staged_change();
+    let root = dir.path();
+    fs::write(root.join("clippy.toml"), "too-many-lines-threshold = 400\n").unwrap();
+    refuses_the_divergent(root, &["--staged"], "clippy.toml", TO_DECIDE);
+}
+
+// cargo reads an untracked `.cargo/config.toml` for its flags.
+#[test]
+fn an_untracked_cargo_config_is_refused() {
+    let dir = crate_with_a_staged_change();
+    let root = dir.path();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let config = "[build]\nrustflags = [\"--cfg\", \"fixture\"]\n";
+    fs::write(root.join(".cargo/config.toml"), config).unwrap();
+    refuses_the_divergent(root, &["--staged"], ".cargo/config.toml", TO_DECIDE);
+}
+
+// The staged `src/lib.rs` declares the untracked `src/m.rs`.
+// The index and the commit scopes both refuse it.
+#[test]
+fn an_untracked_module_beside_a_judged_file_is_refused() {
+    let dir = crate_with_a_staged_change();
+    let root = dir.path();
+    let lib = "//! Fixture.\n#![deny(missing_docs)]\nmod m;\n/// Two.\npub const TWO: u8 = m::ONE;\n";
+    fs::write(root.join("src/lib.rs"), lib).unwrap();
+    git(root, &["add", "src/lib.rs"]);
+    fs::write(root.join("src/m.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
+    refuses_the_divergent(root, &["--staged"], "src/m.rs", TO_DECIDE);
+    git(root, &["commit", "-qm", "m"]);
+    refuses_the_divergent(root, &["--last-commit"], "src/m.rs", TO_DECIDE);
+}
+
+// The walk skips `build/`; only cargo's dep-info names the module.
+// Once committed, the same scope is judged as usual.
+#[test]
+fn an_untracked_module_only_cargo_reads_is_refused() {
+    let dir = crate_with_a_staged_change();
+    let root = dir.path();
+    let lib = "//! Fixture.\n#![deny(missing_docs)]\n#[path = \"../build/gen.rs\"]\nmod generated;\n\
+               /// Two.\npub const TWO: u8 = generated::ONE;\n";
+    fs::write(root.join("src/lib.rs"), lib).unwrap();
+    git(root, &["add", "src/lib.rs"]);
+    fs::create_dir(root.join("build")).unwrap();
+    fs::write(root.join("build/gen.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
+    let compiled = "had cargo compile them";
+    refuses_the_divergent(root, &["--staged"], "build/gen.rs", compiled);
+    git(root, &["commit", "-qm", "gen"]);
+    refuses_the_divergent(root, &["--last-commit"], "build/gen.rs", compiled);
+    git(root, &["add", "build/gen.rs"]);
+    git(root, &["commit", "-q", "--amend", "--no-edit"]);
+    let (code, stdout, stderr) = comply_in(root, &["--last-commit"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("differ from"), "{stderr}");
 }
