@@ -74,8 +74,8 @@ fn project_clippy_file(
     root: &Path,
     files: &[&SourceFile],
 ) -> Result<Option<PathBuf>, ToolchainError> {
-    let found = root
-        .ancestors()
+    // comply stops at the repository root.
+    let found = crate::files::ancestors_in_repo(root)
         .map(clippy_files_in)
         .find(|found| !found.is_empty())
         .unwrap_or_default();
@@ -644,6 +644,20 @@ mod tests {
                 .unwrap()
                 .contains("1.71")
         );
+    }
+
+    // A clippy file above the repository root is not copied.
+    #[test]
+    fn a_clippy_file_above_the_repository_is_ignored() {
+        let cfg = config_with("");
+        let outer = TempDir::new().unwrap();
+        let loose = "too-many-arguments-threshold = 99\n";
+        fs::write(outer.path().join("clippy.toml"), loose).unwrap();
+        let root = outer.path().join("repo");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let conf = materialize(&cfg, &root, &[]).unwrap();
+        let body = fs::read_to_string(conf.dir.join("clippy.toml")).unwrap();
+        assert!(!body.contains(loose), "{body}");
     }
 
     // A cached file someone changed is written again.

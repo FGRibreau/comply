@@ -83,14 +83,9 @@ pub fn load_ignore_files(scan_root: &Path) -> Option<Gitignore> {
 /// `.eslint-ignore` file, mirroring `config_root`'s upward search so scanning a
 /// subtree still honors a repo-root ignore file.
 fn ignore_file_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        if IGNORE_FILES.iter().any(|f| dir.join(f).exists()) {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
-    }
-    None
+    crate::files::ancestors_in_repo(start)
+        .find(|dir| IGNORE_FILES.iter().any(|f| dir.join(f).exists()))
+        .map(Path::to_path_buf)
 }
 
 /// Nearest directory at or above `start` that holds an actual ESLint config.
@@ -99,8 +94,7 @@ fn ignore_file_root(start: &Path) -> Option<PathBuf> {
 /// search must walk past them. A `package.json` counts only if it carries an
 /// `eslintConfig` block.
 fn config_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
+    for dir in crate::files::ancestors_in_repo(start) {
         let has_config = FLAT_CONFIGS.iter().any(|f| dir.join(f).exists())
             || dir.join(".eslintrc.json").exists()
             || dir.join(".eslintrc.js").exists()
@@ -111,7 +105,6 @@ fn config_root(start: &Path) -> Option<PathBuf> {
         if has_config {
             return Some(dir.to_path_buf());
         }
-        cur = dir.parent();
     }
     None
 }
@@ -340,6 +333,19 @@ fn string_value(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ESLint files above the repository root are not the repo's.
+    #[test]
+    fn eslint_files_above_the_repository_are_ignored() {
+        let outer = tempfile::TempDir::new().unwrap();
+        let rc = "{\"ignorePatterns\": [\"*.ts\"]}";
+        std::fs::write(outer.path().join(".eslintrc.json"), rc).unwrap();
+        std::fs::write(outer.path().join(".eslintignore"), "*.ts\n").unwrap();
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert!(load(&repo).is_none());
+        assert!(load_ignore_files(&repo).is_none());
+    }
 
     fn flat(source: &str) -> Vec<String> {
         let mut out = Vec::new();

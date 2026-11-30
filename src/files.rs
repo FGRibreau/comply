@@ -223,6 +223,18 @@ pub fn is_javascript_source(path: &Path) -> bool {
     JS_EXTENSIONS.contains(&ext) || ext == "jsx"
 }
 
+/// `start` and its ancestors, up to its repository's root.
+/// A config above that root is not the repo's.
+/// Outside any repository, every ancestor.
+pub(crate) fn ancestors_in_repo(start: &Path) -> impl Iterator<Item = &Path> {
+    let mut is_past_root = false;
+    start.ancestors().take_while(move |dir| {
+        let is_inside = !is_past_root;
+        is_past_root = dir.join(".git").exists();
+        is_inside
+    })
+}
+
 /// `mode` with each revision it names resolved to its commit.
 /// Every git call then reads that one commit.
 pub(crate) fn resolve_revisions(mode: ScanMode) -> Result<ScanMode> {
@@ -547,8 +559,12 @@ fn is_decision_file(path: &Path) -> bool {
         .parent()
         .is_some_and(|dir| dir.ends_with(".cargo") && CARGO_CONFIG_NAMES.contains(&name));
     DECISION_NAMES.contains(&name)
-        || DECISION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-        || DECLARATION_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || DECISION_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || DECLARATION_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
         || is_cargo_config
 }
 
@@ -983,7 +999,12 @@ mod tests {
         ] {
             assert!(is_decision_file(Path::new(path)), "{path}");
         }
-        for path in ["src/lib.rs", ".cargo/registry/x.toml", "config.toml", "web/a.ts"] {
+        for path in [
+            "src/lib.rs",
+            ".cargo/registry/x.toml",
+            "config.toml",
+            "web/a.ts",
+        ] {
             assert!(!is_decision_file(Path::new(path)), "{path}");
         }
     }

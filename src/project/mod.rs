@@ -8032,15 +8032,12 @@ fn debug_impl_base_type_name<'a>(target: tree_sitter::Node, source: &'a [u8]) ->
     }
 }
 
+/// The nearest directory at or above `start` that holds `target`.
+/// The walk stops at the repository root.
 pub(crate) fn walk_up_finding(start: &Path, target: &str) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        if dir.join(target).exists() {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
-    }
-    None
+    crate::files::ancestors_in_repo(start)
+        .find(|dir| dir.join(target).exists())
+        .map(Path::to_path_buf)
 }
 
 /// Names of the TypeScript/JavaScript compiler-config file, in precedence order.
@@ -8055,17 +8052,12 @@ const TS_JS_CONFIG_FILES: &[&str] = &["tsconfig.json", "jsconfig.json"];
 /// within that directory `tsconfig.json` takes precedence over `jsconfig.json`
 /// (mirroring editor/`tsc` resolution). Returns `None` when neither is found.
 fn walk_up_finding_ts_js_config(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        for name in TS_JS_CONFIG_FILES {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        cur = dir.parent();
-    }
-    None
+    crate::files::ancestors_in_repo(start).find_map(|dir| {
+        TS_JS_CONFIG_FILES
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
 }
 
 /// [`walk_up_finding`] memoized by the per-run `manifest_dir_cache`. The walk
@@ -8430,6 +8422,25 @@ pub(crate) fn load_with_files(files: &[(&str, &str)]) -> (tempfile::TempDir, Pro
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    // A walk up stops at the repository root.
+    // A manifest above it is not the repo's.
+    #[test]
+    fn a_walk_up_stops_at_the_repository_root() {
+        let outer = TempDir::new().unwrap();
+        for name in ["package.json", "tsconfig.json"] {
+            std::fs::write(outer.path().join(name), "{}").unwrap();
+        }
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let src = repo.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        assert_eq!(walk_up_finding(&src, "package.json"), None);
+        assert_eq!(walk_up_finding_ts_js_config(&src), None);
+        assert_eq!(walk_up_finding(&src, ".git"), Some(repo.clone()));
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        assert_eq!(walk_up_finding(&src, "package.json"), Some(repo));
+    }
 
     #[test]
     fn min_major_version_reads_lowest_token() {

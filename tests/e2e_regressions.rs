@@ -2348,6 +2348,30 @@ fn comply_staged(root: &std::path::Path) -> (Option<i32>, String, String) {
 
 const SELECT_STAR: &str = "SELECT * FROM users;\n";
 
+// A comply.toml above the repository root does not apply.
+// Anyone who can write there could mute a rule.
+#[test]
+fn a_config_above_the_repository_does_not_apply() {
+    let outer = TempDir::new().unwrap();
+    let muted = "[rules.sql-no-select-star]\ndisabled = true\n";
+    fs::write(outer.path().join("comply.toml"), muted).unwrap();
+    let root = outer.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(root.join("q.sql"), SELECT_STAR).unwrap();
+    git(&root, &["add", "-A"]);
+    // An absolute scope walks up from the files' directory.
+    let output = common::comply()
+        .current_dir(&root)
+        .arg(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
+}
+
 // The walk skips these directories.
 // A file staged there is still linted.
 #[test]

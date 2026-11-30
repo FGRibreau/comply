@@ -444,20 +444,12 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
     Ok(lang_config)
 }
 
-/// Walk up from `start` looking for `comply.toml`. Returns the absolute
-/// path to the file if one is found, or `None` if we hit the filesystem
-/// root without finding one.
+/// Walk up from `start` looking for `comply.toml`.
+/// The walk stops at the repository root.
 fn find_comply_toml(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
-    loop {
-        let candidate = cur.join(CONFIG_FILE_NAME);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
+    crate::files::ancestors_in_repo(start)
+        .map(|dir| dir.join(CONFIG_FILE_NAME))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Layer `user` on top of `base`. Per-rule overrides merge field-by-field:
@@ -555,6 +547,22 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    // A comply.toml above the repository root is not the repo's.
+    #[test]
+    fn a_config_above_the_repository_is_ignored() {
+        let outer = TempDir::new().unwrap();
+        let muted = "[rules.no-var]\ndisabled = true\n";
+        fs::write(outer.path().join(CONFIG_FILE_NAME), muted).unwrap();
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let cfg = Config::load_from(&repo.join("src")).unwrap();
+        assert_eq!(cfg.dir(), None);
+        fs::write(repo.join(CONFIG_FILE_NAME), "").unwrap();
+        let cfg = Config::load_from(&repo.join("src")).unwrap();
+        assert_eq!(cfg.dir(), Some(repo.as_path()));
+    }
 
     #[test]
     #[should_panic(expected = "[rules.\"no-clones\"] min_distinct_trigrams")]
