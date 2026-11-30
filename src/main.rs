@@ -905,8 +905,20 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     if cli.diff_only {
         let changed = changed_lines::changed_lines(&mode)?;
         paths_root = changed_lines::git_repo_root().unwrap_or(paths_root);
+        // `git show` lists paths from the root.
+        // `git diff --relative` lists them from the cwd.
+        let base = if matches!(mode, ScanMode::Commit(_)) {
+            paths_root.clone()
+        } else {
+            std::env::current_dir().unwrap_or_default()
+        };
+        let scope: Vec<std::path::PathBuf> = discovered
+            .iter()
+            .map(|file| changed_lines::normalise_path(&file.path, &paths_root, &base))
+            .collect();
+        changed_lines::refuse_unread(&mode, &scope, &changed)?;
         for diag in &mut after_suppressions {
-            let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root);
+            let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root, &base);
             diag.path = std::sync::Arc::from(normalised);
         }
         changed_lines::retain_in_diff(&mut after_suppressions, &changed);

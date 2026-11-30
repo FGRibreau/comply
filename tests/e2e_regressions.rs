@@ -2092,6 +2092,172 @@ fn a_name_git_quotes_keeps_its_findings_in_a_staged_diff() {
     }
 }
 
+/// `export const vN = N;` for N from 1 to `count`.
+fn numbered_lines(count: usize) -> String {
+    (1..=count)
+        .map(|n| format!("export const v{n} = {n};\n"))
+        .collect()
+}
+
+/// A repository whose index adds a nested ternary on `b/b.ts:6`.
+/// `b/a.ts` changes its first and last lines.
+/// `setup` runs before staging.
+/// Under `b/`, bare paths read like prefixed ones.
+fn staged_ternary_under(setup: impl Fn(&std::path::Path)) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let sub = root.join("b");
+    fs::create_dir(&sub).unwrap();
+    common::without_type_aware_rules(root);
+    common::without_type_aware_rules(&sub);
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(sub.join("a.ts"), numbered_lines(7)).unwrap();
+    fs::write(sub.join("b.ts"), numbered_lines(5)).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    setup(root);
+    let edges = numbered_lines(7)
+        .replace("v1 = 1;", "v1 = 10;")
+        .replace("v7 = 7;", "v7 = 70;");
+    fs::write(sub.join("a.ts"), edges).unwrap();
+    let ternary = "export const two = a ? b ? 1 : 2 : 3;\n";
+    fs::write(sub.join("b.ts"), format!("{}{ternary}", numbered_lines(5))).unwrap();
+    git(root, &["add", "b/a.ts", "b/b.ts"]);
+    dir
+}
+
+/// `comply --staged --diff-only` from `cwd` reports the staged ternary.
+fn gate_reports_the_staged_ternary(cwd: &std::path::Path, env: &[(&str, &str)]) {
+    let output = common::comply()
+        .current_dir(cwd)
+        .envs(env.iter().copied())
+        .args(["--staged", "--diff-only"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{env:?}: {stdout}{stderr}");
+    assert!(stdout.contains("b.ts:6:"), "{env:?}: {stdout}");
+    assert!(stdout.contains("no-nested-ternary"), "{env:?}: {stdout}");
+}
+
+// An external diff prints no hunk comply reads.
+#[test]
+fn diff_only_ignores_an_external_diff_from_the_environment() {
+    let dir = staged_ternary_under(|_| {});
+    gate_reports_the_staged_ternary(dir.path(), &[("GIT_EXTERNAL_DIFF", "true")]);
+}
+
+#[test]
+fn diff_only_ignores_an_external_diff_from_the_config() {
+    let dir = staged_ternary_under(|root| git(root, &["config", "diff.external", "true"]));
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+// Each prefix config renames the paths of the patch.
+#[test]
+fn diff_only_ignores_the_mnemonic_prefix_config() {
+    let dir = staged_ternary_under(|root| git(root, &["config", "diff.mnemonicPrefix", "true"]));
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+#[test]
+fn diff_only_ignores_the_noprefix_config() {
+    let dir = staged_ternary_under(|root| git(root, &["config", "diff.noprefix", "true"]));
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+// Git prints no hunk for a binary file.
+#[test]
+fn diff_only_reads_a_file_an_attribute_marks_undiffable() {
+    let dir = staged_ternary_under(|root| {
+        fs::write(root.join(".gitattributes"), "*.ts -diff\n").unwrap();
+    });
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+#[test]
+fn diff_only_reads_a_file_an_attribute_marks_binary() {
+    let dir = staged_ternary_under(|root| {
+        fs::write(root.join(".gitattributes"), "*.ts binary\n").unwrap();
+    });
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+// A text conversion diffs other lines than comply lints.
+#[test]
+fn diff_only_ignores_a_text_conversion() {
+    let dir = staged_ternary_under(|root| {
+        fs::write(root.join(".gitattributes"), "*.ts diff=blank\n").unwrap();
+        git(root, &["config", "diff.blank.textconv", "true"]);
+    });
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+// This variable overrides `--unified=0`.
+// Context lines then hid the header of the next file.
+#[test]
+fn diff_only_ignores_the_context_git_diff_opts_asks_for() {
+    let dir = staged_ternary_under(|_| {});
+    gate_reports_the_staged_ternary(dir.path(), &[("GIT_DIFF_OPTS", "--unified=3")]);
+}
+
+#[test]
+fn diff_only_ignores_the_inter_hunk_context_config() {
+    let dir = staged_ternary_under(|root| git(root, &["config", "diff.interHunkContext", "10"]));
+    gate_reports_the_staged_ternary(dir.path(), &[]);
+}
+
+// From a subdirectory, `--staged` lists cwd-relative paths.
+// The diff keys stay repo-relative.
+#[test]
+fn diff_only_from_a_subdirectory_keeps_the_staged_findings() {
+    let dir = staged_ternary_under(|_| {});
+    gate_reports_the_staged_ternary(&dir.path().join("b"), &[]);
+}
+
+// This config makes the patch paths cwd-relative.
+#[test]
+fn diff_only_from_a_subdirectory_ignores_the_relative_config() {
+    let dir = staged_ternary_under(|root| git(root, &["config", "diff.relative", "true"]));
+    gate_reports_the_staged_ternary(&dir.path().join("b"), &[]);
+}
+
+// A rename, a mode change, an empty file: no line.
+// Their old findings stay out, and nothing is refused.
+#[cfg(unix)]
+#[test]
+fn diff_only_passes_a_change_that_adds_no_line() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    common::without_type_aware_rules(root);
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let ternary = "export const two = a ? b ? 1 : 2 : 3;\n";
+    fs::write(root.join("moved.ts"), ternary).unwrap();
+    fs::write(root.join("mode.ts"), ternary).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    git(root, &["mv", "moved.ts", "renamed.ts"]);
+    fs::set_permissions(root.join("mode.ts"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("empty.ts"), "").unwrap();
+    git(root, &["add", "mode.ts", "empty.ts"]);
+
+    let output = common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("no-nested-ternary"), "{stdout}");
+}
+
 #[test]
 fn diff_only_survives_a_non_utf8_file_in_the_diff_issue_8502() {
     // `--staged --diff-only` is the pre-commit gate. A repository that commits

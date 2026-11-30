@@ -28,25 +28,100 @@ pub type ChangedLines = FxHashMap<PathBuf, BTreeSet<usize>>;
 /// the caller should have already rejected `--diff-only` at the CLI
 /// layer. Kept infallible here so callers don't need a separate branch.
 pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
-    let output = match mode {
-        ScanMode::All(_) => return Ok(FxHashMap::default()),
-        ScanMode::WorkingTree => run_git_diff(&["diff", "--unified=0", "--no-color"]),
-        ScanMode::Staged => run_git_diff(&["diff", "--cached", "--unified=0", "--no-color"]),
-        ScanMode::LastCommit => {
-            run_git_diff(&["diff", "--unified=0", "--no-color", "HEAD~1", "HEAD"])
+    let Some(mut cmd) = git_diff(mode, PATCH_FLAGS) else {
+        return Ok(FxHashMap::default());
+    };
+    Ok(parse_unified_diff(&run_git_diff(&mut cmd)?))
+}
+
+/// Flags of the patch `--diff-only` reads.
+/// They undo the config that reshapes hunks or their paths.
+const PATCH_FLAGS: &[&str] = &[
+    "--unified=0",
+    "--inter-hunk-context=0",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Git, set to diff the scope of `mode` with `flags`.
+/// No external diff, text conversion or attribute hides content.
+/// `None` for a scan with no diff.
+fn git_diff(mode: &ScanMode, flags: &[&str]) -> Option<Command> {
+    let (head, revs): (&[&str], Vec<&str>) = match mode {
+        ScanMode::All(_) => return None,
+        ScanMode::WorkingTree => (&["diff"], Vec::new()),
+        ScanMode::Staged => (&["diff", "--cached"], Vec::new()),
+        ScanMode::LastCommit => (&["diff"], vec!["HEAD~1", "HEAD"]),
+        ScanMode::Commit(sha) => (&["show", "--pretty=format:"], vec![sha.as_str()]),
+        ScanMode::Range(from, to) => (&["diff"], vec![from.as_str(), to.as_str()]),
+    };
+    let mut cmd = Command::new("git");
+    cmd.args(head)
+        .args(["--no-ext-diff", "--no-textconv", "--text", "--no-relative"])
+        .args(flags)
+        .args(revs);
+    // This variable overrides `--unified`.
+    cmd.env_remove("GIT_DIFF_OPTS")
+        .env_remove("GIT_EXTERNAL_DIFF");
+    Some(cmd)
+}
+
+/// Refuses each `scope` file the patch showed no lines of.
+/// A file passes when git counts no line it adds.
+/// Paths are relative to the repository root.
+pub fn refuse_unread(mode: &ScanMode, scope: &[PathBuf], changed: &ChangedLines) -> Result<()> {
+    let unread: Vec<&PathBuf> = scope
+        .iter()
+        .filter(|path| !changed.contains_key(*path))
+        .collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    let Some(mut cmd) = git_diff(mode, &["--numstat", "-z"]) else {
+        return Ok(());
+    };
+    let added = parse_numstat(&run_git_diff(&mut cmd)?);
+    let why = "git showed none of their changed lines to --diff-only, \
+               so comply cannot tell which findings are new";
+    let gaps: Vec<(PathBuf, String)> = hidden(unread, &added)
+        .map(|path| (path.clone(), why.to_owned()))
+        .collect();
+    crate::toolchain::refuse_unanalyzed(&gaps)
+}
+
+/// The `unread` files whose added lines the patch hid.
+/// A file git counts no added line for passes.
+fn hidden<'p>(
+    unread: Vec<&'p PathBuf>,
+    added: &FxHashMap<PathBuf, Option<usize>>,
+) -> impl Iterator<Item = &'p PathBuf> {
+    unread
+        .into_iter()
+        .filter(|path| added.get(*path) != Some(&Some(0)))
+}
+
+/// Lines each file adds, from `git diff --numstat -z`.
+/// `None` for a file git counts as binary.
+fn parse_numstat(listing: &[u8]) -> FxHashMap<PathBuf, Option<usize>> {
+    let mut out = FxHashMap::default();
+    let mut fields = listing.split(|&byte| byte == 0);
+    while let Some(entry) = fields.next() {
+        let mut columns = entry.splitn(3, |&byte| byte == b'\t');
+        let added = columns.next().unwrap_or_default();
+        // A rename names its source, then its destination.
+        let path = match columns.nth(1) {
+            Some([]) => fields.nth(1).unwrap_or_default(),
+            path => path.unwrap_or_default(),
+        };
+        if let Ok(path) = std::str::from_utf8(path)
+            && !path.is_empty()
+        {
+            let count = std::str::from_utf8(added).ok().and_then(|n| n.parse().ok());
+            out.insert(PathBuf::from(path), count);
         }
-        ScanMode::Commit(sha) => {
-            run_git_diff(&["show", "--unified=0", "--no-color", "--pretty=format:", sha])
-        }
-        ScanMode::Range(from, to) => run_git_diff(&[
-            "diff",
-            "--unified=0",
-            "--no-color",
-            from.as_str(),
-            to.as_str(),
-        ]),
-    }?;
-    Ok(parse_unified_diff(&output))
+    }
+    out
 }
 
 /// True if `diag` falls on a line that appears in the changed-lines set
@@ -79,11 +154,10 @@ pub fn git_repo_root() -> Option<PathBuf> {
 /// as decodable as the files themselves — a latin-1 CSV fixture in the
 /// range puts non-UTF-8 bytes in the output. Decoding happens later, per
 /// header line, so a file comply does not even lint cannot fail the run.
-fn run_git_diff(args: &[&str]) -> Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    cmd.args(args);
-    let out = crate::files::run_git(&mut cmd, "git for --diff-only")?;
+fn run_git_diff(cmd: &mut Command) -> Result<Vec<u8>> {
+    let out = crate::files::run_git(cmd, "git for --diff-only")?;
     if !out.status.success() {
+        let args: Vec<_> = cmd.get_args().collect();
         bail!(
             "git {args:?} failed (exit {}): {}",
             out.status.code().unwrap_or(-1),
@@ -103,8 +177,11 @@ fn run_git_diff(args: &[&str]) -> Result<Vec<u8>> {
 /// A `+++ /dev/null` line means the file was deleted — we drop it.
 ///
 /// Hunk headers are `@@ -X,Y +A,B @@` where `A` is the 1-based start
-/// line on the new side and `B` is the count (default 1 when omitted,
-/// 0 for pure-deletion hunks which we skip).
+/// line on the new side and `B` is the count (default 1 when omitted).
+/// Only the lines git prints with `+` count as changed.
+///
+/// Every `+++` file gets an entry, even one that adds nothing.
+/// `refuse_unread` tells a file git showed from one it hid.
 ///
 /// Works on bytes: everything between the header lines is file content
 /// git copied verbatim, and a file whose language comply does not lint
@@ -113,39 +190,97 @@ fn run_git_diff(args: &[&str]) -> Result<Vec<u8>> {
 fn parse_unified_diff(diff: &[u8]) -> ChangedLines {
     let mut out: ChangedLines = FxHashMap::default();
     let mut current: Option<PathBuf> = None;
-    // Content can read like a header. Skip it by count.
-    let mut body: usize = 0;
+    // Content can read like a header.
+    // So a hunk is read by count.
+    let mut hunk = Hunk::default();
 
     for line in diff.split(|&byte| byte == b'\n') {
-        if body > 0 {
-            if !line.starts_with(b"\\") {
-                body = body.saturating_sub(1);
+        match hunk.read(line) {
+            Step::Added(n) => {
+                if let Some(path) = current.as_ref() {
+                    out.entry(path.clone()).or_default().insert(n);
+                }
             }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(b"+++ ") {
-            current = parse_destination_path(rest);
-            continue;
-        }
-        let Some(hunk) = line.strip_prefix(b"@@ ") else {
-            continue;
-        };
-        body = hunk_body_len(hunk).unwrap_or_default();
-        let Some(path) = current.as_ref() else {
-            continue;
-        };
-        let Some((start, count)) = parse_hunk_header(hunk) else {
-            continue;
-        };
-        if count == 0 {
-            continue;
-        }
-        let entry = out.entry(path.clone()).or_default();
-        for n in start..start + count {
-            entry.insert(n);
+            Step::Kept => {}
+            Step::Left => hunk = read_header(line, &mut current, &mut out),
         }
     }
     out
+}
+
+/// Reads a `line` met outside any hunk.
+/// It may name a path or open a hunk.
+/// Returns the opened hunk, or a closed one.
+fn read_header(line: &[u8], current: &mut Option<PathBuf>, out: &mut ChangedLines) -> Hunk {
+    if let Some(rest) = line.strip_prefix(b"+++ ") {
+        *current = parse_destination_path(rest);
+        if let Some(path) = current.as_ref() {
+            out.entry(path.clone()).or_default();
+        }
+        return Hunk::default();
+    }
+    let Some(header) = line.strip_prefix(b"@@ ") else {
+        return Hunk::default();
+    };
+    parse_hunk_header(header).unwrap_or_else(|| {
+        // A hunk comply cannot read leaves its file unread.
+        if let Some(path) = current.take() {
+            out.remove(&path);
+        }
+        Hunk::default()
+    })
+}
+
+/// What is left to read of a hunk.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Hunk {
+    /// Lines still due on the old side.
+    old: usize,
+    /// Lines still due on the new side.
+    new: usize,
+    /// Number of the next new-side line.
+    next: usize,
+}
+
+/// What one hunk line was.
+enum Step {
+    /// A line git adds, by its new-side number.
+    Added(usize),
+    /// A removed line, a context line, or a no-newline note.
+    Kept,
+    /// Not a line of this hunk.
+    Left,
+}
+
+impl Hunk {
+    /// Reads `line` as the next line of the hunk.
+    /// A line that cannot belong to it closes the hunk.
+    fn read(&mut self, line: &[u8]) -> Step {
+        match line.first() {
+            Some(b'\\') => Step::Kept,
+            Some(b'+') if self.new > 0 => {
+                let added = self.next;
+                self.next = added.saturating_add(1);
+                self.new = self.new.saturating_sub(1);
+                Step::Added(added)
+            }
+            Some(b'-') if self.old > 0 => {
+                self.old = self.old.saturating_sub(1);
+                Step::Kept
+            }
+            // Config can print an empty context line bare.
+            Some(b' ') | None if self.old > 0 && self.new > 0 => {
+                self.next = self.next.saturating_add(1);
+                self.old = self.old.saturating_sub(1);
+                self.new = self.new.saturating_sub(1);
+                Step::Kept
+            }
+            _ => {
+                *self = Self::default();
+                Step::Left
+            }
+        }
+    }
 }
 
 /// Decode the destination path from a `+++ ` line — the bytes after the
@@ -215,38 +350,25 @@ fn unquote(quoted: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// How many content lines follow a hunk header.
-/// Both sides count, and a missing count is one.
-fn hunk_body_len(body: &[u8]) -> Option<usize> {
+/// The hunk a unified-diff header opens.
+/// Input follows `@@ `, as in `-12,3 +14,2 @@`.
+/// Only the ranges are decoded, not the snippet after.
+fn parse_hunk_header(body: &[u8]) -> Option<Hunk> {
     let close = body.windows(3).position(|window| window == b" @@")?;
     let ranges = std::str::from_utf8(body.get(..close)?).ok()?;
-    ranges
-        .split_whitespace()
-        .try_fold(0, |total: usize, range| {
-            let count = match range.split_once(',') {
-                Some((_, count)) => count.parse().ok()?,
-                None => 1,
-            };
-            Some(total.saturating_add(count))
-        })
+    let mut sides = ranges.split_whitespace();
+    let (_, old) = hunk_range(sides.next()?.strip_prefix('-')?)?;
+    let (next, new) = hunk_range(sides.next()?.strip_prefix('+')?)?;
+    sides.next().is_none().then_some(Hunk { old, new, next })
 }
 
-/// Extract `(start, count)` from a unified-diff hunk header body.
-/// Input is the bytes after `@@ `, e.g. `-12,3 +14,2 @@ fn foo`.
-///
-/// Only the range text ahead of the closing ` @@` is decoded. What
-/// follows is the context snippet git lifts straight out of the file,
-/// which carries the file's own encoding — reading it as UTF-8 would
-/// make an unlintable neighbour's bytes decide whether this hunk parses.
-fn parse_hunk_header(body: &[u8]) -> Option<(usize, usize)> {
-    let close = body.windows(3).position(|window| window == b" @@")?;
-    let ranges = std::str::from_utf8(&body[..close]).ok()?;
-    let plus = ranges.split_whitespace().find(|t| t.starts_with('+'))?;
-    let numbers = plus.strip_prefix('+')?;
-    let mut it = numbers.split(',');
-    let start = it.next()?.parse().ok()?;
-    let count = it.next().map_or(Some(1), |c| c.parse().ok())?;
-    Some((start, count))
+/// `(start, count)` of one side of a hunk, such as `14,2`.
+/// A missing count is one.
+fn hunk_range(range: &str) -> Option<(usize, usize)> {
+    match range.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((range.parse().ok()?, 1)),
+    }
 }
 
 /// Filter `diagnostics` in place, keeping only those that land on
@@ -257,12 +379,14 @@ pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines)
 
 /// Normalise a diagnostic's path to repo-relative form for lookup in
 /// the `ChangedLines` map. Git emits repo-relative paths; diagnostics
-/// may carry absolute paths (rules get a `&Path` that can be either).
-/// Strips the `repo_root` prefix when present; otherwise returns the
-/// path unchanged.
+/// may carry absolute paths (rules get a `&Path` that can be either), or
+/// paths relative to `base`, the directory git listed the scope from.
+/// Resolves the path against `base`, then strips `repo_root`.
+/// Otherwise returns the path unchanged.
 #[must_use]
-pub fn normalise_path(path: &Path, repo_root: &Path) -> PathBuf {
-    path.strip_prefix(repo_root)
+pub fn normalise_path(path: &Path, repo_root: &Path, base: &Path) -> PathBuf {
+    base.join(path)
+        .strip_prefix(repo_root)
         .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
 }
 
@@ -327,7 +451,60 @@ diff --git a/foo.rs b/foo.rs
 -removed
 ";
         let got = parse_unified_diff(diff.as_bytes());
-        assert!(!got.contains_key(&PathBuf::from("del.rs")));
+        assert_eq!(got.get(&PathBuf::from("del.rs")), Some(&BTreeSet::new()));
+    }
+
+    // Config or the environment can add context lines.
+    // Only `+` lines count, and the next file keeps its header.
+    #[test]
+    fn context_lines_are_neither_changed_nor_headers() {
+        let diff = b"+++ b/a.ts\n@@ -1,6 +1,6 @@\n x\n y\n-z\n+Z\n \n w\n v\n\
+                     +++ b/b.ts\n@@ -0,0 +4 @@\n+q\n";
+        let got = parse_unified_diff(diff);
+        let lines = |path: &str| {
+            got[&PathBuf::from(path)]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("a.ts"), [3], "{got:?}");
+        assert_eq!(lines("b.ts"), [4], "{got:?}");
+    }
+
+    // A hunk comply cannot read leaves its file unread.
+    #[test]
+    fn an_unreadable_hunk_header_drops_its_file() {
+        let diff =
+            b"+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n@@ -2 +x @@\n+z\n+++ b/b.ts\n@@ -0,0 +1 @@\n+q\n";
+        let got = parse_unified_diff(diff);
+        assert!(!got.contains_key(&PathBuf::from("a.ts")), "{got:?}");
+        assert!(got.contains_key(&PathBuf::from("b.ts")), "{got:?}");
+    }
+
+    // A rename names its destination after an empty path.
+    #[test]
+    fn numstat_reads_counts_renames_and_binaries() {
+        let listing = b"3\t1\ta.ts\x000\t0\t\x00old.ts\x00new.ts\x00-\t-\tlogo.ts\x00";
+        let got = parse_numstat(listing);
+        assert_eq!(got.get(&PathBuf::from("a.ts")), Some(&Some(3)));
+        assert_eq!(got.get(&PathBuf::from("new.ts")), Some(&Some(0)));
+        assert_eq!(got.get(&PathBuf::from("logo.ts")), Some(&None));
+        assert_eq!(got.len(), 3, "{got:?}");
+    }
+
+    // An unread file passes when git counts no added line.
+    #[test]
+    fn a_file_the_patch_hid_is_named() {
+        let paths: Vec<PathBuf> = ["added.ts", "chmod.ts", "binary.ts", "unlisted.ts"]
+            .map(PathBuf::from)
+            .into();
+        let added = FxHashMap::from_iter([
+            (paths[0].clone(), Some(3)),
+            (paths[1].clone(), Some(0)),
+            (paths[2].clone(), None),
+        ]);
+        let named: Vec<&PathBuf> = hidden(paths.iter().collect(), &added).collect();
+        assert_eq!(named, [&paths[0], &paths[2], &paths[3]]);
     }
 
     #[test]
@@ -560,13 +737,31 @@ diff --git a/x.rs b/x.rs
 
     #[test]
     fn normalise_path_strips_repo_root() {
-        let got = normalise_path(Path::new("/repo/src/f.rs"), Path::new("/repo"));
+        let got = normalise_path(
+            Path::new("/repo/src/f.rs"),
+            Path::new("/repo"),
+            Path::new("/repo"),
+        );
         assert_eq!(got, PathBuf::from("src/f.rs"));
     }
 
     #[test]
     fn normalise_path_leaves_unrelated_paths() {
-        let got = normalise_path(Path::new("src/f.rs"), Path::new("/repo"));
+        let got = normalise_path(
+            Path::new("src/f.rs"),
+            Path::new("/repo"),
+            Path::new("/else"),
+        );
+        assert_eq!(got, PathBuf::from("src/f.rs"));
+    }
+
+    #[test]
+    fn normalise_path_resolves_a_path_relative_to_a_subdirectory() {
+        let got = normalise_path(
+            Path::new("f.rs"),
+            Path::new("/repo"),
+            Path::new("/repo/src"),
+        );
         assert_eq!(got, PathBuf::from("src/f.rs"));
     }
 }
