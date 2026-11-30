@@ -1427,6 +1427,31 @@ fn lsp_reads_dirs_below_the_repo_in_any_workspace_folder() {
     assert_eq!(lsp, cli_on("", &siblings), "workspace folders: docs, lib");
 }
 
+#[test]
+fn lsp_reads_the_deps_tree_below_the_repo_like_the_cli() {
+    // A project beside the repo declares the dep.
+    // The LSP has no project root: the walk bounds it.
+    let dir = TempDir::new().unwrap();
+    let root = &dir.path().join("depot");
+    write_files(
+        dir.path(),
+        [
+            ("package.json", r#"{"name":"outer"}"#),
+            ("other/package.json", r#"{"name":"other","dependencies":{"left-pad":"1.0.0"}}"#),
+            ("depot/package.json", r#"{"name":"app"}"#),
+            ("depot/src/a.ts", "import pad from 'left-pad';\nexport const x = pad;\n"),
+        ]
+        .map(|(path, content)| (path.to_string(), content)),
+    );
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    let finding = "src/a.ts:1 no-implicit-deps";
+    let cli = findings_below_repo(root, root, ".");
+    assert!(cli.contains(finding), "{cli:#?}");
+    let lsp = lsp_findings(root, &["src/a.ts"], &[root.as_path()]);
+    assert!(lsp.contains(finding), "{lsp:#?}");
+}
+
 /// A one-crate workspace holding `files` (path, content).
 fn rust_crate(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
