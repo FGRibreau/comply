@@ -46,6 +46,7 @@ const TRAP_ROOT: &str = concat!(
 
 /// Asserts `run` reports the same findings under both roots.
 /// Dir-name checks must read the path below the scan root.
+///
 /// Each root gets its own project and file context.
 /// A temp-dir project is copied under each root.
 /// Its disk reads then still answer.

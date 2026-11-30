@@ -44,7 +44,7 @@ fn find_offenses(source: &str) -> Vec<usize> {
 
 impl TextCheck for Check {
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !looks_like_api_path(&ctx.match_path()) {
+        if !looks_like_api_path(ctx.match_path()) {
             return Vec::new();
         }
         if !ctx.source_contains(".passthrough(") {

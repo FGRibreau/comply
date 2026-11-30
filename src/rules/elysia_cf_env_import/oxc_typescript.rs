@@ -43,7 +43,7 @@ impl OxcCheck for Check {
         if !ctx.project.has_framework("elysia") {
             return;
         }
-        if !is_cloudflare_context(ctx.source, &ctx.match_path()) {
+        if !is_cloudflare_context(ctx.source, ctx.match_path()) {
             return;
         }
 

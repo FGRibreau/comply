@@ -234,7 +234,7 @@ impl OxcCheck for Check {
     ) {
         let AstKind::CallExpression(call) = node.kind() else { return };
 
-        if is_test_file(&ctx.match_path()) {
+        if is_test_file(ctx.match_path()) {
             return;
         }
 

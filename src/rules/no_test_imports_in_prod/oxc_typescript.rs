@@ -52,7 +52,7 @@ impl OxcCheck for Check {
         // `.spec.` benchmark classes in `*-perf-tests` packages are a framework
         // naming convention, not test suites — importing them from the perf
         // runner is legitimate.
-        if module.contains(".spec.") && in_perf_tests_package(&ctx.match_path()) {
+        if module.contains(".spec.") && in_perf_tests_package(ctx.match_path()) {
             return;
         }
         let (line, column) =

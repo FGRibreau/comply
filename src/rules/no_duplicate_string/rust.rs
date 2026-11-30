@@ -287,7 +287,7 @@ impl AstCheck for Check {
         // production code. Intentional string repetition there (e.g. a source
         // identifier threaded through a builder chain) is part of the demo and
         // need not be hoisted to a `const`, so skip them like test code.
-        if is_cargo_example_path(&ctx.match_path()) {
+        if is_cargo_example_path(ctx.match_path()) {
             return Vec::new();
         }
         super::collect_diagnostics(tree, ctx, RUST_STRING_KINDS)

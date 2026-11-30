@@ -84,7 +84,7 @@ impl OxcCheck for Check {
             .project
             .nearest_package_json(ctx.path)
             .is_some_and(|pkg| pkg.has_bin);
-        if super::allows_sync_node_api(&ctx.match_path(), ctx.source, in_cli_package) {
+        if super::allows_sync_node_api(ctx.match_path(), ctx.source, in_cli_package) {
             return;
         }
 

@@ -102,37 +102,37 @@ impl TextCheck for Check {
         // rustc/compiletest fixtures under `tests/ui/` or `tests/compile-fail/`
         // conventionally use kebab-case scenario names paired with sibling
         // `.stderr` output.
-        if crate::rules::path_utils::is_rust_ui_test_fixture(&ctx.match_path()) {
+        if crate::rules::path_utils::is_rust_ui_test_fixture(ctx.match_path()) {
             return Vec::new();
         }
         // trybuild proc-macro fixtures under `tests/<suite>/pass|fail/` are
         // compiled as standalone crates whose kebab-case filename is the
         // test-scenario identifier.
-        if crate::rules::path_utils::is_rust_trybuild_fixture(&ctx.match_path()) {
+        if crate::rules::path_utils::is_rust_trybuild_fixture(ctx.match_path()) {
             return Vec::new();
         }
         // Cargo example targets under `examples/` compile to `--example <stem>`
         // binaries, so kebab-case stems are the standard Rust convention.
-        if crate::rules::path_utils::is_cargo_example_path(&ctx.match_path()) {
+        if crate::rules::path_utils::is_cargo_example_path(ctx.match_path()) {
             return Vec::new();
         }
         // Cargo binary targets directly in `src/bin/` produce a `--bin <stem>`
         // executable whose name is the file stem, so kebab-case stems are the
         // standard Rust convention; nested modules under `src/bin/` are not.
-        if crate::rules::path_utils::is_cargo_bin_target_path(&ctx.match_path()) {
+        if crate::rules::path_utils::is_cargo_bin_target_path(ctx.match_path()) {
             return Vec::new();
         }
         // Cargo benchmark targets directly in `benches/` are auto-discovered with
         // `--bench <stem>`, where the stem is a freely-chosen target name that
         // conventionally uses kebab-case; nested modules under `benches/` are not.
-        if crate::rules::path_utils::is_cargo_bench_target_path(&ctx.match_path()) {
+        if crate::rules::path_utils::is_cargo_bench_target_path(ctx.match_path()) {
             return Vec::new();
         }
         // Cargo integration-test targets directly in `tests/` are auto-discovered
         // with `--test <stem>`, where the stem is a freely-chosen target name that
         // conventionally uses kebab-case; nested helper modules under `tests/`
         // (e.g. `tests/common/mod.rs`) are not.
-        if crate::rules::path_utils::is_cargo_integration_test_target_path(&ctx.match_path()) {
+        if crate::rules::path_utils::is_cargo_integration_test_target_path(ctx.match_path()) {
             return Vec::new();
         }
         // Cargo targets declared with an explicit `path = "..."` in the nearest

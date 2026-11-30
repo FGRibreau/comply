@@ -102,7 +102,7 @@ impl AstCheck for Check {
         }
         // Prelude modules exist to be glob-imported (`use crate::prelude::*`,
         // like `std::prelude`); wholesale re-export is their purpose.
-        if is_prelude_module(&ctx.match_path()) {
+        if is_prelude_module(ctx.match_path()) {
             return;
         }
         // Module-flattening: `mod foo; pub use foo::*;` re-exports a submodule

@@ -39,7 +39,7 @@ impl AstCheck for Check {
         state: Option<&mut dyn std::any::Any>,
         _diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !crate::rules::sql_helpers::is_migration_path(&ctx.match_path()) {
+        if !crate::rules::sql_helpers::is_migration_path(ctx.match_path()) {
             return;
         }
         let Ok(text) = node.utf8_text(ctx.source.as_bytes()) else {

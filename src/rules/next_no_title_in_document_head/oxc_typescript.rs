@@ -40,7 +40,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !file_is_document(&ctx.match_path()) {
+        if !file_is_document(ctx.match_path()) {
             return;
         }
         let AstKind::JSXElement(element) = node.kind() else {

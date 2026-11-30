@@ -2628,8 +2628,8 @@ impl OxcCheck for Check {
     ) -> Vec<Diagnostic> {
         let below_root = ctx.match_path();
         if ctx.file.path_segments.in_test_dir
-            || is_test_file(&below_root)
-            || is_type_compilation_test_path(&below_root)
+            || is_test_file(below_root)
+            || is_type_compilation_test_path(below_root)
             || is_dtslint_type_test(ctx.source)
         {
             return Vec::new();
@@ -2643,8 +2643,8 @@ impl OxcCheck for Check {
             return Vec::new();
         }
 
-        let run_by_path = is_test_setup_path(&below_root)
-            || is_benchmark_or_profile_script(&below_root)
+        let run_by_path = is_test_setup_path(below_root)
+            || is_benchmark_or_profile_script(below_root)
             || is_audio_worklet_module(ctx.path);
         let run_by_file = run_by_path
             || is_cli_entry(ctx.path, ctx.source)
@@ -2667,8 +2667,8 @@ impl OxcCheck for Check {
                 .project_root
                 .as_deref()
                 .is_some_and(|root| is_top_level_script_dir_path(ctx.path, root))
-            || is_config_file(&below_root)
-            || is_browser_asset_dir_path(&below_root)
+            || is_config_file(below_root)
+            || is_browser_asset_dir_path(below_root)
         {
             return Vec::new();
         }

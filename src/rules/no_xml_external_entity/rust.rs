@@ -57,7 +57,7 @@ crate::ast_check! { on ["call_expression"] => |node, source, ctx, diagnostics|
     if crate::rules::rust_helpers::is_test_code(node, source, ctx)
         || ctx.file.path_segments.in_test_dir
         || ctx.file.path_segments.in_fuzz_targets
-        || crate::rules::path_utils::is_fuzz_targets_path(&ctx.match_path())
+        || crate::rules::path_utils::is_fuzz_targets_path(ctx.match_path())
     {
         return;
     }

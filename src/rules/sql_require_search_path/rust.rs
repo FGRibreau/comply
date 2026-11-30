@@ -34,7 +34,7 @@ impl AstCheck for Check {
         state: Option<&mut dyn std::any::Any>,
         _diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !super::is_migration_path(&ctx.match_path()) {
+        if !super::is_migration_path(ctx.match_path()) {
             return;
         }
         let Ok(text) = node.utf8_text(ctx.source.as_bytes()) else {
@@ -64,7 +64,7 @@ impl AstCheck for Check {
         state: Option<Box<dyn std::any::Any>>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !super::is_migration_path(&ctx.match_path()) {
+        if !super::is_migration_path(ctx.match_path()) {
             return;
         }
         let Some(state) = state.and_then(|s| s.downcast::<State>().ok()) else {

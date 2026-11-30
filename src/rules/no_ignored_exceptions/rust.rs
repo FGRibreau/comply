@@ -244,7 +244,7 @@ crate::ast_check! { on ["let_declaration"] => |node, source, ctx, diagnostics|
 
     // Skip compile-fail test fixtures (`tests/.../fail/`): `let _ =` there
     // suppresses "unused result" warnings in the expected compiler output.
-    if is_compile_fail_fixture(&ctx.match_path()) {
+    if is_compile_fail_fixture(ctx.match_path()) {
         return;
     }
 

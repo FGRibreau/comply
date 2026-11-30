@@ -41,7 +41,7 @@ impl TextCheck for Check {
     }
 
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        if !is_settings_file(&ctx.match_path()) {
+        if !is_settings_file(ctx.match_path()) {
             return Vec::new();
         }
 

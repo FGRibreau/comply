@@ -62,7 +62,7 @@ impl AstCheck for Check {
         if has_ignore_attribute(node, source_bytes) {
             return;
         }
-        if is_compile_fail_fixture(&ctx.match_path()) {
+        if is_compile_fail_fixture(ctx.match_path()) {
             return;
         }
         let Some(body) = node.child_by_field_name("body") else {

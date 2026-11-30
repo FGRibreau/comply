@@ -68,8 +68,8 @@ impl OxcCheck for Check {
                 ctx.path,
                 ctx.project.match_root(),
             )
-            || crate::rules::path_utils::is_auto_mock_dir_path(&ctx.match_path())
-            || crate::rules::path_utils::is_test_infra_dir_path(&ctx.match_path())
+            || crate::rules::path_utils::is_auto_mock_dir_path(ctx.match_path())
+            || crate::rules::path_utils::is_test_infra_dir_path(ctx.match_path())
         {
             return;
         }
@@ -80,7 +80,7 @@ impl OxcCheck for Check {
         if ctx.file.path_segments.in_storybook {
             return;
         }
-        if crate::rules::path_utils::is_config_file(&ctx.match_path()) || is_config_variant_file(ctx.path) {
+        if crate::rules::path_utils::is_config_file(ctx.match_path()) || is_config_variant_file(ctx.path) {
             return;
         }
         // React Router v7 route-configuration tooling. A file that imports from
@@ -110,7 +110,7 @@ impl OxcCheck for Check {
                 &project_root,
                 ctx.project.match_root(),
             )
-            || crate::rules::path_utils::is_sample_dir_path(&ctx.match_path())
+            || crate::rules::path_utils::is_sample_dir_path(ctx.match_path())
             || crate::rules::path_utils::is_top_level_resources_dir_path(
                 ctx.path,
                 &project_root,
@@ -144,7 +144,7 @@ impl OxcCheck for Check {
         // ship in the published package (e.g. type-fest excludes them from its
         // `files` field), so importing a devDependency from them is correct
         // (issue #1299).
-        if is_dev_tooling_dir_path(&ctx.match_path()) {
+        if is_dev_tooling_dir_path(ctx.match_path()) {
             return;
         }
         // A directory housing a `package.json` `scripts` entry file (e.g.

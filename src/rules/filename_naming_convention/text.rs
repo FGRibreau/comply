@@ -396,10 +396,10 @@ impl TextCheck for Check {
         if stem.is_empty() {
             return Vec::new();
         }
-        if super::is_tanstack_pathless_route(&ctx.match_path(), file_name) {
+        if super::is_tanstack_pathless_route(ctx.match_path(), file_name) {
             return Vec::new();
         }
-        if super::is_file_based_route_segment(&ctx.match_path(), file_name) {
+        if super::is_file_based_route_segment(ctx.match_path(), file_name) {
             return Vec::new();
         }
         // Nitro's file-system server router maps a filename under `server/api/`,
@@ -408,10 +408,10 @@ impl TextCheck for Check {
         // → `/sitemap_index.xml`) — is dictated by the route path, not an author
         // naming choice. Renaming would change the URL, so no casing convention
         // applies to these files.
-        if super::is_nuxt_server_route_file(&ctx.match_path()) {
+        if super::is_nuxt_server_route_file(ctx.match_path()) {
             return Vec::new();
         }
-        if super::is_nextjs_numeric_error_page(&ctx.match_path(), stem) {
+        if super::is_nextjs_numeric_error_page(ctx.match_path(), stem) {
             return Vec::new();
         }
         if is_public_api_barrel_file(ctx.path) {
@@ -445,7 +445,7 @@ impl TextCheck for Check {
         // as usual, and both are gated on the test-scaffolding path because a
         // lowercase base + `_test` (or a stray `@`) is otherwise
         // indistinguishable from a production filename.
-        let is_test_scaffolding = crate::rules::path_utils::is_test_scaffolding_path(&ctx.match_path());
+        let is_test_scaffolding = crate::rules::path_utils::is_test_scaffolding_path(ctx.match_path());
         if is_test_scaffolding {
             convention_stem = strip_version_discriminator(strip_test_suffix(convention_stem));
         }
@@ -455,7 +455,7 @@ impl TextCheck for Check {
         if is_composable_name(convention_stem) {
             return Vec::new();
         }
-        let in_locale_dir = is_in_locale_dir(&ctx.match_path());
+        let in_locale_dir = is_in_locale_dir(ctx.match_path());
         if is_locale_tag(convention_stem, in_locale_dir) {
             return Vec::new();
         }

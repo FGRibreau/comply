@@ -54,7 +54,7 @@ impl OxcCheck for Check {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let AstKind::NewExpression(new_expr) = node.kind() else { return };
-        if !is_test_file(&ctx.match_path()) {
+        if !is_test_file(ctx.match_path()) {
             return;
         }
 

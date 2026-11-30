@@ -51,7 +51,7 @@ impl AstCheck for Check {
         state: Option<Box<dyn std::any::Any>>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !crate::rules::sql_helpers::is_migration_path(&ctx.match_path()) {
+        if !crate::rules::sql_helpers::is_migration_path(ctx.match_path()) {
             return;
         }
         let st = state.unwrap().downcast::<State>().unwrap();

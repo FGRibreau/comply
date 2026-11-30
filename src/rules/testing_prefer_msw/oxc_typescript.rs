@@ -109,7 +109,7 @@ impl OxcCheck for Check {
         let in_scope = crate::oxc_helpers::cached_file_bool(
             ctx.source,
             crate::oxc_helpers::SLOT_TESTING_MSW,
-            || is_test_file(&ctx.match_path()) && !is_fetch_wrapper_unit_test(semantic),
+            || is_test_file(ctx.match_path()) && !is_fetch_wrapper_unit_test(semantic),
         );
         if !in_scope {
             return;

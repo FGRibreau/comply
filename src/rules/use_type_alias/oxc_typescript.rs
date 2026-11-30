@@ -100,8 +100,8 @@ impl OxcCheck for Check {
             || path_str.contains(".spec.")
             || path_str.contains("__tests__")
             || path_str.contains("_test.")
-            || crate::rules::path_utils::is_type_test_file(&ctx.match_path())
-            || crate::rules::path_utils::is_type_compilation_test_path(&ctx.match_path())
+            || crate::rules::path_utils::is_type_test_file(ctx.match_path())
+            || crate::rules::path_utils::is_type_compilation_test_path(ctx.match_path())
         {
             return vec![];
         }

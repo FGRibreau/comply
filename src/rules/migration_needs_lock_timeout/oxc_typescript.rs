@@ -23,7 +23,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if !crate::rules::sql_helpers::is_migration_path(&ctx.match_path()) {
+        if !crate::rules::sql_helpers::is_migration_path(ctx.match_path()) {
             return Vec::new();
         }
 

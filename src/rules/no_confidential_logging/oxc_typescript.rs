@@ -90,7 +90,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if is_example_file(&ctx.match_path()) {
+        if is_example_file(ctx.match_path()) {
             return;
         }
 

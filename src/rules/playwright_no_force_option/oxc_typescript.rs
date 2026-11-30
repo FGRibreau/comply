@@ -45,7 +45,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !is_test_file(&ctx.match_path()) {
+        if !is_test_file(ctx.match_path()) {
             return;
         }
         if !crate::rules::playwright::is_playwright_context(ctx) {

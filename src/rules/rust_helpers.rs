@@ -3548,7 +3548,7 @@ pub fn crate_has_external_consumers(project: &ProjectCtx, path: &Path) -> bool {
 /// needs the `#[cfg(test)] mod …;` chain pairs the two behind its own cheap
 /// filter, as `no-timing-attack` does.
 pub fn is_test_code(node: Node, source: &[u8], ctx: &crate::rules::backend::CheckCtx) -> bool {
-    is_under_tests_dir(&ctx.match_path()) || is_in_test_context(node, source)
+    is_under_tests_dir(ctx.match_path()) || is_in_test_context(node, source)
 }
 
 /// True when `node` sits in code compiled into a Rust library target that some
@@ -3589,7 +3589,7 @@ pub fn is_library_code(node: Node, source: &[u8], ctx: &crate::rules::backend::C
         return false;
     }
     if crate::rules::path_utils::is_rust_build_script(ctx.path)
-        || is_binary_entry_point(&ctx.match_path())
+        || is_binary_entry_point(ctx.match_path())
     {
         return false;
     }

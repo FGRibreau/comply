@@ -22,7 +22,7 @@ impl OxcCheck for Check {
         if !ctx.project.has_framework("elysia") {
             return Vec::new();
         }
-        if !is_test_file(&ctx.match_path()) {
+        if !is_test_file(ctx.match_path()) {
             return Vec::new();
         }
 

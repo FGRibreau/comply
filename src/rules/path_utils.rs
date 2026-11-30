@@ -257,6 +257,7 @@ fn has_path_segment(path: &Path, names: &[&str]) -> bool {
 
 /// The part of `path` below the scan `root`.
 /// A path outside the root comes back unchanged.
+///
 /// An empty root is the working directory.
 /// Absolute paths also try the canonical root.
 /// Under an absolute root, relative paths start at the cwd.
@@ -3538,18 +3539,18 @@ mod aux_path_tests {
             let ctx = crate::rules::backend::CheckCtx::for_test_full(path, "", project, &file);
             let below = ctx.match_path();
             let verdicts = [
-                is_mock_or_fixture_dir_path(&below),
-                is_generated_path(&below),
-                is_auto_mock_dir_path(&below),
-                is_test_scaffolding_path(&below),
-                is_developer_script_path(&below),
-                is_sample_dir_path(&below),
-                is_cargo_example_path(&below),
-                is_codemod_fixture_file(&below),
-                is_browser_asset_dir_path(&below),
-                is_config_file(&below),
-                crate::rules::rust_helpers::is_under_tests_dir(&below),
-                crate::rules::sql_helpers::is_migration_path(&below),
+                is_mock_or_fixture_dir_path(below),
+                is_generated_path(below),
+                is_auto_mock_dir_path(below),
+                is_test_scaffolding_path(below),
+                is_developer_script_path(below),
+                is_sample_dir_path(below),
+                is_cargo_example_path(below),
+                is_codemod_fixture_file(below),
+                is_browser_asset_dir_path(below),
+                is_config_file(below),
+                crate::rules::rust_helpers::is_under_tests_dir(below),
+                crate::rules::sql_helpers::is_migration_path(below),
             ];
             (
                 file.path_segments,

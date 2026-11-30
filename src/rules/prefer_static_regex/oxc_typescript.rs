@@ -39,7 +39,7 @@ impl OxcCheck for Check {
         // are instantiated a single time, not on a hot path, so hoisting them
         // gains nothing while separating each regex from the loader rule it
         // documents.
-        if crate::rules::path_utils::is_config_file(&ctx.match_path()) {
+        if crate::rules::path_utils::is_config_file(ctx.match_path()) {
             return;
         }
 

@@ -32,7 +32,7 @@ impl OxcCheck for Check {
         if ctx.project.framework != Framework::NextJs {
             return;
         }
-        if !is_document_file(&ctx.match_path()) {
+        if !is_document_file(ctx.match_path()) {
             return;
         }
         let AstKind::ImportDeclaration(import) = node.kind() else { return };

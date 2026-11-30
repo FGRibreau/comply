@@ -79,7 +79,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        if !is_business_logic_path(&ctx.match_path()) {
+        if !is_business_logic_path(ctx.match_path()) {
             return;
         }
 

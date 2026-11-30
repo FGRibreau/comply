@@ -153,7 +153,7 @@ impl AstCheck for Check {
         // cargo-fuzz targets deliberately deserialize random/malformed bytes;
         // `deny_unknown_fields` would reject inputs before the fuzz target can
         // exercise the serde code paths.
-        if crate::rules::path_utils::is_fuzz_targets_path(&ctx.match_path()) {
+        if crate::rules::path_utils::is_fuzz_targets_path(ctx.match_path()) {
             return;
         }
 

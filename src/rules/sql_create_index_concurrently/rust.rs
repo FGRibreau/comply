@@ -10,7 +10,7 @@ pub struct Check;
 
 impl AstCheck for Check {
     fn check(&self, ctx: &CheckCtx, tree: &tree_sitter::Tree) -> Vec<Diagnostic> {
-        if !crate::rules::sql_helpers::is_migration_path(&ctx.match_path()) {
+        if !crate::rules::sql_helpers::is_migration_path(ctx.match_path()) {
             return vec![];
         }
         let source_bytes = ctx.source.as_bytes();

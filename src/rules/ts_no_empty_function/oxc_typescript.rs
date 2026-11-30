@@ -310,8 +310,8 @@ impl OxcCheck for Check {
         // implementation. Read `ctx.path` directly (the unit-test harness injects
         // an empty default FileCtx), mirroring the `is_test_file(&ctx.match_path())`
         // fallback below.
-        if crate::rules::path_utils::is_type_test_file(&ctx.match_path())
-            || crate::rules::path_utils::is_type_compilation_test_path(&ctx.match_path())
+        if crate::rules::path_utils::is_type_test_file(ctx.match_path())
+            || crate::rules::path_utils::is_type_compilation_test_path(ctx.match_path())
         {
             return;
         }
@@ -351,7 +351,7 @@ impl OxcCheck for Check {
         // only in test files. Dual-read: the unit-test harness injects an empty
         // default FileCtx, so `in_test_dir` is false in tests — fall back to the
         // local check, which also covers the `_test.` infix `in_test_dir` does not.
-        let in_test = ctx.file.path_segments.in_test_dir || is_test_file(&ctx.match_path());
+        let in_test = ctx.file.path_segments.in_test_dir || is_test_file(ctx.match_path());
         if in_test && is_placeholder_callback_position(semantic.nodes(), node.id()) {
             return;
         }

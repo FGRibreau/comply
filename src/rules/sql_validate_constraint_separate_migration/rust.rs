@@ -20,7 +20,7 @@ impl AstCheck for Check {
         _state: Option<&mut dyn std::any::Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !is_migration_path(&ctx.match_path()) {
+        if !is_migration_path(ctx.match_path()) {
             return;
         }
         let Ok(text) = node.utf8_text(ctx.source.as_bytes()) else {

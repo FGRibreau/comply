@@ -540,7 +540,7 @@ impl OxcCheck for Check {
         semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        if is_snapshot_file(&ctx.match_path()) {
+        if is_snapshot_file(ctx.match_path()) {
             return Vec::new();
         }
         // Syntax-highlighter test fixtures (e.g. bat's
@@ -548,7 +548,7 @@ impl OxcCheck for Check {
         // trees deliberately declare unused symbols to exercise the highlighter;
         // they are sample source, not functional code with consumers, so unused
         // declarations are by design, not dead code. (Closes #1315)
-        if crate::rules::path_utils::is_mock_or_fixture_dir_path(&ctx.match_path()) {
+        if crate::rules::path_utils::is_mock_or_fixture_dir_path(ctx.match_path()) {
             return Vec::new();
         }
         let scoping = semantic.scoping();

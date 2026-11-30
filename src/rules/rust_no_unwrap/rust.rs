@@ -213,7 +213,7 @@ impl AstCheck for Check {
             return;
         }
         // Skip example code — `.unwrap()` keeps examples concise.
-        if is_cargo_example_path(&ctx.match_path()) {
+        if is_cargo_example_path(ctx.match_path()) {
             return;
         }
         // Skip code the compiler executes — a `const fn` body, a `const`/`static`
