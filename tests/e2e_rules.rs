@@ -259,10 +259,10 @@ const SEMANTIC_CASES: &[SemanticCase] = &[
         findings: 1,
     },
     SemanticCase {
-        name: "explicit any annotation",
+        name: "unnarrowed JSON.parse",
         rule: "no-inferred-any",
         file: "src/value.ts",
-        source: "export const value: any = 1;\n",
+        source: "export const value = JSON.parse('1');\n",
         findings: 1,
     },
     SemanticCase {
