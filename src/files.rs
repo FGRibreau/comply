@@ -223,6 +223,35 @@ pub fn is_javascript_source(path: &Path) -> bool {
     JS_EXTENSIONS.contains(&ext) || ext == "jsx"
 }
 
+/// `mode` with each revision it names resolved to its commit.
+/// Every git call then reads that one commit.
+pub(crate) fn resolve_revisions(mode: ScanMode) -> Result<ScanMode> {
+    Ok(match mode {
+        ScanMode::Commit(rev) => ScanMode::Commit(commit_of(&rev)?),
+        ScanMode::Range(from, to) => ScanMode::Range(commit_of(&from)?, commit_of(&to)?),
+        unnamed => unnamed,
+    })
+}
+
+/// The full sha of the commit `rev` names.
+/// A leading dash stays part of the revision.
+/// A tree, a blob or an unknown name is refused.
+fn commit_of(rev: &str) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"));
+    let output = run_git(&mut cmd, "git rev-parse --verify")?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || sha.is_empty() {
+        let what = format!(
+            "{} names no commit in this repository, so comply judged nothing",
+            crate::output::one_line(rev)
+        );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    }
+    Ok(sha)
+}
+
 /// Discover files to lint based on the resolved scan mode.
 #[must_use = "discovered files must be linted or the scan was wasted"]
 pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {

@@ -844,7 +844,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let mut timings = Timings::default();
     let t_total = Instant::now();
 
-    let mode = cli.scan_mode();
+    let mode = files::resolve_revisions(cli.scan_mode())?;
     let t_discovery = Instant::now();
     let discovered = files::discover(&mode)?;
     timings.discovery = t_discovery.elapsed();

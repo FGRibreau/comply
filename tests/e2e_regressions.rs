@@ -2601,6 +2601,89 @@ fn a_committed_file_the_worktree_changed_is_refused() {
     }
 }
 
+/// `q.sql` and a file `x`, committed after `a.txt`.
+/// Branch `x` names that second commit too.
+fn repo_with_a_branch_named_like_a_file() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(root.join("q.sql"), SELECT_STAR).unwrap();
+    fs::write(root.join("x"), "x\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "query"]);
+    git(root, &["branch", "x"]);
+    dir
+}
+
+// A revision is never read as an option.
+// One that names no commit is refused.
+#[test]
+fn a_revision_that_names_no_commit_is_refused() {
+    let dir = repo_with_a_branch_named_like_a_file();
+    let root = dir.path();
+    let planted = root.join("planted");
+    let option = format!("--output={}", planted.display());
+    let cases = [
+        vec![format!("--commit={option}")],
+        vec!["--commit".to_owned(), "HEAD^{tree}".to_owned()],
+        vec!["--commit".to_owned(), "HEAD:q.sql".to_owned()],
+        vec![
+            "--range".to_owned(),
+            "HEAD~1".to_owned(),
+            "HEAD:".to_owned(),
+        ],
+    ];
+    for args in cases {
+        for scope in [&[][..], &["--diff-only"][..]] {
+            let output = common::comply()
+                .current_dir(root)
+                .args(&args)
+                .args(scope)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !planted.exists(),
+                "{args:?}: git wrote {}",
+                planted.display()
+            );
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stdout}{stderr}");
+            assert!(stderr.contains("names no commit"), "{args:?}: {stderr}");
+        }
+    }
+}
+
+// A branch named like a file still names the branch.
+// Each git call gets the commit, not the name.
+#[test]
+fn a_branch_named_like_a_file_is_judged() {
+    let dir = repo_with_a_branch_named_like_a_file();
+    let root = dir.path();
+    for args in [&["--commit", "x"][..], &["--range", "HEAD~1", "x"][..]] {
+        for scope in [&[][..], &["--diff-only"][..]] {
+            let output = common::comply()
+                .current_dir(root)
+                .args(args)
+                .args(scope)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
+            assert!(
+                stdout.contains("[sql-no-select-star]"),
+                "{args:?}: {stdout}"
+            );
+        }
+    }
+}
+
 #[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     // A TypeScript project with a tsconfig.json but no typescript-go API package
