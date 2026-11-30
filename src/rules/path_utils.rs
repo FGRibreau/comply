@@ -3411,7 +3411,9 @@ mod aux_path_tests {
     }
 
     // Every form of one file gives one string.
-    // A second pass keeps that string.
+    // A rootless second pass keeps it.
+    // A matched path names no file on disk.
+    // Under cwd `/src`, root `.` would strip `/src/x.ts`.
     #[test]
     fn path_for_matching_is_idempotent_and_root_relative() {
         let root = Path::new("/w/app/depot");
@@ -3425,17 +3427,12 @@ mod aux_path_tests {
         ] {
             let once = path_for_matching(Path::new(path), Some(root));
             assert_eq!(once, want, "{path}");
-            assert_eq!(path_for_matching(Path::new(&once), Some(root)), once);
+            assert_eq!(path_for_matching(Path::new(&once), None), once);
         }
         for rel in generated_relative_paths() {
             for (path, root) in spellings(&rel) {
                 let once = path_for_matching(&path, Some(&root));
                 assert_eq!(path_for_matching(Path::new(&once), None), once, "{once}");
-                assert_eq!(
-                    path_for_matching(Path::new(&once), Some(&root)),
-                    once,
-                    "{once}"
-                );
             }
         }
     }
