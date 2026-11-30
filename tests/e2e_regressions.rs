@@ -4631,6 +4631,30 @@ fn rustflags_from_the_environment_hide_no_finding() {
     }
 }
 
+// The clippy.toml cache needs an absolute home.
+// A relative one would write into the judged repo.
+#[test]
+fn a_clippy_cache_without_an_absolute_home_is_refused() {
+    for cache in [Some("cache"), None] {
+        let dir = rust_crate(&[("src/lib.rs", LEN_ZERO)]);
+        let mut cmd = common::comply();
+        cmd.current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .env_remove("HOME")
+            .env_remove("XDG_CACHE_HOME");
+        if let Some(cache) = cache {
+            cmd.env("XDG_CACHE_HOME", cache);
+        }
+        let output = cmd.arg(".").output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let planted = dir.path().join("cache");
+        assert!(!planted.exists(), "{cache:?}: wrote {}", planted.display());
+        assert_eq!(output.status.code(), Some(2), "{cache:?}: {stdout}{stderr}");
+        assert!(stderr.contains("no private cache"), "{cache:?}: {stderr}");
+    }
+}
+
 // A level in the repository's rustflags is refused by name.
 #[test]
 fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {

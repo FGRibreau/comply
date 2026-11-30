@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use super::all_args::{ArgKind, CLIPPY_THRESHOLD_LINTS, ClippyArg};
 use crate::config::Config;
@@ -276,35 +277,83 @@ pub fn materialize(config: &Config, root: &Path, files: &[&SourceFile]) -> Resul
     let (body, copied) = render_clippy_toml(config, root, files)?;
     let mut hasher = rustc_hash::FxHasher::default();
     body.hash(&mut hasher);
-    let dir = user_cache_dir()
-        .join("comply/clippy-conf")
-        .join(format!("{:016x}", hasher.finish()));
+    let cache = user_cache_dir()?.join("comply/clippy-conf");
+    let dir = cache.join(format!("{:016x}", hasher.finish()));
     let path = dir.join("clippy.toml");
-    if path.is_file() {
-        return Ok(ClippyConf { dir, copied });
+    // A file whose text differs is written again.
+    let is_current = std::fs::read(&path).is_ok_and(|text| text == body.as_bytes());
+    if !is_current {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create {} for clippy.toml", dir.display()))?;
+        // Write, then rename.
+        // A parallel run never reads a half-written file.
+        let draft =
+            tempfile::NamedTempFile::new_in(&dir).context("failed to create clippy.toml")?;
+        std::fs::write(draft.path(), body).context("failed to write clippy.toml")?;
+        draft
+            .persist(&path)
+            .with_context(|| format!("failed to move clippy.toml into {}", dir.display()))?;
     }
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create {} for clippy.toml", dir.display()))?;
-    // Write then rename: two comply runs in parallel worktrees never read a
-    // half-written file.
-    let tmp = tempfile::NamedTempFile::new_in(&dir).context("failed to create clippy.toml")?;
-    std::fs::write(tmp.path(), body).context("failed to write clippy.toml")?;
-    tmp.persist(&path)
-        .with_context(|| format!("failed to move clippy.toml into {}", dir.display()))?;
+    stamp_used(&dir)?;
+    purge_unused(&cache);
     Ok(ClippyConf { dir, copied })
 }
 
-/// A per-user cache, not the temp dir: macOS purges `$TMPDIR` after a few idle
-/// days (one full re-lint each time), and a shared `/tmp` path is predictable
-/// to other users.
-fn user_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-        return dir.into();
+/// How long a config no run uses stays cached.
+const CONF_KEPT_UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// The most cached configs one run looks at.
+const CONF_DIRS_LISTED: usize = 256;
+
+/// Marks `dir` used now, so no purge removes it.
+/// Its clippy.toml keeps its mtime.
+fn stamp_used(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)
+        .and_then(|handle| handle.set_modified(SystemTime::now()))
+        .with_context(|| format!("failed to mark {} as used", dir.display()))
+}
+
+/// Removes the configs in `cache` no run used lately.
+/// A config still in use is stamped, so it stays.
+/// A failed removal is retried on the next run.
+fn purge_unused(cache: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten().take(CONF_DIRS_LISTED) {
+        let is_unused = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|used| used.elapsed().ok())
+            .is_some_and(|idle| idle > CONF_KEPT_UNUSED);
+        if is_unused && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            std::fs::remove_dir_all(entry.path()).ok();
+        }
     }
-    match std::env::var_os("HOME") {
-        Some(home) if cfg!(target_os = "macos") => Path::new(&home).join("Library/Caches"),
-        Some(home) => Path::new(&home).join(".cache"),
-        None => std::env::temp_dir(),
+}
+
+/// A per-user cache, not the temp dir.
+/// macOS purges `$TMPDIR` after a few idle days.
+/// A shared `/tmp` path is predictable to other users.
+/// A relative path is refused.
+fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    if let Some(dir) = absolute("XDG_CACHE_HOME") {
+        return Ok(dir);
+    }
+    match absolute("HOME") {
+        Some(home) if cfg!(target_os = "macos") => Ok(home.join("Library/Caches")),
+        Some(home) => Ok(home.join(".cache")),
+        None => Err(ToolchainError::Unusable {
+            what: "neither XDG_CACHE_HOME nor HOME is an absolute path, so comply has no \
+                   private cache for the clippy.toml it writes. Set HOME"
+                .to_owned(),
+        }),
     }
 }
 
@@ -595,5 +644,38 @@ mod tests {
                 .unwrap()
                 .contains("1.71")
         );
+    }
+
+    // A cached file someone changed is written again.
+    #[test]
+    fn a_changed_cached_clippy_toml_is_rewritten() {
+        let cfg = config_with("[clippy]\nmsrv = \"1.43.1\"\n");
+        let dir = materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap().dir;
+        let path = dir.join("clippy.toml");
+        let rendered = fs::read_to_string(&path).unwrap();
+        fs::write(&path, "too-many-lines-threshold = 1\n").unwrap();
+        materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
+    }
+
+    // A config no run used for a month is purged.
+    // A reused one is stamped, so it stays.
+    #[test]
+    fn an_unused_cached_config_is_purged() {
+        let age = std::time::Duration::from_secs(40 * 24 * 3600);
+        let month_ago = std::time::SystemTime::now().checked_sub(age).unwrap();
+        let cfg = config_with("[clippy]\nmsrv = \"1.43.2\"\n");
+        let used = materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap().dir;
+        let unused = used.with_file_name(format!("unused-{}", std::process::id()));
+        for dir in [&used, &unused] {
+            fs::create_dir_all(dir).unwrap();
+            fs::File::open(dir)
+                .unwrap()
+                .set_modified(month_ago)
+                .unwrap();
+        }
+        materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap();
+        assert!(used.join("clippy.toml").is_file());
+        assert!(!unused.exists(), "{}", unused.display());
     }
 }
