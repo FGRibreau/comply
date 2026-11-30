@@ -29,7 +29,7 @@ impl OxcCheck for Check {
         // Mail) don't support CSS logical properties, so `ps-`/`pe-` would break
         // the layout. The dir check only fires when react-email is detected, so a
         // same-named directory in a non-email project stays flaggable.
-        if is_in_framework_entry_dir(ctx.path, ctx.project) {
+        if is_in_framework_entry_dir(ctx.path, ctx.match_path(), ctx.project) {
             return;
         }
         let AstKind::JSXAttribute(attr) = node.kind() else {

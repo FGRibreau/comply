@@ -27,7 +27,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if is_config_or_migration_file(ctx.path, ctx.project.match_root()) {
+        if is_config_or_migration_file(ctx.match_path()) {
             return;
         }
         match node.kind() {

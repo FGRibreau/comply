@@ -133,17 +133,8 @@ impl TextCheck for Check {
 /// deliberate: the query string belongs to whichever component the router
 /// resolves the URL to, and the layout is the only evidence available here.
 fn is_route_component(ctx: &CheckCtx) -> bool {
-    let in_repo = ctx.match_path();
-    // A package above the repo prefixes no path below it.
-    let package = ctx.project.nearest_package_json_dir(ctx.path).map(|dir| {
-        crate::rules::path_utils::path_for_matching(&dir, ctx.project.match_root())
-    });
-    let relative = package
-        .as_deref()
-        .and_then(|dir| in_repo.strip_prefix(dir).ok())
-        .unwrap_or(in_repo);
     let mut is_under_route_root = false;
-    for segment in relative.components() {
+    for segment in ctx.below_package().components() {
         let Some(name) = segment.as_os_str().to_str() else {
             continue;
         };

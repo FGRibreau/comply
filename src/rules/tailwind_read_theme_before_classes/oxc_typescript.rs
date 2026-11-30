@@ -109,10 +109,7 @@ impl OxcCheck for Check {
         };
 
         // shadcn/ui primitives use arbitrary values by design.
-        let path_str = crate::rules::path_utils::path_for_matching(
-            ctx.path,
-            ctx.project.match_root(),
-        );
+        let path_str = ctx.match_path().to_string_lossy();
         if path_str.contains("/components/ui/") || path_str.contains("/lib/ui/") {
             return;
         }

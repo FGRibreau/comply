@@ -81,11 +81,7 @@ impl OxcCheck for Check {
         if ctx.file.in_benchmark_dir() {
             return;
         }
-        let path_str = crate::rules::path_utils::path_for_matching(
-            ctx.path,
-            ctx.project.match_root(),
-        );
-        if path_str.contains("/examples/") {
+        if ctx.match_path().to_string_lossy().contains("/examples/") {
             return;
         }
 

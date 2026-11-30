@@ -659,17 +659,11 @@ pub fn is_top_level_script_dir_path(path: &Path, project_root: &Path) -> bool {
 /// never ships in the published package, so importing a devDependency from it is
 /// correct. Anchoring on the project root is deliberate: a nested
 /// `src/resources/` is runtime application code, and its dependency imports stay
-/// checked. Dir names count below `scan_root` only.
-pub fn is_top_level_resources_dir_path(
-    path: &Path,
-    project_root: &Path,
-    scan_root: Option<&Path>,
-) -> bool {
-    let in_repo = PathBuf::from(path_for_matching(path, scan_root));
-    // A package above the root prefixes no path below it.
-    let package = path_for_matching(project_root, scan_root);
-    let below = in_repo.strip_prefix(&package).unwrap_or(&in_repo);
-    below
+/// checked. `below_package` comes from [`CheckCtx::below_package`].
+///
+/// [`CheckCtx::below_package`]: crate::rules::backend::CheckCtx::below_package
+pub fn is_top_level_resources_dir_path(below_package: &Path) -> bool {
+    below_package
         .components()
         .find(|c| matches!(c, Component::Normal(_)))
         .is_some_and(|first| first.as_os_str() == "resources")
@@ -1541,8 +1535,9 @@ pub fn is_framework_specific_entry_point(path: &Path, project: &ProjectCtx) -> b
 /// via its nearest `package.json`, so a file-system-routed directory (Next.js
 /// `/app/`, Remix `routes/`) is recognized even when the framework dependency
 /// lives only in a nested sub-package, invisible to root-anchored detection.
-pub fn is_in_framework_entry_dir(path: &Path, project: &ProjectCtx) -> bool {
-    let path_str = path_for_matching(path, project.match_root());
+/// `match_path` is `path` below the repo root, written `/a/b`.
+pub fn is_in_framework_entry_dir(path: &Path, match_path: &Path, project: &ProjectCtx) -> bool {
+    let path_str = match_path.to_string_lossy();
     if project
         .framework_entry_dirs()
         .any(|dir| path_str.contains(dir))
@@ -1829,12 +1824,13 @@ fn is_nuxt_framework_entry(path: &Path, project: &ProjectCtx) -> bool {
 /// True when `path` matches an entry point declared by any detected
 /// framework. This covers file-based routers, generated route trees, and
 /// framework-owned files whose exports/import reachability is implicit.
-pub fn is_framework_entry_point(path: &Path, project: &ProjectCtx) -> bool {
+/// `match_path` is `path` below the repo root, written `/a/b`.
+pub fn is_framework_entry_point(path: &Path, match_path: &Path, project: &ProjectCtx) -> bool {
     if is_nuxt_framework_entry(path, project) {
         return true;
     }
 
-    let path_str = path_for_matching(path, project.match_root());
+    let path_str = match_path.to_string_lossy();
     if project
         .framework_entry_dirs()
         .any(|dir| path_str.contains(dir))
@@ -2171,53 +2167,22 @@ mod aux_path_tests {
     }
 
     #[test]
-    fn top_level_resources_dir_reads_below_the_scan_root() {
-        // Above the repo, a package's `resources/` is no repo dir.
-        let repo = Path::new("/w/resources/depot");
-        let stray = Path::new("/w");
-        assert!(!is_top_level_resources_dir_path(
-            &repo.join("src/x.ts"),
-            stray,
-            Some(repo)
-        ));
-        assert!(is_top_level_resources_dir_path(
-            &repo.join("resources/x.ts"),
-            stray,
-            Some(repo)
-        ));
-        assert!(is_top_level_resources_dir_path(
-            &repo.join("resources/x.ts"),
-            repo,
-            Some(repo)
-        ));
-    }
-
-    #[test]
     fn top_level_resources_dir_is_root_anchored() {
         // Issue #2399: a top-level `resources/` directory holds build tooling.
-        let root = PathBuf::from("/repo");
-        assert!(is_top_level_resources_dir_path(
-            &root.join("resources/build-npm.ts"),
-            &root,
-            None
-        ));
-        assert!(is_top_level_resources_dir_path(
-            &root.join("resources/benchmark/worker-timing.js"),
-            &root,
-            None
-        ));
+        assert!(is_top_level_resources_dir_path(Path::new(
+            "resources/build-npm.ts"
+        )));
+        assert!(is_top_level_resources_dir_path(Path::new(
+            "/resources/benchmark/worker-timing.js"
+        )));
         // Anchored at the root only: a nested `src/resources/` is runtime code.
-        assert!(!is_top_level_resources_dir_path(
-            &root.join("src/resources/loader.ts"),
-            &root,
-            None
-        ));
+        assert!(!is_top_level_resources_dir_path(Path::new(
+            "src/resources/loader.ts"
+        )));
         // A segment merely containing "resources" must not match.
-        assert!(!is_top_level_resources_dir_path(
-            &root.join("resourcesLoader/x.ts"),
-            &root,
-            None
-        ));
+        assert!(!is_top_level_resources_dir_path(Path::new(
+            "resourcesLoader/x.ts"
+        )));
     }
 
     #[test]
@@ -3387,37 +3352,33 @@ mod aux_path_tests {
         assert!(!is_typescript_language_file(&PathBuf::from("noext")));
     }
 
+    /// Both entry checks, fed the path a rule passes.
+    fn entry_verdicts(path: &Path, project: &ProjectCtx) -> (bool, bool) {
+        let below = PathBuf::from(path_for_matching(path, project.match_root()));
+        (
+            is_framework_entry_point(path, &below, project),
+            is_in_framework_entry_dir(path, &below, project),
+        )
+    }
+
     // `--staged` lists root entry dirs without a leading `./`.
     #[test]
     fn framework_entry_dirs_match_at_the_path_root() {
         let nextjs = ProjectCtx::for_test_with_framework("nextjs");
-        assert!(is_framework_entry_point(
-            &PathBuf::from("app/page.tsx"),
-            &nextjs
-        ));
-        assert!(is_in_framework_entry_dir(
-            &PathBuf::from("pages/index.tsx"),
-            &nextjs
-        ));
+        assert!(entry_verdicts(Path::new("app/page.tsx"), &nextjs).0);
+        assert!(entry_verdicts(Path::new("pages/index.tsx"), &nextjs).1);
         let shadcn = ProjectCtx::for_test_with_framework("shadcn");
-        assert!(is_in_framework_entry_dir(
-            &PathBuf::from("components/ui/button.tsx"),
-            &shadcn
-        ));
+        assert!(entry_verdicts(Path::new("components/ui/button.tsx"), &shadcn).1);
     }
 
     // A partial `app` match stays an ordinary module.
     #[test]
     fn framework_entry_dirs_still_need_whole_segments() {
         let nextjs = ProjectCtx::for_test_with_framework("nextjs");
-        assert!(!is_framework_entry_point(
-            &PathBuf::from("webapp/page.tsx"),
-            &nextjs
-        ));
-        assert!(!is_in_framework_entry_dir(
-            &PathBuf::from("webapp/page.tsx"),
-            &nextjs
-        ));
+        assert_eq!(
+            entry_verdicts(Path::new("webapp/page.tsx"), &nextjs),
+            (false, false)
+        );
     }
 
     // Every form of one file gives one string.
@@ -3518,11 +3479,7 @@ mod aux_path_tests {
     fn assert_entry_predicates_ignore_the_root(framework: &str) {
         let projects = projects_per_root(framework);
         assert_same_verdict_for_any_spelling(|path, root| {
-            let project = project_for(&projects, root);
-            (
-                is_framework_entry_point(path, project),
-                is_in_framework_entry_dir(path, project),
-            )
+            entry_verdicts(path, project_for(&projects, root))
         });
     }
 
@@ -3549,37 +3506,16 @@ mod aux_path_tests {
         assert_entry_predicates_ignore_the_root("nuxt");
     }
 
-    // Rules and `FileCtx` hand dir-name checks the below-root path.
+    // `FileCtx` reads dir names below the root.
     // The trap roots name fixtures/, mocks/, generated/ and vendor/.
     #[test]
     fn segment_predicates_ignore_the_spelling_and_the_root() {
-        use crate::rules::file_ctx::{FileCtx, is_generated_path};
+        use crate::rules::file_ctx::FileCtx;
         let projects = projects_per_root("nuxt");
         assert_same_verdict_for_any_spelling(|path, root| {
             let project = project_for(&projects, root);
             let file = FileCtx::build(path, "", crate::files::Language::TypeScript, project);
-            let ctx = crate::rules::backend::CheckCtx::for_test_full(path, "", project, &file);
-            let below = ctx.match_path();
-            let verdicts = [
-                is_mock_or_fixture_dir_path(below),
-                is_generated_path(below),
-                is_auto_mock_dir_path(below),
-                is_test_scaffolding_path(below),
-                is_developer_script_path(below),
-                is_sample_dir_path(below),
-                is_cargo_example_path(below),
-                is_codemod_fixture_file(below),
-                is_browser_asset_dir_path(below),
-                is_config_file(below),
-                crate::rules::rust_helpers::is_under_tests_dir(below),
-                crate::rules::sql_helpers::is_migration_path(below),
-            ];
-            (
-                file.path_segments,
-                file.is_generated,
-                file.is_migration,
-                verdicts,
-            )
+            (file.path_segments, file.is_generated, file.is_migration)
         });
     }
 }

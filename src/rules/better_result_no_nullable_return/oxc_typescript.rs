@@ -11,8 +11,9 @@ fn imports_better_result(source: &str) -> bool {
     crate::oxc_helpers::source_contains(source, "better-result") || crate::oxc_helpers::source_contains(source, "@better-result")
 }
 
-fn is_helper_path(path: &std::path::Path, root: Option<&std::path::Path>) -> bool {
-    let s = crate::rules::path_utils::path_for_matching(path, root);
+/// `match_path` is the file below the repo root, written `/a/b`.
+fn is_helper_path(match_path: &std::path::Path) -> bool {
+    let s = match_path.to_string_lossy();
     s.contains("/lib/") || s.contains("/utils/") || s.contains("/helpers/")
 }
 
@@ -107,7 +108,7 @@ impl OxcCheck for Check {
             // Exempt helper paths (lib/, utils/, helpers/) and helper function names
             // (to*, from*, map*, transform*) — these are building-block composers,
             // not route handlers with observable HTTP responses.
-            if is_helper_path(ctx.path, ctx.project.match_root()) {
+            if is_helper_path(ctx.match_path()) {
                 continue;
             }
             let func_name: Option<&str> = match node.kind() {
@@ -378,21 +379,25 @@ export async function loadUser(id: string): Promise<User | null> {
         assert_eq!(crate::rules::test_helpers::run_rule(&Check, src, "t.ts").len(), 1);
     }
 
+    const LOAD_USER: &str = r#"
+import { Result } from 'better-result';
+export async function loadUser(id: string): Promise<User | null> {
+  const x = await db.find(id);
+  return x ?? null;
+}
+"#;
+
     // `--staged` lists a root `lib/` file without `./`.
     #[test]
     fn root_lib_dir_is_a_helper_path() {
-        assert!(is_helper_path(std::path::Path::new("lib/find.ts"), None));
+        let found = crate::rules::test_helpers::run_rule(&Check, LOAD_USER, "lib/find.ts");
+        assert!(found.is_empty(), "{found:?}");
     }
 
     // A partial `lib` match stays a handler path.
     #[test]
     fn dir_near_a_lib_substring_is_not_a_helper_path() {
-        assert!(!is_helper_path(std::path::Path::new("mylib/find.ts"), None));
-    }
-
-    // Neither scan mode nor clone location changes the verdict.
-    #[test]
-    fn helper_paths_ignore_the_spelling_and_the_root() {
-        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_helper_path);
+        let found = crate::rules::test_helpers::run_rule(&Check, LOAD_USER, "mylib/find.ts");
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 }

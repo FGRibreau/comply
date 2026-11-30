@@ -7,11 +7,10 @@ use rustc_hash::FxHashSet;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::Language;
 use crate::project::{ImportIndex, ProjectCtx};
-use crate::rules::backend::{CheckCtx, TextCheck};
+use crate::rules::backend::{CheckCtx, TextCheck, match_path_of};
 use crate::rules::path_utils::{
     is_auto_mock_dir_path, is_config_file, is_framework_entry_point, is_sample_dir_path,
-    is_storybook_config_dir, is_storybook_story, is_top_level_script_dir_path, path_for_matching,
-    relative_to_root,
+    is_storybook_config_dir, is_storybook_story, is_top_level_script_dir_path,
 };
 use std::path::Path;
 
@@ -76,14 +75,14 @@ impl TextCheck for Check {
             if is_entry_point(path, ctx.project, canon_root.as_deref(), &canon_workspace_roots) {
                 continue;
             }
-            let rel = relative_to_root(path, ctx.project.match_root());
+            let matched = match_path_of(path, ctx.project);
             if is_declaration_file(path)
                 || is_markdown_doc_file(path)
-                || is_config_file(&rel)
-                || is_test_file(&rel)
-                || is_auto_mock_dir_path(&rel)
-                || is_in_ui_library(&rel)
-                || is_in_fixture_dir(&rel)
+                || is_config_file(&matched)
+                || is_test_file(&matched)
+                || is_auto_mock_dir_path(&matched)
+                || is_in_ui_library(&matched)
+                || is_in_fixture_dir(&matched)
                 || is_jest_config_variant(path, &jest_base_config_dirs)
             {
                 continue;
@@ -113,10 +112,10 @@ fn detect_entry_points<'a>(
     index
         .indexed_paths()
         .filter(|p| {
-            let rel = relative_to_root(p, project.match_root());
+            let matched = match_path_of(p, project);
             is_entry_point(p, project, canon_root, canon_workspace_roots)
-                || is_test_file(&rel)
-                || is_typeorm_glob_loaded_file(p, &rel)
+                || is_test_file(&matched)
+                || is_typeorm_glob_loaded_file(p, &matched)
                 || is_gecko_dynamic_loaded_file(p, &gecko_loaded_module_names)
                 || project.entrypoints_contains(p)
                 // The allocation-free fast path for a target that names an
@@ -317,7 +316,7 @@ fn is_entry_point(
 ) -> bool {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     // Directory checks see only the part below the repo root.
-    let rel = relative_to_root(path, project.match_root());
+    let matched = match_path_of(path, project);
 
     if is_rust_entry_point(path) {
         return true;
@@ -327,11 +326,11 @@ fn is_entry_point(
         return true;
     }
 
-    if is_config_file(&rel) {
+    if is_config_file(&matched) {
         return true;
     }
 
-    if is_framework_entry_point(path, project) {
+    if is_framework_entry_point(path, &matched, project) {
         return true;
     }
 
@@ -347,7 +346,7 @@ fn is_entry_point(
     // are Storybook's tool-config entry points: the builder loads them by
     // convention at startup, never via `import`, so the import-graph BFS cannot
     // reach them, yet they are real entry points, not dead code.
-    if is_storybook_config_dir(&rel) {
+    if is_storybook_config_dir(&matched) {
         return true;
     }
 
@@ -361,7 +360,7 @@ fn is_entry_point(
         return true;
     }
 
-    if is_standalone_sample_script(&rel, stem) {
+    if is_standalone_sample_script(&matched, stem) {
         return true;
     }
 
@@ -371,7 +370,7 @@ fn is_entry_point(
     // so they are leaf entry points, not dead code. This covers nested
     // `packages/<pkg>/examples/` dirs that the top-level-only
     // `is_top_level_script_dir_path` check misses.
-    if is_sample_dir_path(&rel) {
+    if is_sample_dir_path(&matched) {
         return true;
     }
 
@@ -483,11 +482,11 @@ fn is_markdown_doc_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("md")
 }
 
-/// `path` is relative to the root: its parents never match.
-fn is_test_file(path: &Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let path_str = path_for_matching(path, None);
+/// `match_path` is the file below the repo root, written `/a/b`.
+fn is_test_file(match_path: &Path) -> bool {
+    let name = match_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = match_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let path_str = match_path.to_string_lossy();
     name.contains(".test.")
         || name.contains(".spec.")
         || name.contains(".setup.")
@@ -511,13 +510,13 @@ fn is_test_file(path: &Path) -> bool {
         || path_str.contains("/test-util/")
 }
 
-fn is_in_ui_library(path: &Path) -> bool {
-    let path_str = path_for_matching(path, None);
+fn is_in_ui_library(match_path: &Path) -> bool {
+    let path_str = match_path.to_string_lossy();
     path_str.contains("/components/ui/") || path_str.contains("/lib/ui/")
 }
 
-fn is_in_fixture_dir(path: &Path) -> bool {
-    let path_str = path_for_matching(path, None);
+fn is_in_fixture_dir(match_path: &Path) -> bool {
+    let path_str = match_path.to_string_lossy();
     path_str.contains("__testfixtures__")
         || path_str.contains("__fixtures__")
         || path_str.contains("/fixtures/")
@@ -562,23 +561,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
-
-    // The check passes only the path below the root.
-    // So a clone under `test/` or `components/ui/` keeps its verdicts.
-    #[test]
-    fn dir_exemptions_ignore_the_spelling_and_the_root() {
-        crate::rules::path_utils::assert_same_verdict_for_any_spelling(|path, root| {
-            let rel = relative_to_root(path, root);
-            (
-                is_test_file(&rel),
-                is_auto_mock_dir_path(&rel),
-                is_in_ui_library(&rel),
-                is_in_fixture_dir(&rel),
-                is_sample_dir_path(&rel),
-                is_storybook_config_dir(&rel),
-            )
-        });
-    }
 
     fn run_on_project(files: &[(&str, &str)]) -> (TempDir, Vec<Diagnostic>) {
         let dir = TempDir::new().unwrap();

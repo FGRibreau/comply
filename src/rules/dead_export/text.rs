@@ -191,11 +191,12 @@ use std::path::Path;
 const RULE_ID: &str = "dead-export";
 
 /// Path segments that mark a directory as a reusable UI component library.
-/// Matched against `path_for_matching`, so a root `components/ui/` counts.
+/// Matched against the match path, so a root `components/ui/` counts.
 const UI_LIBRARY_DIRS: &[&str] = &["/components/ui/", "/lib/ui/", "/src/components/ui/"];
 
-fn is_in_ui_library(path: &Path, root: Option<&Path>) -> bool {
-    let normalised = crate::rules::path_utils::path_for_matching(path, root);
+/// `match_path` is the file below the repo root, written `/a/b`.
+fn is_in_ui_library(match_path: &Path) -> bool {
+    let normalised = match_path.to_string_lossy();
     UI_LIBRARY_DIRS.iter().any(|seg| normalised.contains(seg))
 }
 
@@ -620,7 +621,7 @@ impl TextCheck for Check {
         if is_config_file(ctx.match_path()) {
             return Vec::new();
         }
-        if is_in_ui_library(ctx.path, ctx.project.match_root()) {
+        if is_in_ui_library(ctx.match_path()) {
             return Vec::new();
         }
         if is_generated(ctx.source) {
@@ -783,7 +784,9 @@ impl TextCheck for Check {
         // Framework entry DIR match — bail out only when no user entrypoints are
         // configured (backward-compat). When entrypoints are set the user wants
         // backend-dir files checked; only the specific file/suffix matches above protect them.
-        if ctx.project.entrypoint_globs.is_empty() && is_in_framework_entry_dir(&canon, ctx.project) {
+        if ctx.project.entrypoint_globs.is_empty()
+            && is_in_framework_entry_dir(&canon, below_root, ctx.project)
+        {
             return Vec::new();
         }
         let exports = index.get_exports(&canon);
@@ -5502,22 +5505,16 @@ mod tests {
         assert!(diags[0].message.contains("`useTable`"), "{diags:?}");
     }
 
-    // `--staged` lists a root `components/ui/` file without `./`.
+    // A root `components/ui/` dir is a UI library.
     #[test]
     fn root_ui_library_dirs_are_ui_libraries() {
-        assert!(is_in_ui_library(Path::new("components/ui/button.tsx"), None));
-        assert!(is_in_ui_library(Path::new("lib/ui/card.tsx"), None));
+        assert!(is_in_ui_library(Path::new("/components/ui/button.tsx")));
+        assert!(is_in_ui_library(Path::new("/lib/ui/card.tsx")));
     }
 
     // A partial `components` match stays application code.
     #[test]
     fn dir_near_a_ui_library_substring_is_not_one() {
-        assert!(!is_in_ui_library(Path::new("mycomponents/ui/button.tsx"), None));
-    }
-
-    // Neither scan mode nor clone location changes the verdict.
-    #[test]
-    fn ui_libraries_ignore_the_spelling_and_the_root() {
-        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_in_ui_library);
+        assert!(!is_in_ui_library(Path::new("/mycomponents/ui/button.tsx")));
     }
 }

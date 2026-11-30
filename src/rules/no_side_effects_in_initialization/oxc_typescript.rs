@@ -1553,11 +1553,15 @@ fn is_commander_subcommand_chain(call: &oxc_ast::ast::CallExpression) -> bool {
 /// [`is_tanstack_only_bootstrap_entry`] and re-exempted here only at the
 /// conventional `app/` location. Without `ssr` here, a legitimate `app/ssr.tsx`
 /// would be suppressed but never re-exempted, so it would wrongly be flagged.
-fn is_tanstack_start_entry(path: &std::path::Path, project: &crate::project::ProjectCtx) -> bool {
+/// `match_path` is the file below the repo root, written `/a/b`.
+fn is_tanstack_start_entry(
+    match_path: &std::path::Path,
+    project: &crate::project::ProjectCtx,
+) -> bool {
     if !project.has_framework("tanstack-router") {
         return false;
     }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = match_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let stem = if let Some(s) = name.strip_suffix(".tsx") {
         s
     } else if let Some(s) = name.strip_suffix(".ts") {
@@ -1568,7 +1572,7 @@ fn is_tanstack_start_entry(path: &std::path::Path, project: &crate::project::Pro
     if !matches!(stem, "client" | "router" | "server" | "ssr") {
         return false;
     }
-    let s = crate::rules::path_utils::path_for_matching(path, project.match_root());
+    let s = match_path.to_string_lossy();
     s.contains("/app/client.") || s.contains("/app/router.")
         || s.contains("/app/server.") || s.contains("/app/ssr.")
 }
@@ -2657,19 +2661,28 @@ impl OxcCheck for Check {
             return Vec::new();
         }
 
-        if (is_framework_entry_point(ctx.path, ctx.project)
-            && !is_tanstack_only_bootstrap_entry(ctx.path, ctx.project))
-            || is_tanstack_start_entry(ctx.path, ctx.project)
-            || is_application_root_entry(ctx.path, ctx.project, program)
-            || ctx.project.is_script_entry_file(ctx.path)
-            || ctx
-                .project
+        let framework_entry = || {
+            is_framework_entry_point(ctx.path, below_root, ctx.project)
+                && !is_tanstack_only_bootstrap_entry(ctx.path, ctx.project)
+        };
+        let run_by_framework = || {
+            framework_entry()
+                || is_tanstack_start_entry(below_root, ctx.project)
+                || is_application_root_entry(ctx.path, ctx.project, program)
+        };
+        let in_script_dir = || {
+            ctx.project
                 .project_root
                 .as_deref()
                 .is_some_and(|root| is_top_level_script_dir_path(ctx.path, root))
-            || is_config_file(below_root)
-            || is_browser_asset_dir_path(below_root)
-        {
+        };
+        let run_by_tooling = || {
+            ctx.project.is_script_entry_file(ctx.path)
+                || in_script_dir()
+                || is_config_file(below_root)
+                || is_browser_asset_dir_path(below_root)
+        };
+        if run_by_framework() || run_by_tooling() {
             return Vec::new();
         }
 

@@ -86,6 +86,14 @@ pub struct CheckCtx<'a> {
     pub lang: Language,
     /// `path` below the repo root, built once in [`CheckCtx::new`].
     match_path: PathBuf,
+    /// `match_path` below the nearest package, built on first use.
+    below_package: std::sync::OnceLock<PathBuf>,
+}
+
+/// `path` below the project's match root, written `/a/b`.
+/// Rules map another file's path here, never by hand.
+pub(crate) fn match_path_of(path: &Path, project: &ProjectCtx) -> PathBuf {
+    crate::rules::path_utils::path_for_matching(path, project.match_root()).into()
 }
 
 impl<'a> CheckCtx<'a> {
@@ -99,8 +107,6 @@ impl<'a> CheckCtx<'a> {
         file: &'a FileCtx,
         lang: Language,
     ) -> Self {
-        let match_path =
-            crate::rules::path_utils::path_for_matching(path, project.match_root()).into();
         Self {
             path,
             path_arc: Arc::from(path),
@@ -109,7 +115,8 @@ impl<'a> CheckCtx<'a> {
             project,
             file,
             lang,
-            match_path,
+            match_path: match_path_of(path, project),
+            below_package: std::sync::OnceLock::new(),
         }
     }
 
@@ -126,6 +133,23 @@ impl<'a> CheckCtx<'a> {
     /// The repo's own parent dirs then never match.
     pub fn match_path(&self) -> &Path {
         &self.match_path
+    }
+
+    /// `match_path` below the file's nearest package.
+    /// All of it when that package sits above the root.
+    pub fn below_package(&self) -> &Path {
+        self.below_package.get_or_init(|| {
+            let in_repo = self.match_path();
+            let package = self
+                .project
+                .nearest_package_json_dir(self.path)
+                .map(|dir| match_path_of(&dir, self.project));
+            package
+                .as_deref()
+                .and_then(|dir| in_repo.strip_prefix(dir).ok())
+                .unwrap_or(in_repo)
+                .to_path_buf()
+        })
     }
 
     /// `path` below the scan root, for root-anchored globs.
@@ -392,6 +416,77 @@ mod backend_tests {
             AsRef::<Path>::as_ref(&second),
         );
         assert!(std::ptr::eq(first, second), "built again on each call");
+    }
+
+    // A package above the root prefixes no path below it.
+    #[test]
+    fn below_package_reads_below_the_root() {
+        let machine = tempfile::TempDir::new().expect("temp dir");
+        let repo = machine.path().join("resources/depot");
+        std::fs::create_dir_all(repo.join("pkg")).expect("package dir");
+        let manifest = r#"{"name":"m","dependencies":{"a":"1"}}"#;
+        std::fs::write(machine.path().join("resources/package.json"), manifest).expect("stray");
+        std::fs::write(repo.join("pkg/package.json"), manifest).expect("package");
+        let mut project = ProjectCtx::empty();
+        project.project_root = Some(repo.clone());
+        for (file, below) in [
+            ("src/x.ts", "/src/x.ts"),
+            ("resources/x.ts", "/resources/x.ts"),
+            ("pkg/resources/x.ts", "resources/x.ts"),
+        ] {
+            let path = repo.join(file);
+            let ctx = CheckCtx::for_test_with_project(&path, "", &project);
+            assert_eq!(ctx.below_package(), Path::new(below), "{file}");
+        }
+    }
+
+    // Rules read `ctx.match_path()`: only this file maps a path.
+    #[test]
+    fn only_the_backend_maps_paths() {
+        let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
+        let mut offenders = Vec::new();
+        for entry in ignore::Walk::new(&rules).filter_map(Result::ok) {
+            let file = entry.path();
+            if file == rules.join("backend.rs") || file.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(file).expect("rule source");
+            for line in mapping_lines(&source) {
+                offenders.push(format!("{}:{line}", file.display()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "map with `match_path_of`; mark a test-only file `#![cfg(test)]`: {offenders:?}"
+        );
+    }
+
+    /// Lines calling `path_for_matching` outside `cfg(test)` code.
+    fn mapping_lines(source: &str) -> Vec<usize> {
+        const NAME: &str = "path_for_matching";
+        let call = format!("{NAME}(");
+        if !source.contains(&call) {
+            return Vec::new();
+        }
+        let tree = crate::project::parse_rust_source(source).expect("rule source parses");
+        source
+            .match_indices(&call)
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                let end = at.saturating_add(NAME.len());
+                let Some(node) = tree.root_node().descendant_for_byte_range(at, end) else {
+                    return false;
+                };
+                let defined = source[..at].ends_with("fn ");
+                let in_tests = crate::rules::rust_helpers::cfg_gates_compilation(
+                    node,
+                    source.as_bytes(),
+                    "test",
+                );
+                node.kind() == "identifier" && !defined && !in_tests
+            })
+            .map(|at| source[..at].matches('\n').count().saturating_add(1))
+            .collect()
     }
 
     struct DefaultAst;

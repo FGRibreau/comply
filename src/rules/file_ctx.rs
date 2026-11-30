@@ -147,8 +147,8 @@ impl FileCtx {
 
     pub fn build(path: &Path, source: &str, language: Language, project: &ProjectCtx) -> Self {
         let directives = scan_directives(source);
-        let rel = crate::rules::path_utils::relative_to_root(path, project.match_root());
-        let mut path_segments = scan_path(&rel);
+        let matched = crate::rules::backend::match_path_of(path, project);
+        let mut path_segments = scan_path(&matched);
         // `scan_path` is pure path manipulation, and a `story/` segment on its
         // own means nothing: telling a story catalog from a `story/` domain
         // directory needs the files sitting next to this one.
@@ -158,8 +158,8 @@ impl FileCtx {
             classify_rsc(project.framework, directives, &path_segments, path, project);
         let is_generated = is_generated_content(source)
             || is_generated_filename(path)
-            || is_in_generated_dir(&rel)
-            || crate::rules::path_utils::is_build_artifact_path(&rel);
+            || is_in_generated_dir(&matched)
+            || crate::rules::path_utils::is_build_artifact_path(&matched);
         let is_minified = scan_minified(path, source);
         let is_migration = path_segments.in_migration_dir || implements_migration_interface(source);
         FileCtx {
@@ -688,10 +688,10 @@ fn has_test_internal_dir(normalized: &str) -> bool {
 }
 
 /// Directory and name markers of `path`.
-/// `path` is relative to the scan root.
-/// `lower` starts with `/`, so `contains("/dir/")` also matches the first segment.
+/// `path` is the file below the repo root, written `/a/b`.
+/// So `contains("/dir/")` also matches the first segment.
 pub(crate) fn scan_path(path: &Path) -> PathSegments {
-    let lower = crate::rules::path_utils::path_for_matching(path, None);
+    let lower = path.to_string_lossy();
     PathSegments {
         in_app_router: lower.contains("/app/"),
         in_pages_router: lower.contains("/pages/"),
@@ -801,6 +801,12 @@ fn _keep_once_lock_in_scope() -> OnceLock<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// `scan_path` of `path` mapped the way `FileCtx::build` maps it.
+    fn segments(path: &Path) -> PathSegments {
+        let matched = crate::rules::path_utils::path_for_matching(path, None);
+        scan_path(Path::new(&matched))
+    }
 
     #[test]
     fn scans_use_client_directive() {
@@ -929,7 +935,7 @@ mod tests {
 
     #[test]
     fn path_app_router() {
-        let seg = scan_path(&PathBuf::from("/proj/app/page.tsx"));
+        let seg = segments(&PathBuf::from("/proj/app/page.tsx"));
         assert!(seg.in_app_router);
         assert!(!seg.in_pages_router);
     }
@@ -937,15 +943,15 @@ mod tests {
     // `--staged` lists root directories without a leading `./`.
     #[test]
     fn path_root_fixture_and_mock_dirs_are_test_dirs() {
-        assert!(scan_path(&PathBuf::from("fixtures/data.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("__mocks__/fs.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("fixtures/data.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("__mocks__/fs.ts")).in_test_dir);
     }
 
     // A partial `fixtures` match stays production code.
     #[test]
     fn path_near_a_fixture_dir_substring_is_not_a_test_dir() {
-        assert!(!scan_path(&PathBuf::from("myfixtures/data.ts")).in_test_dir);
-        assert!(!scan_path(&PathBuf::from("src/__mocks__x/fs.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("myfixtures/data.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/__mocks__x/fs.ts")).in_test_dir);
     }
 
     // Neither scan mode nor clone location changes the path markers.
@@ -960,155 +966,153 @@ mod tests {
 
     #[test]
     fn path_test_markers() {
-        assert!(scan_path(&PathBuf::from("src/foo.test.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/foo.spec.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("__tests__/foo.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/foo.test.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/foo.spec.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("__tests__/foo.ts")).in_test_dir);
         // e2e directory + `.e2e.` marker + `_test.` infix conventions.
-        assert!(scan_path(&PathBuf::from("e2e/foo.spec.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/e2e/login.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/foo.e2e.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/foo_test.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("e2e/foo.spec.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/e2e/login.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/foo.e2e.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/foo_test.ts")).in_test_dir);
         // Vitest `.unit.` convention used by Qwik and others (issue #2233). The
         // leading dot is required, so a regular `business-unit.ts` module is not
         // matched.
-        assert!(scan_path(&PathBuf::from("src/style/scoped-stylesheet.unit.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/render/render-ssr.unit.tsx")).in_test_dir);
-        assert!(!scan_path(&PathBuf::from("src/models/business-unit.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/style/scoped-stylesheet.unit.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/render/render-ssr.unit.tsx")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/models/business-unit.ts")).in_test_dir);
         // Jasmine/Angular underscore-spec convention (issue #1737).
-        assert!(scan_path(&PathBuf::from("packages/schematics/recorder_spec.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("packages/schematics/recorder_spec.ts")).in_test_dir);
         // node-tap `tap/` test root (issue #5118): no `.test.`/`.spec.` infix.
-        assert!(scan_path(&PathBuf::from("tap/modulus_length.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("packages/oauth/tap/keys.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("tap/modulus_length.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("packages/oauth/tap/keys.ts")).in_test_dir);
         // A production module merely named `tap` is not a test root.
-        assert!(!scan_path(&PathBuf::from("src/tap.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/tap.ts")).in_test_dir);
         // Test-helper infrastructure directories (issue #481).
-        assert!(scan_path(&PathBuf::from("src/api/test-helpers/als-proxy.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/test-helper/db.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("test-helpers/setup.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/api/test-helpers/als-proxy.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/test-helper/db.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("test-helpers/setup.ts")).in_test_dir);
         // Visual-regression test directory convention (issue #1866).
-        assert!(scan_path(&PathBuf::from("test-vr/charts.tsx")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("packages/recharts/test-vr/area.tsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("test-vr/charts.tsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("packages/recharts/test-vr/area.tsx")).in_test_dir);
         // tsd type-testing convention (issue #793).
-        assert!(scan_path(&PathBuf::from("test-d/schema.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/test-d/types.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("test-d/schema.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/test-d/types.ts")).in_test_dir);
         // tsd `test-tsd/` directory convention (issue #2338): a sibling helper
         // without the `.test-d.` infix is still type-test infrastructure.
-        assert!(scan_path(&PathBuf::from("test-tsd/common.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("packages/foo/test-tsd/common.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("test-tsd/common.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("packages/foo/test-tsd/common.ts")).in_test_dir);
         // RSpec/Jasmine/Mocha `spec/` directory convention (issue #2306):
         // hyphen-suffixed `foo-spec.ts` files have no `.spec.` infix, so the
         // directory segment is what marks them as tests.
-        assert!(scan_path(&PathBuf::from("spec/operators/foo-spec.ts")).in_test_dir);
-        assert!(
-            scan_path(&PathBuf::from("packages/rxjs/spec/operators/first-spec.ts")).in_test_dir
-        );
+        assert!(segments(&PathBuf::from("spec/operators/foo-spec.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("packages/rxjs/spec/operators/first-spec.ts")).in_test_dir);
         // Segment match — `respec/`, a `myspec.ts` file, or a file literally
         // named `spec.ts` are not a `spec/` directory.
-        assert!(!scan_path(&PathBuf::from("respec/x.ts")).in_test_dir);
-        assert!(!scan_path(&PathBuf::from("myspec.ts")).in_test_dir);
-        assert!(!scan_path(&PathBuf::from("src/spec.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("respec/x.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("myspec.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/spec.ts")).in_test_dir);
         // dtslint-style `spec-dtslint/` type-test directory (issue #2308): a
         // compound segment that is neither a bare `spec/` nor a bare `dtslint/`
         // dir, so it needs its own segment marker.
-        assert!(scan_path(&PathBuf::from("spec-dtslint/index.d.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("spec-dtslint/index.d.ts")).in_test_dir);
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "packages/rxjs/spec-dtslint/operators/bufferTime-spec.ts"
             ))
             .in_test_dir
         );
         // Segment match — `spec-dtslint-helpers.ts` is a file, not the dir
         // segment, and an unrelated source file is not a test dir.
-        assert!(!scan_path(&PathBuf::from("spec-dtslint-helpers.ts")).in_test_dir);
-        assert!(!scan_path(&PathBuf::from("src/foo.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("spec-dtslint-helpers.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/foo.ts")).in_test_dir);
         // dtslint type-testing convention (issue #1006).
-        assert!(scan_path(&PathBuf::from("dtslint/Array.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("dtslint/Array.ts")).in_test_dir);
         // dtslint-style `__tests_dts__/` type-test directory (issue #1660).
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "packages/vite/src/node/__tests_dts__/config.ts"
             ))
             .in_test_dir
         );
-        assert!(scan_path(&PathBuf::from("__tests_dts__/config.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("__tests_dts__/config.ts")).in_test_dir);
         // Segment match — a substring like `my__tests_dts__data/` is not a dir.
-        assert!(!scan_path(&PathBuf::from("src/my__tests_dts__data/index.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/my__tests_dts__data/index.ts")).in_test_dir);
         // PascalCase `Tests`/`Spec` test-suite-factory convention (issue #1661).
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "packages/integration-testsuite/src/apolloServerTests.ts"
             ))
             .in_test_dir
         );
-        assert!(scan_path(&PathBuf::from("src/httpServerSpec.tsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/httpServerSpec.tsx")).in_test_dir);
         // A production file ending in lowercase `tests` is not a test factory.
-        assert!(!scan_path(&PathBuf::from("src/manifests.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/manifests.ts")).in_test_dir);
         // MSW + Jest mock infrastructure directories (issue #1883).
-        assert!(scan_path(&PathBuf::from("src/mocks/db.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("mocks/handlers.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/__mocks__/server.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/mocks/db.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("mocks/handlers.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/__mocks__/server.ts")).in_test_dir);
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "very-well-written-projects/typescript/fp-ts/dtslint/Array.ts"
             ))
             .in_test_dir
         );
         // jscodeshift/babel codemod snapshot fixtures (issue #1353).
-        assert!(scan_path(&PathBuf::from("foo.actual.js")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("bar.expected.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("foo.actual.js")).in_test_dir);
+        assert!(segments(&PathBuf::from("bar.expected.ts")).in_test_dir);
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "src/deprecations/typography-props/test-cases/theme.actual.js"
             ))
             .in_test_dir
         );
         // Ordinary modules — including a leading-`actual` word — are not fixtures.
-        assert!(!scan_path(&PathBuf::from("foo.js")).in_test_dir);
-        assert!(!scan_path(&PathBuf::from("src/factual.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("foo.js")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/factual.ts")).in_test_dir);
         // Integration-test fixture-app convention `integration/<app>/src/`
         // (issue #2378): NestJS/Angular/TypeORM mini-apps run by sibling e2e
         // suites, never published.
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "integration/microservices/src/nats/nats.controller.ts"
             ))
             .in_test_dir
         );
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "packages/foo/integration/graphql/src/cats/cats.resolver.ts"
             ))
             .in_test_dir
         );
         // A production `src/integration/` module (no nested `src/` after the
         // `integration/` segment) is not the fixture-app shape.
-        assert!(!scan_path(&PathBuf::from("src/integration/payment-gateway.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/integration/payment-gateway.ts")).in_test_dir);
         // Flat `integration/helpers/` test-infra scripts (issue #3389): a
         // top-level `integration/` directory with no nested `src/` — ephemeral
         // Express servers spun up by Playwright e2e suites, never deployed.
-        assert!(scan_path(&PathBuf::from("integration/helpers/rsc-vite/server.js")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("integration/helpers/create-fixture.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("integration/helpers/rsc-vite/server.js")).in_test_dir);
+        assert!(segments(&PathBuf::from("integration/helpers/create-fixture.ts")).in_test_dir);
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "integration/helpers/rsc-vite-framework/start.js"
             ))
             .in_test_dir
         );
         // The `integration/` segment after a monorepo package path is still
         // test infra, even without a nested `src/`.
-        assert!(scan_path(&PathBuf::from("packages/foo/integration/helpers/db.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("packages/foo/integration/helpers/db.ts")).in_test_dir);
         // Guard: a production `src/integration/` module — whether at the path
         // root or nested under a package — stays non-test (`src` precedes
         // `integration`, an "integration with service X" module).
-        assert!(!scan_path(&PathBuf::from("packages/foo/src/integration/client.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("packages/foo/src/integration/client.ts")).in_test_dir);
         // A normal source file is not a test dir.
-        assert!(!scan_path(&PathBuf::from("src/server.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/server.ts")).in_test_dir);
         // Snake_case test-support module files — the single-file form of the
         // `test-helpers/` directory convention (issue #6713).
-        assert!(scan_path(&PathBuf::from("crates/dprint/src/test_helpers.rs")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/test_utils.rs")).in_test_dir);
+        assert!(segments(&PathBuf::from("crates/dprint/src/test_helpers.rs")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/test_utils.rs")).in_test_dir);
         // stem-exact: a longer compound stem is NOT a test-support module
-        assert!(!scan_path(&PathBuf::from("src/test_helper_widget.rs")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/test_helper_widget.rs")).in_test_dir);
     }
 
     #[test]
@@ -1116,21 +1120,21 @@ mod tests {
         // `internal/` directly under a test root marks tests that deliberately
         // exercise internal implementation details (Azure-SDK convention).
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "sdk/core/core-rest-pipeline/test/internal/node/userAgent.spec.ts"
             ))
             .in_test_internal_dir
         );
-        assert!(scan_path(&PathBuf::from("test/internal/foo.spec.ts")).in_test_internal_dir);
-        assert!(scan_path(&PathBuf::from("tests/internal/foo.spec.ts")).in_test_internal_dir);
-        assert!(scan_path(&PathBuf::from("__tests__/internal/foo.spec.ts")).in_test_internal_dir);
-        assert!(scan_path(&PathBuf::from("_tests_/internal/foo.spec.ts")).in_test_internal_dir);
+        assert!(segments(&PathBuf::from("test/internal/foo.spec.ts")).in_test_internal_dir);
+        assert!(segments(&PathBuf::from("tests/internal/foo.spec.ts")).in_test_internal_dir);
+        assert!(segments(&PathBuf::from("__tests__/internal/foo.spec.ts")).in_test_internal_dir);
+        assert!(segments(&PathBuf::from("_tests_/internal/foo.spec.ts")).in_test_internal_dir);
         // `test/public/` verifies the public API contract — not exempt.
-        assert!(!scan_path(&PathBuf::from("test/public/foo.spec.ts")).in_test_internal_dir);
+        assert!(!segments(&PathBuf::from("test/public/foo.spec.ts")).in_test_internal_dir);
         // A plain `test/` file (no `internal/` child) is not exempt.
-        assert!(!scan_path(&PathBuf::from("test/foo.spec.ts")).in_test_internal_dir);
+        assert!(!segments(&PathBuf::from("test/foo.spec.ts")).in_test_internal_dir);
         // An `internal/` not under a test root is not a test-internal dir.
-        assert!(!scan_path(&PathBuf::from("src/internal/foo.ts")).in_test_internal_dir);
+        assert!(!segments(&PathBuf::from("src/internal/foo.ts")).in_test_internal_dir);
     }
 
     #[test]
@@ -1139,12 +1143,12 @@ mod tests {
         // loaded by the Cypress runner, never imported as modules, so every
         // rule reading `ctx.file.path_segments.in_test_dir` must treat them as
         // tests.
-        assert!(scan_path(&PathBuf::from("cypress/e2e/manualRegisterForm.cy.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/Login.cy.js")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/Login.cy.tsx")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/Login.cy.jsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("cypress/e2e/manualRegisterForm.cy.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/Login.cy.js")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/Login.cy.tsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/Login.cy.jsx")).in_test_dir);
         // A plain co-located source file is still not a test dir.
-        assert!(!scan_path(&PathBuf::from("src/Login.tsx")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/Login.tsx")).in_test_dir);
     }
 
     #[test]
@@ -1153,10 +1157,10 @@ mod tests {
         // directory (the tsd co-located convention) must classify as a test
         // dir, so every rule reading `ctx.file.path_segments.in_test_dir`
         // treats it as a test for free.
-        assert!(scan_path(&PathBuf::from("src/Component.test-d.tsx")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("schema.test-d.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/Component.test-d.tsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("schema.test-d.ts")).in_test_dir);
         // A plain co-located source file is still not a test dir.
-        assert!(!scan_path(&PathBuf::from("src/Component.tsx")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/Component.tsx")).in_test_dir);
     }
 
     #[test]
@@ -1164,10 +1168,10 @@ mod tests {
         // Issue #1915: date-fns `.tp.` type-probe FILENAME infix (e.g.
         // `addBusinessDays/test.tp.ts`) must classify as a test dir so every
         // rule reading `ctx.file.path_segments.in_test_dir` treats it as a test.
-        assert!(scan_path(&PathBuf::from("src/addBusinessDays/test.tp.ts")).in_test_dir);
-        assert!(scan_path(&PathBuf::from("src/addDays/foo.tp.tsx")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/addBusinessDays/test.tp.ts")).in_test_dir);
+        assert!(segments(&PathBuf::from("src/addDays/foo.tp.tsx")).in_test_dir);
         // A plain co-located source file is still not a test dir.
-        assert!(!scan_path(&PathBuf::from("src/addDays/index.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/addDays/index.ts")).in_test_dir);
     }
 
     #[test]
@@ -1186,17 +1190,17 @@ mod tests {
             "boilerplate",
         ] {
             assert!(
-                scan_path(&PathBuf::from(format!("pkg/{dir}/file.ts"))).in_aux_dir,
+                segments(&PathBuf::from(format!("pkg/{dir}/file.ts"))).in_aux_dir,
                 "{dir}/ should set in_aux_dir"
             );
         }
-        assert!(!scan_path(&PathBuf::from("src/app.ts")).in_aux_dir);
+        assert!(!segments(&PathBuf::from("src/app.ts")).in_aux_dir);
     }
 
     #[test]
     fn in_fuzz_targets_set_for_cargo_fuzz_path() {
-        assert!(scan_path(&PathBuf::from("fuzz/fuzz_targets/x.rs")).in_fuzz_targets);
-        assert!(!scan_path(&PathBuf::from("src/lib.rs")).in_fuzz_targets);
+        assert!(segments(&PathBuf::from("fuzz/fuzz_targets/x.rs")).in_fuzz_targets);
+        assert!(!segments(&PathBuf::from("src/lib.rs")).in_fuzz_targets);
     }
 
     #[test]
@@ -1204,18 +1208,18 @@ mod tests {
         // `migrations`/`migrate` directory segments (TypeORM, Knex, Prisma,
         // Rails-style) — matched as exact segments.
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "api/src/database/migrations/20240909A-separate-comments.ts"
             ))
             .in_migration_dir
         );
-        assert!(scan_path(&PathBuf::from("prisma/migrations/0001/migration.sql")).in_migration_dir);
-        assert!(scan_path(&PathBuf::from("knex/migrate/20240101_init.ts")).in_migration_dir);
+        assert!(segments(&PathBuf::from("prisma/migrations/0001/migration.sql")).in_migration_dir);
+        assert!(segments(&PathBuf::from("knex/migrate/20240101_init.ts")).in_migration_dir);
         // Segment match — `migrationsHelper.ts` and a `migrate-utils/` dir are not
         // migration directories; a plain source file is not either.
-        assert!(!scan_path(&PathBuf::from("src/migrationsHelper.ts")).in_migration_dir);
-        assert!(!scan_path(&PathBuf::from("src/migrate-utils/run.ts")).in_migration_dir);
-        assert!(!scan_path(&PathBuf::from("src/foo.ts")).in_migration_dir);
+        assert!(!segments(&PathBuf::from("src/migrationsHelper.ts")).in_migration_dir);
+        assert!(!segments(&PathBuf::from("src/migrate-utils/run.ts")).in_migration_dir);
+        assert!(!segments(&PathBuf::from("src/foo.ts")).in_migration_dir);
     }
 
     #[test]
@@ -1284,49 +1288,47 @@ mod tests {
     fn linter_spec_fixture_flag_set_issue1438() {
         // Issue #1438: rome-tools/Biome linter spec fixtures under tests/specs/.
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "crates/rome_js_analyze/tests/specs/a11y/noAccessKey/invalid.jsx"
             ))
             .is_linter_spec_fixture
         );
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "crates/rome_js_analyze/tests/specs/a11y/useValidLang/valid.jsx"
             ))
             .is_linter_spec_fixture
         );
         // A normal source file and an ordinary `src/valid.ts` are not fixtures.
-        assert!(!scan_path(&PathBuf::from("src/valid.ts")).is_linter_spec_fixture);
-        assert!(!scan_path(&PathBuf::from("src/app.ts")).is_linter_spec_fixture);
+        assert!(!segments(&PathBuf::from("src/valid.ts")).is_linter_spec_fixture);
+        assert!(!segments(&PathBuf::from("src/app.ts")).is_linter_spec_fixture);
     }
 
     #[test]
     fn in_benchmark_dir_set_for_benches_and_bench_markers_issue1497() {
         // `benches/` directory segment (Rust convention) and *_bench file stems.
-        assert!(scan_path(&PathBuf::from("foo/benches/x.rs")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("diesel_bench/benches/consts.rs")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("src/parse_bench.rs")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("src/parse-bench.rs")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("src/parse.bench.ts")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("foo/benches/x.rs")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("diesel_bench/benches/consts.rs")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("src/parse_bench.rs")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("src/parse-bench.rs")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("src/parse.bench.ts")).in_benchmark_dir);
         // `bench`/`benchmark`/`benchmarks` directory segments (JS/general convention).
-        assert!(
-            scan_path(&PathBuf::from("packages/bench/discriminated-union.ts")).in_benchmark_dir
-        );
-        assert!(scan_path(&PathBuf::from("benchmark/x.ts")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("benchmarks/perf/y.ts")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("packages/bench/discriminated-union.ts")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("benchmark/x.ts")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("benchmarks/perf/y.ts")).in_benchmark_dir);
         // Exact `bench`/`benchmark` stem at the package root (Turf convention,
         // issue #5286) — a filename, not a directory.
-        assert!(scan_path(&PathBuf::from("packages/turf-length/bench.ts")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("packages/turf-length/bench.js")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("packages/turf-length/bench.mjs")).in_benchmark_dir);
-        assert!(scan_path(&PathBuf::from("src/benchmark.ts")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("packages/turf-length/bench.ts")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("packages/turf-length/bench.js")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("packages/turf-length/bench.mjs")).in_benchmark_dir);
+        assert!(segments(&PathBuf::from("src/benchmark.ts")).in_benchmark_dir);
         // Plain production files are not benchmarks.
-        assert!(!scan_path(&PathBuf::from("src/foo.rs")).in_benchmark_dir);
+        assert!(!segments(&PathBuf::from("src/foo.rs")).in_benchmark_dir);
         // Exact-segment match only: `benches-old/` is not a benchmark dir, and a
         // `bench` prefix (`src/bencher.ts`) is neither a whole-segment nor an
         // exact-stem match.
-        assert!(!scan_path(&PathBuf::from("benches-old/x.rs")).in_benchmark_dir);
-        assert!(!scan_path(&PathBuf::from("src/bencher.ts")).in_benchmark_dir);
+        assert!(!segments(&PathBuf::from("benches-old/x.rs")).in_benchmark_dir);
+        assert!(!segments(&PathBuf::from("src/bencher.ts")).in_benchmark_dir);
     }
 
     #[test]
@@ -1362,43 +1364,43 @@ mod tests {
             "globalTeardown.ts",
         ] {
             assert!(
-                scan_path(&PathBuf::from(format!("test/utils/{name}"))).is_framework_hook_file,
+                segments(&PathBuf::from(format!("test/utils/{name}"))).is_framework_hook_file,
                 "{name} should set is_framework_hook_file"
             );
         }
         // The stem must equal a hook name exactly — a longer identifier that
         // merely starts with `setup`/`teardown` is a regular module.
-        assert!(!scan_path(&PathBuf::from("src/setupRouter.ts")).is_framework_hook_file);
-        assert!(!scan_path(&PathBuf::from("src/teardownManager.ts")).is_framework_hook_file);
-        assert!(!scan_path(&PathBuf::from("src/index.ts")).is_framework_hook_file);
+        assert!(!segments(&PathBuf::from("src/setupRouter.ts")).is_framework_hook_file);
+        assert!(!segments(&PathBuf::from("src/teardownManager.ts")).is_framework_hook_file);
+        assert!(!segments(&PathBuf::from("src/index.ts")).is_framework_hook_file);
     }
 
     #[test]
     fn hyphenated_plural_tests_dirs_are_test_dirs() {
         // `*-tests/` segments such as integration-tests/ or type-tests/ (issue #979).
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "integration-tests/type-tests/join-nodenext/mysql.ts"
             ))
             .in_test_dir
         );
         // Singular `*-test/` stays a feature dir (e.g. A/B testing), not a test dir.
-        assert!(!scan_path(&PathBuf::from("src/ab-test/widget.ts")).in_test_dir);
+        assert!(!segments(&PathBuf::from("src/ab-test/widget.ts")).in_test_dir);
     }
 
     #[test]
     fn vendored_exact_segments() {
-        assert!(scan_path(&PathBuf::from("lib/vendor/foo.js")).is_vendored);
-        assert!(scan_path(&PathBuf::from("lib/vendors/foo.js")).is_vendored);
-        assert!(scan_path(&PathBuf::from("lib/vendored/foo.js")).is_vendored);
-        assert!(scan_path(&PathBuf::from("server/core/static/external/base64.js")).is_vendored);
-        assert!(scan_path(&PathBuf::from("lib/third-party/confetti.js")).is_vendored);
-        assert!(scan_path(&PathBuf::from("lib/third_party/confetti.js")).is_vendored);
+        assert!(segments(&PathBuf::from("lib/vendor/foo.js")).is_vendored);
+        assert!(segments(&PathBuf::from("lib/vendors/foo.js")).is_vendored);
+        assert!(segments(&PathBuf::from("lib/vendored/foo.js")).is_vendored);
+        assert!(segments(&PathBuf::from("server/core/static/external/base64.js")).is_vendored);
+        assert!(segments(&PathBuf::from("lib/third-party/confetti.js")).is_vendored);
+        assert!(segments(&PathBuf::from("lib/third_party/confetti.js")).is_vendored);
         // `external-crates/` is the Rust-workspace local-fork convention, e.g.
         // meilisearch's patched async-openai fork (issue #6947). `external` does
         // not cover it because matching is exact-segment, not prefix.
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "external-crates/async-openai/src/types/message.rs"
             ))
             .is_vendored
@@ -1407,109 +1409,109 @@ mod tests {
 
     #[test]
     fn vendored_at_path_root() {
-        assert!(scan_path(&PathBuf::from("vendor/foo.js")).is_vendored);
-        assert!(scan_path(&PathBuf::from("external/bar.css")).is_vendored);
+        assert!(segments(&PathBuf::from("vendor/foo.js")).is_vendored);
+        assert!(segments(&PathBuf::from("external/bar.css")).is_vendored);
     }
 
     #[test]
     fn vendored_does_not_match_substrings() {
-        assert!(!scan_path(&PathBuf::from("vendor-service/api.ts")).is_vendored);
-        assert!(!scan_path(&PathBuf::from("src/my-vendor-lib/foo.ts")).is_vendored);
-        assert!(!scan_path(&PathBuf::from("src/externalize/foo.ts")).is_vendored);
+        assert!(!segments(&PathBuf::from("vendor-service/api.ts")).is_vendored);
+        assert!(!segments(&PathBuf::from("src/my-vendor-lib/foo.ts")).is_vendored);
+        assert!(!segments(&PathBuf::from("src/externalize/foo.ts")).is_vendored);
     }
 
     #[test]
     fn normal_files_not_vendored() {
-        assert!(!scan_path(&PathBuf::from("src/app.ts")).is_vendored);
-        assert!(!scan_path(&PathBuf::from("lib/utils.js")).is_vendored);
+        assert!(!segments(&PathBuf::from("src/app.ts")).is_vendored);
+        assert!(!segments(&PathBuf::from("lib/utils.js")).is_vendored);
         // A first-party `crates/` workspace member is not vendored: `crates` is
         // not itself a vendored segment, and `external-crates` only matches a
         // whole `external-crates/` segment.
-        assert!(!scan_path(&PathBuf::from("crates/foo/src/lib.rs")).is_vendored);
+        assert!(!segments(&PathBuf::from("crates/foo/src/lib.rs")).is_vendored);
     }
 
     #[test]
     fn relaxed_dirs_cover_samples_and_docs() {
         // examples/benches/fixtures plus samples/ and docs/ (issue #1124).
-        assert!(scan_path(&PathBuf::from("examples/foo.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("benches/foo.rs")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("fixtures/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("examples/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("benches/foo.rs")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("fixtures/foo.ts")).is_relaxed_dir);
         // `__fixtures__/` test-fixture convention (issue #1154).
-        assert!(scan_path(&PathBuf::from("src/__fixtures__/foo.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/__fixtures__/x.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("samples/foo.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/samples/x.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("docs/y.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/docs/y.ts")).is_relaxed_dir);
-        assert!(!scan_path(&PathBuf::from("src/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("src/__fixtures__/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/__fixtures__/x.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("samples/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/samples/x.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("docs/y.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/docs/y.ts")).is_relaxed_dir);
+        assert!(!segments(&PathBuf::from("src/foo.ts")).is_relaxed_dir);
     }
 
     #[test]
     fn relaxed_dirs_cover_example_and_demo_segments() {
         // Singular example/ plus demo/ and demos/ demonstration dirs (issue #1918).
-        assert!(scan_path(&PathBuf::from("example/foo.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/example/x.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("demo/foo.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/demo/x.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("demos/foo.ts")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/demos/x.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("example/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/example/x.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("demo/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/demo/x.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("demos/foo.ts")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/demos/x.ts")).is_relaxed_dir);
         // date-fns case: nested examples/ subdirectory.
         assert!(
-            scan_path(&PathBuf::from("pkgs/core/examples/node-esm/constants.js")).is_relaxed_dir
+            segments(&PathBuf::from("pkgs/core/examples/node-esm/constants.js")).is_relaxed_dir
         );
     }
 
     #[test]
     fn relaxed_dirs_cover_fuzz_harness_segments() {
         // Fuzz harnesses copy the code (and doc-comments) under test (issue #7060).
-        assert!(scan_path(&PathBuf::from("fuzz/fuzzers/fuzzer_script_exr.rs")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("fuzz/fuzz_targets/parse.rs")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("fuzzing/target.rs")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("fuzz-afl/harness.rs")).is_relaxed_dir);
-        assert!(scan_path(&PathBuf::from("a/b/fuzz_targets/x.rs")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("fuzz/fuzzers/fuzzer_script_exr.rs")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("fuzz/fuzz_targets/parse.rs")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("fuzzing/target.rs")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("fuzz-afl/harness.rs")).is_relaxed_dir);
+        assert!(segments(&PathBuf::from("a/b/fuzz_targets/x.rs")).is_relaxed_dir);
     }
 
     #[test]
     fn relaxed_dirs_do_not_match_substrings() {
         // Exact-segment match only: `example-app/` and `demonstration/` are not
         // relaxed dirs.
-        assert!(!scan_path(&PathBuf::from("src/example-app/foo.ts")).is_relaxed_dir);
-        assert!(!scan_path(&PathBuf::from("src/demonstration/foo.ts")).is_relaxed_dir);
-        assert!(!scan_path(&PathBuf::from("src/documentation/foo.ts")).is_relaxed_dir);
+        assert!(!segments(&PathBuf::from("src/example-app/foo.ts")).is_relaxed_dir);
+        assert!(!segments(&PathBuf::from("src/demonstration/foo.ts")).is_relaxed_dir);
+        assert!(!segments(&PathBuf::from("src/documentation/foo.ts")).is_relaxed_dir);
         // `fuzzball/` is not a fuzz-harness dir.
-        assert!(!scan_path(&PathBuf::from("src/fuzzball/foo.rs")).is_relaxed_dir);
+        assert!(!segments(&PathBuf::from("src/fuzzball/foo.rs")).is_relaxed_dir);
     }
 
     #[test]
     fn storybook_filename_and_dirs() {
         // `.stories.` filename convention.
-        assert!(scan_path(&PathBuf::from("src/Button.stories.tsx")).in_storybook);
+        assert!(segments(&PathBuf::from("src/Button.stories.tsx")).in_storybook);
         // Helper/story files inside a `stories/` directory without a
         // `.stories.` name (issue #1982).
-        assert!(scan_path(&PathBuf::from("storybook/stories/internal/KeyLogger.tsx")).in_storybook);
-        assert!(scan_path(&PathBuf::from("src/stories/Header.tsx")).in_storybook);
+        assert!(segments(&PathBuf::from("storybook/stories/internal/KeyLogger.tsx")).in_storybook);
+        assert!(segments(&PathBuf::from("src/stories/Header.tsx")).in_storybook);
         // A top-level `storybook/` package directory.
-        assert!(scan_path(&PathBuf::from("storybook/preview.tsx")).in_storybook);
+        assert!(segments(&PathBuf::from("storybook/preview.tsx")).in_storybook);
         // Configuration files under the canonical `.storybook/` config
         // directory (issue #4466).
-        assert!(scan_path(&PathBuf::from(".storybook/main.ts")).in_storybook);
-        assert!(scan_path(&PathBuf::from("packages/foo/.storybook/preview.ts")).in_storybook);
+        assert!(segments(&PathBuf::from(".storybook/main.ts")).in_storybook);
+        assert!(segments(&PathBuf::from("packages/foo/.storybook/preview.ts")).in_storybook);
     }
 
     #[test]
     fn storybook_matches_singular_story_filename_infix() {
         // Histoire names its stories `<Name>.story.vue` (issue #6850).
         assert!(
-            scan_path(&PathBuf::from(
+            segments(&PathBuf::from(
                 "packages/core/src/Listbox/story/ListboxFilter.story.vue"
             ))
             .in_storybook
         );
         // Storybook's own singular `.story.` filename convention.
-        assert!(scan_path(&PathBuf::from("src/Button.story.js")).in_storybook);
+        assert!(segments(&PathBuf::from("src/Button.story.js")).in_storybook);
         // A bare `story/` segment is not evidence on its own — that needs the
         // co-located story file `ProjectCtx::in_story_catalog_dir` looks for.
-        assert!(!scan_path(&PathBuf::from("src/story/NewsFeed.vue")).in_storybook);
+        assert!(!segments(&PathBuf::from("src/story/NewsFeed.vue")).in_storybook);
     }
 
     /// The story helpers Histoire renders carry no marker of their own, so only
@@ -1525,7 +1527,7 @@ mod tests {
         std::fs::write(&helper, "").unwrap();
         let project = ProjectCtx::empty();
 
-        assert!(!scan_path(&helper).in_storybook);
+        assert!(!segments(&helper).in_storybook);
         assert!(
             FileCtx::build(&helper, "", Language::Vue, &project)
                 .path_segments
@@ -1535,11 +1537,11 @@ mod tests {
 
     #[test]
     fn storybook_does_not_match_substrings() {
-        assert!(!scan_path(&PathBuf::from("src/mystories.ts")).in_storybook);
-        assert!(!scan_path(&PathBuf::from("src/storybook-static/index.js")).in_storybook);
-        assert!(!scan_path(&PathBuf::from("src/index.ts")).in_storybook);
+        assert!(!segments(&PathBuf::from("src/mystories.ts")).in_storybook);
+        assert!(!segments(&PathBuf::from("src/storybook-static/index.js")).in_storybook);
+        assert!(!segments(&PathBuf::from("src/index.ts")).in_storybook);
         // Exact-segment match: `storybook-utils` is not `.storybook`/`storybook`.
-        assert!(!scan_path(&PathBuf::from("src/storybook-utils/helper.ts")).in_storybook);
+        assert!(!segments(&PathBuf::from("src/storybook-utils/helper.ts")).in_storybook);
     }
 
     #[test]

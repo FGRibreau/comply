@@ -54,8 +54,9 @@ fn is_server_only_module(spec: &str) -> bool {
         .any(|suffix| path.ends_with(suffix))
 }
 
-fn is_test_or_e2e(path: &std::path::Path, root: Option<&std::path::Path>) -> bool {
-    let s = crate::rules::path_utils::path_for_matching(path, root);
+/// `match_path` is the file below the repo root, written `/a/b`.
+fn is_test_or_e2e(match_path: &std::path::Path) -> bool {
+    let s = match_path.to_string_lossy();
     s.contains("/e2e/")
         || s.contains("__tests__")
         || s.contains(".test.")
@@ -96,7 +97,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        if is_test_or_e2e(ctx.path, ctx.project.match_root()) {
+        if is_test_or_e2e(ctx.match_path()) {
             return;
         }
 
@@ -276,11 +277,5 @@ mod tests {
             let d = crate::rules::test_helpers::run_rule(&Check, ROUTE_IMPORT, path);
             assert_eq!(d.len(), 1, "{path}: {d:?}");
         }
-    }
-
-    // Neither scan mode nor clone location changes the verdict.
-    #[test]
-    fn test_dirs_ignore_the_spelling_and_the_root() {
-        crate::rules::path_utils::assert_same_verdict_for_any_spelling(is_test_or_e2e);
     }
 }

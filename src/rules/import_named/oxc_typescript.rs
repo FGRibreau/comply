@@ -79,7 +79,9 @@ impl OxcCheck for Check {
                 // @generated files may have synthesised exports not tracked by
                 // the index — skip verification so tests importing from them
                 // don't produce false positives.
-                if crate::rules::path_utils::is_framework_entry_point(src, ctx.project) {
+                let below_root = crate::rules::backend::match_path_of(src, ctx.project);
+                if crate::rules::path_utils::is_framework_entry_point(src, &below_root, ctx.project)
+                {
                     return None;
                 }
                 if is_generated_file(src) {
