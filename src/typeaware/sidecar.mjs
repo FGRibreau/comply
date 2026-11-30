@@ -33,9 +33,15 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
+// process.exit drops what a pipe has not taken yet.
+// So the exit waits for the reply to leave.
+// The promise never settles: an awaiting caller stops there.
 function fail(error, files = []) {
-  process.stdout.write(JSON.stringify({ diagnostics: [], error, files }));
-  process.exit(0);
+  const reply = JSON.stringify({ diagnostics: [], error, files });
+  return new Promise(() => {
+    // comply-ignore: no-process-exit — an open typescript-go session keeps node alive.
+    process.stdout.write(reply, () => process.exit(0));
+  });
 }
 
 /** The message of a thrown value. */
@@ -77,7 +83,7 @@ for (const dir of [process.cwd(), ...globalRoots]) {
   }
   if (apiMod) break;
 }
-if (!apiMod) fail("package-not-found");
+if (!apiMod) await fail("package-not-found");
 
 const { API } = apiMod;
 const { SyntaxKind, computeLineStarts, getTokenPosOfNode } = ast;
@@ -86,14 +92,14 @@ let session;
 try {
   session = new API({ cwd: path.dirname(tsconfig) });
 } catch (e) {
-  fail(`api-init-failed: ${e?.message ?? e}`);
+  await fail(`api-init-failed: ${e?.message ?? e}`);
 }
 
 let snapshot;
 try {
   snapshot = session.updateSnapshot({ openProject: tsconfig });
 } catch (e) {
-  fail(`snapshot-failed: ${e?.message ?? e}`);
+  await fail(`snapshot-failed: ${e?.message ?? e}`);
 }
 
 const diagnostics = [];
@@ -536,7 +542,7 @@ function openInferred() {
 const projects = new Map();
 const outside = files.filter((file) => !holder(snapshot, file));
 if (outside.length > 0) {
-  snapshot = attempt(
+  snapshot = await attempt(
     () => session.updateSnapshot({ openFiles: outside }),
     (error) => fail(`snapshot-failed: ${cause(error)}`),
   );
@@ -567,7 +573,7 @@ const served = new Map(
 const inferred =
   served.size === 0
     ? { api: undefined, byConfig: new Map() }
-    : attempt(openInferred, (error) => fail(`snapshot-failed: ${cause(error)}`));
+    : await attempt(openInferred, (error) => fail(`snapshot-failed: ${cause(error)}`));
 for (const [virtual, own] of listed) {
   const project = inferred.byConfig.get(virtual);
   if (!project) continue;
@@ -584,7 +590,7 @@ const unplaced = files.filter((file) => {
   const project = base === "" ? undefined : inferred.byConfig.get(path.join(path.dirname(base), VIRTUAL));
   return Boolean(project && project.compilerOptions.allowJs);
 });
-if (unplaced.length > 0) fail("unplaced", unplaced);
+if (unplaced.length > 0) await fail("unplaced", unplaced);
 
 const duplicateCandidates = [];
 const placed = files.filter((file) => projects.has(file));
@@ -596,8 +602,8 @@ for (const file of placed) {
   let text;
   try {
     text = fs.readFileSync(file, "utf8");
-  } catch {
-    continue;
+  } catch (error) {
+    await fail(`read-failed: ${cause(error)}`);
   }
   const lineStarts = computeLineStarts(text);
 

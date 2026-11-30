@@ -426,15 +426,15 @@ fn run_sidecar_within(
     Ok(response)
 }
 
-/// The hard error for a sidecar-reported toolchain failure.
-/// It covers `api-init-failed: …` and `snapshot-failed: …`.
+/// The hard error for a sidecar-reported failure.
+/// It covers `api-init-failed: …`, `snapshot-failed: …` and `read-failed: …`.
 /// No install command fixes either, so none is named.
 /// `package-not-found` is answered by `package_not_found` instead.
 fn sidecar_error(err: &str) -> ToolchainError {
     ToolchainError::Unusable {
         what: format!(
-            "the type-aware sidecar failed to initialize the TypeScript program ({}) — fix \
-             the TypeScript toolchain in this project",
+            "the type-aware sidecar failed ({}), so no type-aware rule ran — fix the \
+             TypeScript toolchain in this project, or rerun if a file changed meanwhile",
             crate::output::one_line(err)
         ),
     }

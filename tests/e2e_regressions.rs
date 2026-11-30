@@ -2978,6 +2978,81 @@ fn type_aware_falls_back_to_a_machine_wide_typescript_go() {
         .stderr(predicate::str::contains("could not be resolved").not());
 }
 
+// A sidecar reply longer than a pipe holds arrives whole.
+// process.exit once cut it at 64 KiB on macOS.
+#[test]
+fn a_long_sidecar_reply_arrives_whole() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        "{\"include\":[\"src\"]}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
+    let global = TempDir::new().unwrap();
+    let node_modules = global.path().join("node_modules");
+    write_typescript_go_stub(&node_modules, "@typescript/native-preview");
+    fs::write(
+        node_modules.join("@typescript/native-preview/sync.mjs"),
+        "export const TypeFlags = {};\n\
+         export class API {\n\
+         constructor() { throw new Error(\"x\".repeat(100000)); }\n\
+         }\n",
+    )
+    .unwrap();
+    common::comply()
+        .env("COMPLY_TYPESCRIPT_GO_ROOTS", &node_modules)
+        .arg(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("api-init-failed"))
+        .stderr(predicate::str::contains("failed to parse").not());
+}
+
+// A file gone before the sidecar reads it is refused.
+// Skipping it hid its findings.
+#[test]
+fn a_file_the_sidecar_cannot_read_is_refused() {
+    let preload_dir = TempDir::new().unwrap();
+    let preload = preload_dir.path().join("vanish.cjs");
+    fs::write(
+        &preload,
+        "if (/\\.mjs$/.test(process.argv[1] || \"\")) {\n  \
+         const fs = require(\"fs\");\n  \
+         const read = fs.readFileSync;\n  \
+         fs.readFileSync = function (file, ...rest) {\n    \
+         if (String(file).endsWith(\"/src/b.ts\")) fs.unlinkSync(file);\n    \
+         return read.call(this, file, ...rest);\n  \
+         };\n}\n",
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        "{\"compilerOptions\": {\"strict\": true}, \"include\": [\"src\"]}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.ts"), SNIFFS_ANY).unwrap();
+    fs::write(dir.path().join("src/b.ts"), SNIFFS_ANY).unwrap();
+    let out = common::comply()
+        .current_dir(dir.path())
+        .env("NODE_OPTIONS", format!("--require {}", preload.display()))
+        .args(["rules", "ts-no-typeof-operator", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("needs the typescript-go API"), "{stderr}");
+    assert!(
+        !dir.path().join("src/b.ts").exists(),
+        "the sidecar never read b.ts"
+    );
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("src/b.ts"), "{stderr}");
+}
+
 // npm reads the project's own config, and Volta its pin.
 // So comply runs npm from `/`, in its own group.
 #[cfg(unix)]
