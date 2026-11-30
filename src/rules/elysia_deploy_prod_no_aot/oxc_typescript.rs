@@ -9,18 +9,6 @@ use std::sync::Arc;
 
 pub struct Check;
 
-fn is_root_app_file(source: &str, path: &std::path::Path) -> bool {
-    if crate::oxc_helpers::source_contains(source, ".listen(") {
-        return true;
-    }
-
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    matches!(
-        stem,
-        "app" | "index" | "server" | "main" | "create-app" | "createApp" | "bootstrap" | "entry"
-    )
-}
-
 impl OxcCheck for Check {
     fn interested_kinds(&self) -> &'static [AstType] {
         &[AstType::NewExpression]
@@ -36,10 +24,6 @@ impl OxcCheck for Check {
         if !ctx.project.has_framework("elysia") {
             return;
         }
-        if !is_root_app_file(ctx.source, ctx.path) {
-            return;
-        }
-
         let AstKind::NewExpression(new_expr) = node.kind() else { return };
 
         let Expression::Identifier(ident) = &new_expr.callee else { return };
