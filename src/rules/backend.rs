@@ -136,13 +136,19 @@ impl<'a> CheckCtx<'a> {
     }
 
     /// `match_path` below the file's nearest package.
-    /// All of it when that package sits above the root.
+    /// All of it when that package sits outside the root.
     pub fn below_package(&self) -> &Path {
         self.below_package.get_or_init(|| {
             let in_repo = self.match_path();
+            let root = self.project.match_root();
+            // Outside the root, a dir keeps its absolute path.
+            // That path could prefix a path below the root.
             let package = self
                 .project
                 .nearest_package_json_dir(self.path)
+                .filter(|dir| {
+                    root.is_none_or(|root| crate::rules::path_utils::is_inside_root(dir, root))
+                })
                 .map(|dir| match_path_of(&dir, self.project));
             package
                 .as_deref()
@@ -433,6 +439,28 @@ mod backend_tests {
             let ctx = CheckCtx::for_test_with_project(&path, "", &project);
             assert_eq!(ctx.below_package(), Path::new(below), "{file}");
         }
+    }
+
+    // The repo holds a copy of its parent's absolute path.
+    // That parent's package still prefixes nothing below the root.
+    #[cfg(unix)]
+    #[test]
+    fn below_package_ignores_a_package_outside_the_root() {
+        let machine = tempfile::TempDir::new().expect("temp dir");
+        let outside = machine.path().canonicalize().expect("canonical");
+        let manifest = r#"{"name":"m","dependencies":{"a":"1"}}"#;
+        std::fs::write(outside.join("package.json"), manifest).expect("package");
+        let repo = outside.join("depot");
+        let mirror = outside
+            .strip_prefix("/")
+            .expect("absolute")
+            .join("resources/x.ts");
+        std::fs::create_dir_all(repo.join(&mirror).parent().expect("dir")).expect("dirs");
+        let mut project = ProjectCtx::empty();
+        project.project_root = Some(repo.clone());
+        let path = repo.join(&mirror);
+        let ctx = CheckCtx::for_test_with_project(&path, "", &project);
+        assert_eq!(ctx.below_package(), Path::new("/").join(&mirror));
     }
 
     // Rules read `ctx.match_path()`: only this file maps a path.
