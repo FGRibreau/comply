@@ -86,6 +86,7 @@ fn lint_workspace(workspace: &Path) -> Result<Vec<Diagnostic>> {
     let report = read_report(output.status.code(), &output.stdout, &output.stderr)
         .map_err(|failure| unusable(failure.to_string()))?;
     convert_findings(report.findings, workspace)
+        .map_err(|failure| unusable(failure.to_string()).into())
 }
 
 /// How long `cargo shear` may run on one workspace.
@@ -104,6 +105,46 @@ enum ShearFailure {
         source: serde_json::Error,
         output: String,
     },
+    #[error(
+        "It reported `{}`, a finding comply does not know.\n\
+         It may be an unused dependency under a new name:\n{}",
+        bounded(&.finding.code),
+        bounded(&.finding.message)
+    )]
+    UnknownCode { finding: Finding },
+    #[error(
+        "It reported an unused dependency without its manifest:\n{}",
+        bounded(&.finding.message)
+    )]
+    NoManifest { finding: Finding },
+}
+
+/// The code of an unused dependency, the one comply reports.
+const UNUSED_DEPENDENCY: &str = "shear/unused_dependency";
+
+/// The codes cargo-shear 1.14 reports that comply leaves out.
+/// An unknown code may rename an unused dependency.
+/// So comply refuses it rather than skip it.
+const TOLERATED_CODES: [&str; 14] = [
+    "shear/unused_workspace_dependency",
+    "shear/unused_optional_dependency",
+    "shear/unused_feature_dependency",
+    "shear/misplaced_dependency",
+    "shear/misplaced_optional_dependency",
+    "shear/unlinked_files",
+    "shear/empty_files",
+    "shear/unknown_ignore",
+    "shear/redundant_ignore",
+    "shear/redundant_ignore_path",
+    "shear/test_disabled_with_tests",
+    "shear/test_enabled_without_tests",
+    "shear/doctest_disabled_with_doctests",
+    "shear/doctest_enabled_without_doctests",
+];
+
+/// At most [`OUTPUT_EXCERPT_CHARS`] characters of `text`.
+fn bounded(text: &str) -> String {
+    text.chars().take(OUTPUT_EXCERPT_CHARS).collect()
 }
 
 /// The report of `cargo shear --format=json`.
@@ -172,41 +213,51 @@ fn is_optional_dep(manifest_path: &Path, message: &str) -> bool {
     false
 }
 
-/// Convert each shear finding into a comply Diagnostic. We only emit
-/// diagnostics for `shear/unused_dependency` findings — shear also surfaces
-/// `shear/unlinked_files` (orphan source files) but those are out of scope
-/// for a "no unused deps" rule and would muddy the signal. Each unused-dep
-/// finding includes a `file` and a byte `offset`; we translate the offset
-/// to a 1-based line/column for editor compatibility.
-fn convert_findings(findings: Vec<Finding>, workspace: &Path) -> Result<Vec<Diagnostic>> {
+/// Converts shear findings into comply diagnostics.
+/// Only unused dependencies become diagnostics.
+/// A code outside [`TOLERATED_CODES`] is refused.
+fn convert_findings(
+    findings: Vec<Finding>,
+    workspace: &Path,
+) -> Result<Vec<Diagnostic>, ShearFailure> {
     let mut diagnostics = Vec::new();
     for finding in findings {
-        if finding.code != "shear/unused_dependency" {
-            continue;
-        }
-        let Some(file) = finding.file else { continue };
-        let manifest_path = workspace.join(&file);
-        if is_optional_dep(&manifest_path, &finding.message) {
-            continue;
-        }
-        let offset = finding.location.map(|l| l.offset).unwrap_or(0);
-        let (line, column) = byte_offset_to_line_col(&manifest_path, offset).unwrap_or((1, 1));
-        diagnostics.push(Diagnostic {
-            path: manifest_path.into(),
-            line,
-            column,
-            rule_id: RULE_ID.into(),
-            message: format!(
-                "{} — every unused dep widens the supply chain, slows builds, \
-                 and adds version-bump churn. Remove it from `[dependencies]` \
-                 (or run `cargo shear --fix`).",
-                finding.message
-            ),
-            severity: Severity::Error,
-            span: None,
-        });
+        diagnostics.extend(diagnostic_for(finding, workspace)?);
     }
     Ok(diagnostics)
+}
+
+/// One finding's diagnostic, or none when its code is tolerated.
+fn diagnostic_for(finding: Finding, workspace: &Path) -> Result<Option<Diagnostic>, ShearFailure> {
+    if TOLERATED_CODES.contains(&finding.code.as_str()) {
+        return Ok(None);
+    }
+    if finding.code != UNUSED_DEPENDENCY {
+        return Err(ShearFailure::UnknownCode { finding });
+    }
+    let Some(file) = finding.file.as_deref() else {
+        return Err(ShearFailure::NoManifest { finding });
+    };
+    let manifest_path = workspace.join(file);
+    if is_optional_dep(&manifest_path, &finding.message) {
+        return Ok(None);
+    }
+    let offset = finding.location.map(|l| l.offset).unwrap_or(0);
+    let (line, column) = byte_offset_to_line_col(&manifest_path, offset).unwrap_or((1, 1));
+    Ok(Some(Diagnostic {
+        path: manifest_path.into(),
+        line,
+        column,
+        rule_id: RULE_ID.into(),
+        message: format!(
+            "{} — every unused dep widens the supply chain, slows builds, \
+             and adds version-bump churn. Remove it from `[dependencies]` \
+             (or run `cargo shear --fix`).",
+            finding.message
+        ),
+        severity: Severity::Error,
+        span: None,
+    }))
 }
 
 /// Read `path` and convert a byte `offset_bytes` into a 1-based
@@ -243,8 +294,8 @@ struct ShearReport {
 struct Finding {
     code: String,
     message: String,
-    /// Optional — `shear/unlinked_files` findings have no file field.
-    /// We skip those upstream so the absence is fine.
+    /// Absent from `shear/unlinked_files` findings.
+    /// An unused dependency without one is refused.
     #[serde(default)]
     file: Option<String>,
     /// Optional for the same reason.
@@ -339,6 +390,59 @@ mod tests {
             .to_string();
         let header = "It exited with 101:\n".len();
         assert_eq!(detail.len(), header.saturating_add(OUTPUT_EXCERPT_CHARS));
+    }
+
+    /// A finding with `code` and no manifest.
+    fn finding(code: &str) -> Finding {
+        Finding {
+            code: code.to_owned(),
+            message: "unused dependency `idle`".to_owned(),
+            file: None,
+            location: None,
+        }
+    }
+
+    #[test]
+    fn refuses_a_code_comply_does_not_know() {
+        let detail = convert_findings(vec![finding("shear/unused_dep")], Path::new("."))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            detail.starts_with("It reported `shear/unused_dep`, a finding comply does not know"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn refuses_an_unused_dependency_without_its_manifest() {
+        let detail = convert_findings(vec![finding(UNUSED_DEPENDENCY)], Path::new("."))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            detail.starts_with("It reported an unused dependency without its manifest"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn leaves_out_every_tolerated_code() {
+        let findings = TOLERATED_CODES.map(finding).into_iter().collect();
+        assert!(convert_findings(findings, Path::new(".")).unwrap().is_empty());
+    }
+
+    // Measured with cargo-shear 1.14 on a two-crate workspace.
+    #[test]
+    fn reports_the_unused_dependency_of_a_measured_report() {
+        let raw = br#"{"summary":{"errors":1,"warnings":2,"fixed":0},"findings":[{"code":"shear/unused_dependency","severity":"error","message":"unused dependency `idle`","file":"Cargo.toml","location":{"offset":78,"length":4},"help":"remove this dependency","fixable":true},{"code":"shear/unlinked_files","severity":"warning","message":"1 unlinked file in `fixture`\nsrc/orphan.rs","help":"delete this file","fixable":false},{"code":"shear/empty_files","severity":"warning","message":"1 empty file in `fixture`\nidle/src/lib.rs","help":"delete this file","fixable":false}]}"#;
+        let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                        [dependencies]\nidle = { path = \"idle\" }\n";
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+        let report = read_report(Some(1), raw, b"").unwrap();
+        let diagnostics = convert_findings(report.findings, dir.path()).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!((diagnostics[0].line, diagnostics[0].column), (7, 1));
+        assert!(diagnostics[0].message.starts_with("unused dependency `idle`"));
     }
 
     #[test]
