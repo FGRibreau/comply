@@ -321,7 +321,7 @@ pub fn lint_in_memory(
 /// so the full `LangDispatch::build` cost is paid at most once per language
 /// per session, not on every keystroke.
 /// Dir names are read below `root`.
-/// The CLI reads them below the repo.
+/// The LSP passes the file's match root, like the CLI.
 #[must_use = "diagnostics from in-memory lint must be reported"]
 pub(crate) fn lint_in_memory_with_dispatch(
     path: &std::path::Path,

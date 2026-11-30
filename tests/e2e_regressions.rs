@@ -1174,12 +1174,12 @@ fn a_foreign_repo_never_roots_an_untracked_project() {
 
 /// Diagnostics `comply lsp` publishes for `files` below `workspace`.
 /// Written `path:line rule`, paths below the workspace.
-/// `with_folder` announces the workspace at `initialize`.
+/// `initialize` announces `folders`, or none when empty.
 /// Bounded waits: a silent server fails.
 fn lsp_findings(
     workspace: &std::path::Path,
     files: &[&str],
-    with_folder: bool,
+    folders: &[&std::path::Path],
 ) -> std::collections::BTreeSet<String> {
     use std::io::{BufRead, Read, Write};
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_comply"))
@@ -1220,10 +1220,14 @@ fn lsp_findings(
     };
     let wait = std::time::Duration::from_secs(30);
     let root = format!("file://{}", workspace.display());
-    let folders = if with_folder {
-        serde_json::json!([{"uri": root, "name": "depot"}])
-    } else {
+    let folders: Vec<serde_json::Value> = folders
+        .iter()
+        .map(|folder| serde_json::json!({"uri": format!("file://{}", folder.display()), "name": "folder"}))
+        .collect();
+    let folders = if folders.is_empty() {
         serde_json::Value::Null
+    } else {
+        serde_json::Value::Array(folders)
     };
     send(serde_json::json!({
         "jsonrpc": "2.0",
@@ -1295,9 +1299,9 @@ fn on_lsp_rules(
 }
 
 #[test]
-fn lsp_reads_dirs_below_the_workspace_like_the_cli() {
+fn lsp_reads_dirs_below_the_repo_like_the_cli() {
     // Below `fixtures/`, the editor keeps the repo's dir names.
-    // With no workspace folder, the file's repo roots them.
+    // With or without a workspace folder, the repo roots them.
     let files: Vec<&str> = ROOT_DIR_FILES
         .iter()
         .map(|(path, _)| *path)
@@ -1316,11 +1320,49 @@ fn lsp_reads_dirs_below_the_workspace_like_the_cli() {
             cli.contains("lib/limits.ts:1 screaming-snake-for-constants"),
             "{cli:#?}"
         );
-        for workspace in [true, false] {
-            let lsp = on_lsp_rules(lsp_findings(root, &files, workspace));
-            assert_eq!(lsp, cli, "{parent}/depot, workspace folder: {workspace}");
+        for folders in [vec![root.as_path()], vec![]] {
+            let lsp = on_lsp_rules(lsp_findings(root, &files, &folders));
+            assert_eq!(lsp, cli, "{parent}/depot, workspace folders: {folders:?}");
         }
     }
+}
+
+#[test]
+fn lsp_reads_dirs_below_the_repo_in_any_workspace_folder() {
+    // A nested package opened alone, then two sibling folders.
+    // The repo sits below `test/`: a whole path reads it.
+    let dir = TempDir::new().unwrap();
+    let root = &dir.path().join("test/depot");
+    let files = ROOT_DIR_FILES.iter().chain(NESTED_PACKAGE_FILES);
+    write_files(
+        root,
+        files.map(|(path, content)| (path.to_string(), *content)),
+    );
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    let cli = on_lsp_rules(findings_below_repo(root, root, "."));
+    let sentinel = "lib/limits.ts:1 screaming-snake-for-constants";
+    assert!(cli.contains(sentinel), "{cli:#?}");
+    // The CLI findings of `opened`, written below `prefix`.
+    let cli_on = |prefix: &str, opened: &[&str]| -> std::collections::BTreeSet<String> {
+        cli.iter()
+            .filter_map(|finding| finding.strip_prefix(prefix))
+            .filter(|finding| {
+                let path = finding.split_once(':').map(|(path, _)| path);
+                opened.iter().any(|file| path == Some(*file))
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let proj = root.join("test/fixtures/proj");
+    let nested = ["src/limits.ts", "src/clump.js"];
+    let lsp = on_lsp_rules(lsp_findings(&proj, &nested, &[proj.as_path()]));
+    let expected = cli_on("test/fixtures/proj/", &nested);
+    assert_eq!(lsp, expected, "workspace folder: test/fixtures/proj");
+    let siblings = ["docs/limits.ts", "lib/limits.ts"];
+    let (docs, lib) = (root.join("docs"), root.join("lib"));
+    let lsp = on_lsp_rules(lsp_findings(root, &siblings, &[&docs, &lib]));
+    assert_eq!(lsp, cli_on("", &siblings), "workspace folders: docs, lib");
 }
 
 /// A one-crate workspace holding `files` (path, content).

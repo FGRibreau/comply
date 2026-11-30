@@ -49,7 +49,6 @@ pub async fn run() {
         client,
         config: RwLock::new(Arc::new(Config::default())),
         dispatch_cache: RwLock::new(FxHashMap::default()),
-        workspace_root: RwLock::new(None),
     });
     Server::new(stdin, stdout, socket).serve(service).await;
 }
@@ -68,8 +67,6 @@ struct Backend {
     client: Client,
     config: RwLock<Arc<Config>>,
     dispatch_cache: RwLock<FxHashMap<Language, Arc<LangDispatch<'static>>>>,
-    /// The editor's workspace folder, read at `initialize`.
-    workspace_root: RwLock<Option<PathBuf>>,
 }
 
 #[tower_lsp::async_trait]
@@ -79,11 +76,8 @@ impl LanguageServer for Backend {
         // params and load `comply.toml` from there. We prefer
         // workspace_folders (modern LSP), fall back to root_uri
         // (legacy), and finally to the cwd.
-        let workspace = workspace_anchor(&params);
-        let anchor = workspace
-            .clone()
+        let anchor = workspace_anchor(&params)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        *self.workspace_root.write().await = workspace;
         match Config::load_from(&anchor) {
             Ok(cfg) => {
                 *self.config.write().await = Arc::new(cfg);
@@ -203,11 +197,9 @@ impl Backend {
             }
         };
 
-        // The workspace folder, else the file's repo: never none.
-        let root =
-            self.workspace_root.read().await.clone().unwrap_or_else(|| {
-                crate::project::match_root_above(path.parent().unwrap_or(&path))
-            });
+        // The file's match root, as in the CLI.
+        // The workspace folders never change it.
+        let root = crate::project::match_root_above(path.parent().unwrap_or(&path));
         let diagnostics =
             engine::lint_in_memory_with_dispatch(&path, language, text, &cfg, &dispatch, &root);
         let lsp_diagnostics: Vec<LspDiagnostic> =
@@ -218,10 +210,9 @@ impl Backend {
     }
 }
 
-/// Pull the workspace root out of the LSP `initialize` params,
-/// preferring the modern `workspace_folders` field over the legacy
-/// `root_uri`. Returns `None` when the editor passed neither — the
-/// caller falls back to the cwd.
+/// The editor's workspace folder, where `comply.toml` is looked up.
+/// Prefers the modern `workspace_folders` over the legacy `root_uri`.
+/// `None` without either: the cwd then anchors the config.
 fn workspace_anchor(params: &InitializeParams) -> Option<PathBuf> {
     if let Some(folders) = &params.workspace_folders
         && let Some(first) = folders.first()
