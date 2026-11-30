@@ -22,7 +22,7 @@
 //! Workspaces are de-duplicated so we don't shell out twice for the same
 //! manifest when many `.rs` files share a parent crate.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::fs;
@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
-use crate::runner_helpers;
+use crate::runner_helpers::{self, OUTPUT_EXCERPT_CHARS};
 
 /// Stable comply rule id surfaced in diagnostics for unused-dependency
 /// findings. Mirrors the convention used by clippy/oxlint runners.
@@ -70,25 +70,26 @@ pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
 /// argument because shear honors `CARGO_MANIFEST_DIR` and the cwd more
 /// reliably than its `PATH` argument when invoked from a child process.
 fn lint_workspace(workspace: &Path) -> Result<Vec<Diagnostic>> {
-    let output = Command::new("cargo")
-        .args(["shear", "--format=json"])
-        .current_dir(workspace)
-        .output()
-        .with_context(|| format!("failed to invoke `cargo shear` in {}", workspace.display()))?;
-    let report =
-        read_report(output.status.code(), &output.stdout, &output.stderr).map_err(|failure| {
-            crate::toolchain::ToolchainError::Unusable {
-                what: format!(
-                    "cargo shear could not check {}; no dependency was checked.\n{failure}",
-                    workspace.display()
-                ),
-            }
-        })?;
+    let mut cmd = Command::new("cargo");
+    cmd.args(["shear", "--format=json"]).current_dir(workspace);
+    let tool = format!("`cargo shear` in {}", workspace.display());
+    let unusable = |failure: String| crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "cargo shear could not check {}; no dependency was checked.\n{failure}",
+            workspace.display()
+        ),
+    };
+    let Some(output) = runner_helpers::run_bounded(&mut cmd, SHEAR_TIMEOUT, &tool)? else {
+        let limit = SHEAR_TIMEOUT.as_secs();
+        return Err(unusable(format!("It ran past {limit}s.")).into());
+    };
+    let report = read_report(output.status.code(), &output.stdout, &output.stderr)
+        .map_err(|failure| unusable(failure.to_string()))?;
     convert_findings(report.findings, workspace)
 }
 
-/// Cap, in characters, on the quoted `cargo shear` output.
-const OUTPUT_EXCERPT_CHARS: usize = 2000;
+/// How long `cargo shear` may run on one workspace.
+const SHEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Why `cargo shear` checked nothing.
 #[derive(Debug, thiserror::Error)]

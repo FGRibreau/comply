@@ -9,7 +9,7 @@
 //! Rules still run on the full file so context-dependent checks work;
 //! only the reporting step is filtered.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -63,10 +63,9 @@ pub fn diag_in_diff(diag: &Diagnostic, changed: &ChangedLines) -> bool {
 /// available — callers treat that as "no prefix stripping needed".
 #[must_use]
 pub fn git_repo_root() -> Option<PathBuf> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    let out = crate::files::run_git(&mut cmd, "git rev-parse --show-toplevel").ok()?;
     if !out.status.success() {
         return None;
     }
@@ -83,14 +82,12 @@ pub fn git_repo_root() -> Option<PathBuf> {
 fn run_git_diff(args: &[&str]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.args(args);
-    let out = cmd
-        .output()
-        .context("failed to invoke git for --diff-only — is git on PATH?")?;
+    let out = crate::files::run_git(&mut cmd, "git for --diff-only")?;
     if !out.status.success() {
         bail!(
             "git {args:?} failed (exit {}): {}",
             out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::runner_helpers::excerpt(&out.stderr)
         );
     }
     Ok(out.stdout)

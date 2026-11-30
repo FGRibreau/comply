@@ -12,20 +12,137 @@
 //! now `runner_helpers::probe_binary("cargo", &["shear", "--version"])`,
 //! which is one line.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use wait_timeout::ChildExt;
 
 use crate::files::SourceFile;
+
+/// How long a version probe may run.
+/// A rustup proxy may first install a pinned toolchain.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long one git query may run.
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Most bytes comply keeps from one tool stream.
+pub(crate) const OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Cap, in characters, on the tool output an error quotes.
+pub(crate) const OUTPUT_EXCERPT_CHARS: usize = 2000;
+
+/// How long a stream may outlive its tool.
+/// A process the tool started may hold it.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// True if running `<cmd> <args...>` succeeds. Used by every runner's
 /// `is_available()` to test for the presence of the underlying CLI tool.
 /// Errors (binary not on PATH, exec failure) all collapse to `false`.
 #[must_use]
 pub fn probe_binary(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd)
-        .args(args)
-        .output()
-        .is_ok_and(|out| out.status.success())
+    run_bounded(Command::new(cmd).args(args), PROBE_TIMEOUT, cmd)
+        .ok()
+        .flatten()
+        .is_some_and(|out| out.status.success())
+}
+
+/// Runs `cmd` with its output captured, for at most `timeout`.
+/// `None` when it ran past `timeout` and was killed.
+pub(crate) fn run_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    tool: &str,
+) -> Result<Option<Output>> {
+    run_capped(cmd, None, timeout, tool, OUTPUT_BYTES)
+}
+
+/// `run_bounded`, fed `stdin`, keeping `cap` bytes of each stream.
+/// Each stream is read on its own thread.
+/// A tool blocked on a full pipe never exits.
+pub(crate) fn run_capped(
+    cmd: &mut Command,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+    tool: &str,
+    cap: u64,
+) -> Result<Option<Output>> {
+    let input = if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = cmd
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to invoke {tool}"))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // A tool that never reads must not block comply.
+        std::thread::spawn(move || pipe.write_all(&bytes));
+    }
+    let stdout = spawn_reader(child.stdout.take(), cap);
+    let stderr = spawn_reader(child.stderr.take(), cap);
+    let Some(status) = child
+        .wait_timeout(timeout)
+        .with_context(|| format!("failed to wait for {tool}"))?
+    else {
+        child.kill().ok();
+        child.wait().ok();
+        return Ok(None);
+    };
+    let stdout = collect(&stdout, tool, "stdout", cap)?;
+    let stderr = collect(&stderr, tool, "stderr", cap)?;
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+/// A stream's kept bytes, and whether it overflowed.
+type Kept = (Vec<u8>, bool);
+
+/// Reads `pipe` on a thread, keeping its first `cap` bytes.
+/// The rest is drained, so the tool never blocks.
+fn spawn_reader(pipe: Option<impl Read + Send + 'static>, cap: u64) -> mpsc::Receiver<Kept> {
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut did_overflow = false;
+        if let Some(mut pipe) = pipe {
+            (&mut pipe).take(cap).read_to_end(&mut kept).ok();
+            let rest = std::io::copy(&mut pipe, &mut std::io::sink());
+            did_overflow = rest.is_ok_and(|rest| rest > 0);
+        }
+        send.send((kept, did_overflow)).ok();
+    });
+    receive
+}
+
+/// The bytes `reader` kept of `stream`, once `tool` exited.
+fn collect(reader: &mpsc::Receiver<Kept>, tool: &str, stream: &str, cap: u64) -> Result<Vec<u8>> {
+    let Ok((kept, did_overflow)) = reader.recv_timeout(DRAIN_GRACE) else {
+        bail!("{tool} exited, but a process it started held its {stream} open");
+    };
+    if did_overflow {
+        bail!("{tool} wrote more than {cap} bytes to {stream}");
+    }
+    Ok(kept)
+}
+
+/// The start of `output`, for an error to quote.
+pub(crate) fn excerpt(output: &[u8]) -> String {
+    String::from_utf8_lossy(output)
+        .trim()
+        .chars()
+        .take(OUTPUT_EXCERPT_CHARS)
+        .collect()
 }
 
 /// Walk parents of `path` to the root of the *cargo workspace* it
@@ -112,6 +229,71 @@ mod tests {
             "definitely-not-a-real-binary-xyz",
             &["--version"]
         ));
+    }
+
+    // A tool writing past the pipe buffer still finishes.
+    // An undrained pipe would block it until the deadline.
+    #[test]
+    fn run_bounded_drains_output_past_the_pipe_buffer() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 4000 ]; do printf '%050d\\n' $i; i=$((i + 1)); done",
+        ]);
+        let output = run_bounded(&mut cmd, Duration::from_secs(30), "sh")
+            .expect("wait must not error")
+            .expect("child must complete, not time out");
+        assert!(output.status.success());
+        assert!(output.stdout.len() > 200_000, "{}", output.stdout.len());
+    }
+
+    #[test]
+    fn run_capped_refuses_a_stream_past_its_cap() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 5000 /dev/zero"]);
+        let error = run_capped(&mut cmd, None, Duration::from_secs(30), "sh", 1000).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("more than 1000 bytes to stdout"), "{message}");
+    }
+
+    #[test]
+    fn run_bounded_gives_up_past_its_deadline() {
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let output = run_bounded(&mut cmd, Duration::from_millis(300), "sleep").unwrap();
+        assert!(output.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    // A grandchild keeps stdout open once the tool exits.
+    // comply stops waiting when the grace runs out.
+    #[test]
+    fn run_bounded_refuses_a_stream_a_grandchild_holds() {
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo ok"]);
+        let error = run_bounded(&mut cmd, Duration::from_secs(20), "sh").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("held its stdout open"), "{message}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn run_capped_feeds_stdin() {
+        let mut cmd = Command::new("cat");
+        let input = Some(b"ping".to_vec());
+        let output = run_capped(&mut cmd, input, Duration::from_secs(30), "cat", OUTPUT_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.stdout, b"ping");
+    }
+
+    #[test]
+    fn excerpt_keeps_the_first_characters() {
+        let long = "é".repeat(OUTPUT_EXCERPT_CHARS.saturating_add(10));
+        let quoted = excerpt(long.as_bytes());
+        assert_eq!(quoted.chars().count(), OUTPUT_EXCERPT_CHARS);
     }
 
     #[test]

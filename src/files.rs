@@ -377,17 +377,16 @@ fn complyignore_in(dir: &Path) -> Option<Gitignore> {
 
 /// The absolute root of the repository that holds `dir`.
 fn git_toplevel(dir: &Path) -> Result<PathBuf> {
-    let output = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .context("failed to invoke git — is git installed and on PATH?")?;
+        .args(["rev-parse", "--show-toplevel"]);
+    let output = run_git(&mut cmd, "git rev-parse --show-toplevel")?;
     if !output.status.success() {
         bail!(
             "git rev-parse --show-toplevel failed (exit {}): {}",
             output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::runner_helpers::excerpt(&output.stderr)
         );
     }
     let top = std::str::from_utf8(&output.stdout)
@@ -579,17 +578,25 @@ fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
 /// Spawn git, validate exit status, then classify the output paths.
 /// Centralizes the bail-on-error pattern so future git modes can't forget it.
 fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
-    let output = cmd
-        .output()
-        .context("failed to invoke git — is git installed and on PATH?")?;
+    let output = run_git(&mut cmd, label)?;
     if !output.status.success() {
         bail!(
             "{label} failed (exit {}): {}",
             output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::runner_helpers::excerpt(&output.stderr)
         );
     }
     parse_git_output(&output.stdout)
+}
+
+/// Runs the git `cmd` named `label`, within `GIT_TIMEOUT`.
+pub(crate) fn run_git(cmd: &mut Command, label: &str) -> Result<std::process::Output> {
+    let timeout = crate::runner_helpers::GIT_TIMEOUT;
+    let tool = format!("{label} — is git installed and on PATH?");
+    match crate::runner_helpers::run_bounded(cmd, timeout, &tool)? {
+        Some(output) => Ok(output),
+        None => bail!("{label} ran past {}s", timeout.as_secs()),
+    }
 }
 
 /// Parses the NUL-separated paths of `-z` git output.

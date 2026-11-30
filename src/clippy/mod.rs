@@ -27,29 +27,15 @@ use schema::{CargoMessage, RustcDiagnostic, RustcSpan};
 /// The manifest file of a cargo package.
 const MANIFEST: &str = "Cargo.toml";
 
-/// How long the `cargo clippy --version` probe may run.
-/// A rustup proxy may first install a pinned toolchain.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long one cargo pass may run.
+/// A cold build of a large workspace is slow.
+const CLIPPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Whether `cargo clippy` runs, probed once per process.
 pub fn is_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let probe = Command::new("cargo")
-            .args(["clippy", "--version"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
-        probe
-            .ok()
-            .and_then(|child| {
-                crate::oxlint::drain_and_wait(child, PROBE_TIMEOUT, "cargo clippy --version")
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|output| output.status.success())
-    })
+    *AVAILABLE
+        .get_or_init(|| crate::runner_helpers::probe_binary("cargo", &["clippy", "--version"]))
 }
 
 /// Clippy findings on `files`, remapped to comply rules.
@@ -392,9 +378,17 @@ fn invoke_clippy(
     cmd.env(key, val);
     use_sqlx_query_cache(&mut cmd, workspace);
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("failed to invoke `cargo clippy` for {}", manifest.display()))?;
+    let tool = format!("`cargo clippy` for {}", manifest.display());
+    let Some(output) = crate::runner_helpers::run_bounded(&mut cmd, CLIPPY_TIMEOUT, &tool)? else {
+        return Err(crate::toolchain::ToolchainError::Unusable {
+            what: format!(
+                "cargo ran past {}s on {}; no Rust file there was linted",
+                CLIPPY_TIMEOUT.as_secs(),
+                manifest.display()
+            ),
+        }
+        .into());
+    };
 
     // The exit code is not read here.
     // Clippy exits non-zero on findings and on build failures.
@@ -459,7 +453,7 @@ fn ensure_compiled(workspace: &Path, output: &std::process::Output) -> Result<()
         return Ok(());
     }
     let detail = if errors.is_empty() {
-        String::from_utf8_lossy(&output.stderr).trim().to_owned()
+        crate::runner_helpers::excerpt(&output.stderr)
     } else {
         errors
             .into_iter()
@@ -504,20 +498,15 @@ const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120
 /// Globs, path dependencies and `exclude` all count.
 fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
     let manifest = workspace.join(MANIFEST);
-    let child = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version=1",
-            "--manifest-path",
-        ])
-        .arg(&manifest)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to invoke `cargo metadata`")?;
-    let output = crate::oxlint::drain_and_wait(child, METADATA_TIMEOUT, "cargo metadata")?;
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "metadata",
+        "--no-deps",
+        "--format-version=1",
+        "--manifest-path",
+    ])
+    .arg(&manifest);
+    let output = crate::runner_helpers::run_bounded(&mut cmd, METADATA_TIMEOUT, "cargo metadata")?;
     let unusable = |detail: String| crate::toolchain::ToolchainError::Unusable {
         what: format!(
             "cargo metadata could not read the workspace {}; no Rust file was linted.\n{detail}",
@@ -529,8 +518,7 @@ fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
         return Err(unusable(format!("It ran past {limit}s.")).into());
     };
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(unusable(stderr).into());
+        return Err(unusable(crate::runner_helpers::excerpt(&output.stderr)).into());
     }
     let metadata: schema::Metadata =
         serde_json::from_slice(&output.stdout).context("failed to parse `cargo metadata`")?;

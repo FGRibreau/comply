@@ -29,14 +29,14 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
         .filter(|f| f.language == Language::Rust)
         .collect();
 
-    if !ts_files.is_empty() && oxlint_available() {
+    if !ts_files.is_empty() && crate::oxlint::is_available() {
         match run_oxlint_fix(&ts_files, config) {
             Ok(()) => runs += 1,
             Err(e) => eprintln!("comply: oxlint --fix failed: {e:#}"),
         }
     }
 
-    if !rs_files.is_empty() && clippy_available() {
+    if !rs_files.is_empty() && crate::clippy::is_available() {
         runs += run_clippy_fix(&rs_files, config)?;
     }
 
@@ -137,20 +137,6 @@ fn parses(path: &Path, text: &str) -> bool {
     }
 }
 
-fn oxlint_available() -> bool {
-    Command::new("oxlint")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn clippy_available() -> bool {
-    Command::new("cargo")
-        .args(["clippy", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 /// Spawn `oxlint --fix --config <generated> -- <files>` on the TS/JS
 /// batch. We pass the same generated oxlintrc the lint mode uses, so
 /// `--fix` only edits rules comply considers active. Without the
@@ -191,7 +177,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
     let mut runs = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
-    let mut skipped: Vec<String> = Vec::new();
+    let mut skipped: Vec<&Path> = Vec::new();
 
     for (workspace, files_in_ws) in workspaces {
         match workspace {
@@ -205,7 +191,7 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
             }
             None => {
                 for f in files_in_ws {
-                    skipped.push(f.path.display().to_string());
+                    skipped.push(&f.path);
                 }
             }
         }
@@ -214,9 +200,9 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
     if !skipped.is_empty() {
         eprintln!(
             "comply: clippy --fix skipped {} loose file(s) — no Cargo.toml \
-             in any ancestor: {}",
+             in any ancestor:{}",
             skipped.len(),
-            skipped.join(", ")
+            crate::toolchain::named_paths(&skipped, crate::toolchain::NAMED_FILES)
         );
     }
 

@@ -4456,27 +4456,8 @@ fn a_batch_oxlint_did_not_count_is_unanalyzed() {
 #[cfg(unix)]
 #[test]
 fn json_output_names_each_unanalyzed_file() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"fx\",\"private\":true}\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/a.ts"), "export const A = 1;\n").unwrap();
-    fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
-    common::without_type_aware_rules(root);
-    let bin = stub_oxlint("echo '{\"diagnostics\": [], \"number_of_files\": 0}'");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
-    let output = common::comply()
-        .current_dir(root)
-        .env("PATH", std::env::join_paths(dirs).unwrap())
-        .args(["--json", "."])
-        .output()
-        .unwrap();
+    let none = "echo '{\"diagnostics\": [], \"number_of_files\": 0}'";
+    let output = run_stubbed_batch(none, &["--json", "."]);
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(2), "{stdout}");
     let findings: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
@@ -4489,6 +4470,61 @@ fn json_output_names_each_unanalyzed_file() {
     assert!(path.ends_with("src/a.ts"), "{stdout}");
     let message = refused[0]["message"].as_str().unwrap();
     assert!(message.contains("oxlint linted only 0"), "{stdout}");
+}
+
+/// `comply <args>` on a lone `src/a.ts`.
+/// oxlint runs the shell `lint`.
+#[cfg(unix)]
+fn run_stubbed_batch(lint: &str, args: &[&str]) -> std::process::Output {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        "{\"name\":\"fx\",\"private\":true}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/a.ts"), "export const A = 1;\n").unwrap();
+    fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
+    common::without_type_aware_rules(root);
+    let bin = stub_oxlint(lint);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    common::comply()
+        .current_dir(root)
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+// oxlint crashes with a 100 KB stderr.
+// The error quotes only its start.
+#[cfg(unix)]
+#[test]
+fn an_oxlint_crash_quotes_a_bounded_stderr() {
+    let crash = "head -c 100000 /dev/zero | tr '\\0' x >&2\nexit 3";
+    let output = run_stubbed_batch(crash, &["."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("oxlint crashed (exit 3): xxx"), "{stderr}");
+    assert!(stderr.len() < 10_000, "{} bytes", stderr.len());
+}
+
+// oxlint exits, but its child keeps stdout open.
+// comply stops waiting instead of hanging with it.
+#[cfg(unix)]
+#[test]
+fn an_oxlint_child_holding_stdout_stops_the_run() {
+    let started = std::time::Instant::now();
+    let held = "sleep 40 &\necho '{\"diagnostics\": [], \"number_of_files\": 1}'";
+    let output = run_stubbed_batch(held, &["."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("held its stdout open"), "{stderr}");
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
 }
 
 // `.eslintignore` drops `gen.ts` and `out/` from a full scan.

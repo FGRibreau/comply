@@ -34,7 +34,7 @@
 //! It carries no type annotation to analyze.
 
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -257,12 +257,7 @@ fn no_tsconfig(
 /// Whether `node` is on PATH. Cached for the process lifetime.
 fn node_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    })
+    *AVAILABLE.get_or_init(|| crate::runner_helpers::probe_binary("node", &["--version"]))
 }
 
 /// Where a machine-wide typescript-go can sit, in search order.
@@ -400,42 +395,16 @@ fn run_sidecar_within(
         .with_context(|| format!("failed to write sidecar to {}", sidecar_path.display()))?;
     let _cleanup = TempFile(&sidecar_path);
 
-    let mut child = Command::new("node")
-        .arg(&sidecar_path)
-        .current_dir(project_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to spawn node for the type-aware sidecar")?;
-
-    // A response can outgrow the pipe buffer.
-    // Draining it only after the wait deadlocks.
-    let mut out_pipe = child.stdout.take().context("sidecar stdout unavailable")?;
-    let mut err_pipe = child.stderr.take().context("sidecar stderr unavailable")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        out_pipe.read_to_string(&mut buf).map(|_| buf)
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = err_pipe.read_to_string(&mut buf);
-        buf
-    });
-
-    child
-        .stdin
-        .take()
-        .context("sidecar stdin unavailable")?
-        .write_all(request.as_bytes())
-        .context("failed to send request to the type-aware sidecar")?;
-
-    let Some(_status) = child
-        .wait_timeout(timeout)
-        .context("failed to wait for the type-aware sidecar")?
+    let mut cmd = Command::new("node");
+    cmd.arg(&sidecar_path).current_dir(project_dir);
+    let Some(output) = crate::runner_helpers::run_capped(
+        &mut cmd,
+        Some(request.as_bytes().to_vec()),
+        timeout,
+        "node for the type-aware sidecar",
+        crate::runner_helpers::OUTPUT_BYTES,
+    )?
     else {
-        let _ = child.kill();
-        let _ = child.wait();
         return Err(ToolchainError::Unusable {
             what: format!(
                 "the type-aware sidecar did not answer within {}s and was killed, so no \
@@ -448,13 +417,8 @@ fn run_sidecar_within(
         .into());
     };
 
-    let stdout = out_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("the type-aware sidecar output reader panicked"))?
-        .context("failed to read sidecar output")?;
-
-    let response: SidecarResponse = serde_json::from_str(&stdout).with_context(|| {
-        let stderr = err_reader.join().unwrap_or_default();
+    let response: SidecarResponse = serde_json::from_slice(&output.stdout).with_context(|| {
+        let stderr = crate::runner_helpers::excerpt(&output.stderr);
         format!("failed to parse type-aware sidecar output. sidecar stderr: {stderr}")
     })?;
     Ok(response)

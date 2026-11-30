@@ -24,10 +24,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
-use wait_timeout::ChildExt;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
@@ -51,12 +50,7 @@ const PANIC_CHARS: usize = 300;
 /// Check if oxlint binary is on PATH. Result is cached for the process lifetime.
 pub fn is_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("oxlint")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    })
+    *AVAILABLE.get_or_init(|| crate::runner_helpers::probe_binary("oxlint", &["--version"]))
 }
 
 /// Invoke oxlint on the given TS/JS files and return unified diagnostics.
@@ -559,12 +553,12 @@ fn invoke_oxlint(
         cmd.arg(&f.path);
     }
 
-    let child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to invoke oxlint — install it with: npm install -g oxlint")?;
-    let Some(output) = drain_and_wait(child, OXLINT_BATCH_TIMEOUT, "oxlint")? else {
+    let Some(output) = crate::runner_helpers::run_bounded(
+        &mut cmd,
+        OXLINT_BATCH_TIMEOUT,
+        "oxlint — install it with: npm install -g oxlint",
+    )?
+    else {
         return Ok(None);
     };
 
@@ -573,55 +567,10 @@ fn invoke_oxlint(
         bail!(
             "oxlint crashed (exit {}): {}",
             output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr)
+            crate::runner_helpers::excerpt(&output.stderr)
         );
     }
     Ok(Some(output))
-}
-
-/// Wait for `child` up to `timeout`, draining its stdout/stderr on dedicated
-/// threads. Returns `Ok(None)` if the child was killed for exceeding `timeout`.
-///
-/// The threads are load-bearing: `wait_timeout` only polls the process and
-/// never reads the pipes, so a child that writes past the OS pipe buffer
-/// (~64 KiB) blocks on `write()` and can never exit — a deadlock that surfaces
-/// as a spurious timeout on any project with enough diagnostics to overflow it.
-pub(crate) fn drain_and_wait(
-    mut child: std::process::Child,
-    timeout: Duration,
-    tool: &str,
-) -> Result<Option<std::process::Output>> {
-    let mut stdout_pipe = child.stdout.take().expect("child stdout must be piped");
-    let mut stderr_pipe = child.stderr.take().expect("child stderr must be piped");
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
-    let Some(status) = child
-        .wait_timeout(timeout)
-        .with_context(|| format!("failed to wait for {tool}"))?
-    else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stdout_reader.join();
-        let _ = stderr_reader.join();
-        return Ok(None);
-    };
-
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    Ok(Some(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    }))
 }
 
 /// Parse oxlint JSON output bytes into unified Diagnostic structs.
@@ -661,7 +610,7 @@ fn parse_oxlint_output(
                 return Err(parse_err).with_context(|| {
                     format!(
                         "failed to parse oxlint JSON output. oxlint stderr: {}",
-                        String::from_utf8_lossy(stderr)
+                        crate::runner_helpers::excerpt(stderr)
                     )
                 });
             }
@@ -1142,35 +1091,6 @@ mod tests {
             "no-floating-promises",
             Path::new("src/foo.ts")
         ));
-    }
-
-    #[test]
-    fn drain_and_wait_does_not_deadlock_on_output_exceeding_pipe_buffer() {
-        // A child that writes ~200 KiB — far past the ~64 KiB OS pipe buffer —
-        // then exits 0. Without draining the pipes on threads, oxlint blocks on
-        // write() and `wait_timeout` never sees it exit (issue: svix-webhooks
-        // timed out at 45s despite finishing in <1s). It must complete, not
-        // time out, and its full output must be captured.
-        let child = Command::new("sh")
-            .args([
-                "-c",
-                "i=0; while [ $i -lt 4000 ]; do printf '%050d\\n' $i; i=$((i + 1)); done",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
-
-        let output = drain_and_wait(child, Duration::from_secs(30), "sh")
-            .expect("wait must not error")
-            .expect("child must complete, not time out");
-
-        assert!(output.status.success());
-        assert!(
-            output.stdout.len() > 200_000,
-            "expected full output, got {} bytes",
-            output.stdout.len()
-        );
     }
 
     #[test]
