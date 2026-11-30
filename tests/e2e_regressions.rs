@@ -1039,6 +1039,38 @@ fn dir_verdicts_ignore_a_stray_package_json_above_the_repo() {
     assert_eq!(pwd, in_sub, "cd test && comply $PWD");
 }
 
+#[test]
+fn a_sibling_scope_never_roots_at_the_working_dir() {
+    // `a/` is not above `../b`: it never roots the scan.
+    // Rooted at `a/`, `b` leaves its Cargo workspace.
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    write_files(
+        repo,
+        [
+            (
+                "depot/Cargo.toml".to_string(),
+                "[workspace]\nmembers = [\"b\"]\n",
+            ),
+            (
+                "depot/a/package.json".to_string(),
+                r#"{"name":"a","private":true}"#,
+            ),
+            (
+                "depot/b/Cargo.toml".to_string(),
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+        ],
+    );
+    git(repo, &["init", "-q"]);
+    git(repo, &["add", "-A"]);
+    let depot = &repo.join("depot");
+    assert_eq!(
+        findings_below_repo(repo, &depot.join("a"), "../b"),
+        findings_below_repo(repo, depot, "b"),
+        "cd depot/a && comply ../b"
+    );
+}
 
 /// Findings of `rule` for `comply <args> --json` run in `cwd`.
 fn rule_findings(cwd: &std::path::Path, args: &[&str], rule: &str) -> usize {

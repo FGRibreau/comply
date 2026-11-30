@@ -7602,7 +7602,16 @@ pub(crate) fn walk_up_finding(start: &Path, target: &str) -> Option<PathBuf> {
 /// `comply .` in a subdir then finds what `comply $PWD` finds.
 /// Dirs above the working dir come back absolute.
 fn walk_up(start: &Path, found: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    if let Some(dir) = start.ancestors().find(|dir| found(dir)) {
+    // `../b` lists `..`, then `""`, the working dir.
+    // The working dir is not above `../b`: it is skipped.
+    let climbs = start
+        .components()
+        .take_while(|part| *part == std::path::Component::ParentDir)
+        .count();
+    let mut spelled = start
+        .ancestors()
+        .take_while(|dir| dir.components().count() >= climbs);
+    if let Some(dir) = spelled.find(|dir| found(dir)) {
         return Some(dir.to_path_buf());
     }
     if start.is_absolute() {
@@ -7611,6 +7620,7 @@ fn walk_up(start: &Path, found: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     cwd.ancestors()
         .skip(1)
+        .skip(climbs)
         .find(|dir| found(dir))
         .map(Path::to_path_buf)
 }
@@ -8167,6 +8177,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Tests run in the crate dir.
+    // It is above `x`, not above `../x`.
+    #[test]
+    fn a_walk_from_dotdot_skips_the_working_dir() {
+        let in_crate_dir = "tests/e2e_regressions.rs";
+        assert_eq!(
+            walk_up_finding(Path::new("x"), in_crate_dir),
+            Some(PathBuf::new())
+        );
+        assert_eq!(walk_up_finding(Path::new("../x"), in_crate_dir), None);
+        assert_eq!(walk_up_finding(Path::new("../../x"), in_crate_dir), None);
     }
 
     use super::*;
