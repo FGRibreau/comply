@@ -76,6 +76,12 @@ pub(crate) fn run_capped(
     } else {
         Stdio::null()
     };
+    #[cfg(unix)]
+    {
+        // Its own group lets a kill reach what it starts.
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(input)
         .stdout(Stdio::piped())
@@ -92,12 +98,13 @@ pub(crate) fn run_capped(
         .wait_timeout(timeout)
         .with_context(|| format!("failed to wait for {tool}"))?
     else {
+        kill_group(child.id());
         child.kill().ok();
         child.wait().ok();
         return Ok(None);
     };
-    let stdout = collect(&stdout, tool, "stdout", cap)?;
-    let stderr = collect(&stderr, tool, "stderr", cap)?;
+    let stdout = collect(&stdout, tool, "stdout", cap, child.id())?;
+    let stderr = collect(&stderr, tool, "stderr", cap, child.id())?;
     Ok(Some(Output {
         status,
         stdout,
@@ -126,8 +133,16 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>, cap: u64) -> mpsc::Rec
 }
 
 /// The bytes `reader` kept of `stream`, once `tool` exited.
-fn collect(reader: &mpsc::Receiver<Kept>, tool: &str, stream: &str, cap: u64) -> Result<Vec<u8>> {
+/// A held stream kills the group `leader` headed.
+fn collect(
+    reader: &mpsc::Receiver<Kept>,
+    tool: &str,
+    stream: &str,
+    cap: u64,
+    leader: u32,
+) -> Result<Vec<u8>> {
     let Ok((kept, did_overflow)) = reader.recv_timeout(DRAIN_GRACE) else {
+        kill_group(leader);
         bail!("{tool} exited, but a process it started held its {stream} open");
     };
     if did_overflow {
@@ -135,6 +150,33 @@ fn collect(reader: &mpsc::Receiver<Kept>, tool: &str, stream: &str, cap: u64) ->
     }
     Ok(kept)
 }
+
+/// How long the `kill` of a process group may run.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Kills the process group `leader` heads.
+/// std reaches no group, so the `kill` tool does.
+/// A failed kill leaves the group running.
+#[cfg(unix)]
+fn kill_group(leader: u32) {
+    let group = format!("-{leader}");
+    let killer = Command::new("kill")
+        .args(["-s", "KILL", "--", &group])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut killer) = killer
+        && !matches!(killer.wait_timeout(KILL_TIMEOUT), Ok(Some(_)))
+    {
+        killer.kill().ok();
+        killer.wait().ok();
+    }
+}
+
+/// No process group exists off Unix.
+#[cfg(not(unix))]
+fn kill_group(_leader: u32) {}
 
 /// The start of `output`, for an error to quote.
 pub(crate) fn excerpt(output: &[u8]) -> String {
@@ -247,13 +289,47 @@ mod tests {
         assert!(output.stdout.len() > 200_000, "{}", output.stdout.len());
     }
 
+    // A stopped tool leaves `sleep` behind.
+    // The tool ran past its deadline, or `sleep` held stdout.
+    // comply kills `sleep` too: its FIFO then reads EOF.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_tool_leaves_nothing_running() {
+        let cases = [
+            ("sleep 30 2> fifo & wait", Duration::from_secs(2)),
+            ("sleep 30 2> fifo & echo ok", Duration::from_secs(20)),
+        ];
+        for (script, timeout) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("fifo");
+            let made = run_bounded(Command::new("mkfifo").arg(&fifo), PROBE_TIMEOUT, "mkfifo");
+            assert!(made.unwrap().is_some_and(|out| out.status.success()));
+            let (send, receive) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let mut sink = Vec::new();
+                let read =
+                    std::fs::File::open(&fifo).and_then(|mut fifo| fifo.read_to_end(&mut sink));
+                send.send(read.is_ok()).ok();
+            });
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).current_dir(dir.path());
+            assert!(!matches!(run_bounded(&mut cmd, timeout, "sh"), Ok(Some(_))));
+            // The FIFO ends once `sleep` dies.
+            let ended = receive.recv_timeout(Duration::from_secs(5));
+            assert_eq!(ended, Ok(true), "{script}: sleep outlived comply");
+        }
+    }
+
     #[test]
     fn run_capped_refuses_a_stream_past_its_cap() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 5000 /dev/zero"]);
         let error = run_capped(&mut cmd, None, Duration::from_secs(30), "sh", 1000).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("more than 1000 bytes to stdout"), "{message}");
+        assert!(
+            message.contains("more than 1000 bytes to stdout"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -283,9 +359,15 @@ mod tests {
     fn run_capped_feeds_stdin() {
         let mut cmd = Command::new("cat");
         let input = Some(b"ping".to_vec());
-        let output = run_capped(&mut cmd, input, Duration::from_secs(30), "cat", OUTPUT_BYTES)
-            .unwrap()
-            .unwrap();
+        let output = run_capped(
+            &mut cmd,
+            input,
+            Duration::from_secs(30),
+            "cat",
+            OUTPUT_BYTES,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(output.stdout, b"ping");
     }
 
