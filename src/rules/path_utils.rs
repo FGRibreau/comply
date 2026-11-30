@@ -56,17 +56,33 @@ pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
     })
 }
 
+/// `path` absolute and canonical, through its nearest ancestor on disk.
+/// An empty `path` is the working dir.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    let path = dot_if_empty(path);
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let on_disk = path.ancestors().find(|base| base.exists()).unwrap_or(&path);
+    let mut real = canonicalize_cached(on_disk);
+    if let Ok(rest) = path.strip_prefix(on_disk) {
+        real.extend(rest.components());
+    }
+    real
+}
+
 /// `dir` and its ancestors, up to `stop` or `/`.
-/// Compared canonical, two spellings of `stop` still meet.
+/// Both read canonical: two spellings of `stop` still meet.
+/// A dir outside `stop` ends the walk.
 /// A relative `dir` climbs past the working dir.
 /// An empty `dir` or `stop` is the working dir.
 pub fn ancestors_up_to(dir: &Path, stop: Option<&Path>) -> impl Iterator<Item = PathBuf> + use<> {
-    let stop = stop.map(canonicalize_cached);
-    let dir = dot_if_empty(dir);
-    let mut next = Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let stop = stop.map(real_path);
+    let mut next = Some(real_path(dir));
     std::iter::from_fn(move || {
         let current = next.take()?;
-        if stop.as_ref() != Some(&canonicalize_cached(&current)) {
+        if stop.as_ref().is_some_and(|stop| !current.starts_with(stop)) {
+            return None;
+        }
+        if stop.as_ref() != Some(&current) {
             next = current.parent().map(Path::to_path_buf);
         }
         Some(current)
@@ -3394,14 +3410,23 @@ mod aux_path_tests {
     #[cfg(unix)]
     #[test]
     fn ancestors_stop_at_the_bound_whatever_its_spelling() {
-        let (_dir, real, link) = symlinked_dir();
+        let (dir, real, link) = symlinked_dir();
         std::fs::create_dir_all(real.join("a/b")).unwrap();
+        // A link into the bound meets it.
+        // A dir outside the bound never climbs.
+        let into = dir.path().join("into");
+        std::os::unix::fs::symlink(real.join("a/b"), &into).unwrap();
+        let walk: Vec<PathBuf> = ancestors_up_to(&into, Some(&real)).collect();
+        assert_eq!(walk, [real.join("a/b"), real.join("a"), real.clone()]);
+        assert_eq!(ancestors_up_to(dir.path(), Some(&real)).count(), 0);
         let walk: Vec<PathBuf> =
             ancestors_up_to(&real.join("a/b"), Some(&link.join("a"))).collect();
         assert_eq!(walk, [real.join("a/b"), real.join("a")]);
         let walk: Vec<PathBuf> =
             ancestors_up_to(&link.join("a/b"), Some(&real.join("a"))).collect();
-        assert_eq!(walk, [link.join("a/b"), link.join("a")]);
+        assert_eq!(walk, [real.join("a/b"), real.join("a")]);
+        let walk: Vec<PathBuf> = ancestors_up_to(&link.join("a/new"), Some(&real)).collect();
+        assert_eq!(walk, [real.join("a/new"), real.join("a"), real.clone()]);
         // A relative dir climbs past the working dir.
         let cwd = std::env::current_dir().unwrap();
         let root = cwd.parent().unwrap();

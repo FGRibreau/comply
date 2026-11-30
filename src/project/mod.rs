@@ -5190,8 +5190,8 @@ impl ProjectCtx {
             "vite.config.cjs",
         ];
 
-        // The config dirs come back absolute: so must the target.
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        // The config dirs come back canonical: so must the target.
+        let path = crate::rules::path_utils::real_path(path);
         self.config_dirs(&path).any(|d| {
             TEST_CONFIG_FILES.iter().any(|name| {
                 std::fs::read_to_string(d.join(name))
@@ -8129,6 +8129,24 @@ mod tests {
             ..ProjectCtx::default()
         };
         assert!(ctx.resolves_into_gitignored_path(&real.join("src/a.ts"), "../dist/b.js"));
+    }
+
+    // Config dirs read canonical: either spelling of the target matches.
+    #[cfg(unix)]
+    #[test]
+    fn a_global_setup_matches_whatever_its_spelling() {
+        let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
+        let config = "export default { test: { globalSetup: './global-setup.ts' } };\n";
+        std::fs::write(real.join("vitest.config.ts"), config).unwrap();
+        std::fs::write(real.join("global-setup.ts"), "export function setup() {}\n").unwrap();
+        let ctx = ProjectCtx {
+            project_root: Some(link.clone()),
+            ..ProjectCtx::default()
+        };
+        for dir in [&real, &link] {
+            let path = dir.join("global-setup.ts");
+            assert!(ctx.is_vitest_global_setup_file(&path), "{}", path.display());
+        }
     }
 
     // A package.json above the repo never roots the project.
