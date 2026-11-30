@@ -3116,7 +3116,7 @@ pub struct DrizzleConfig {
 #[derive(Debug, Default)]
 pub struct ProjectCtx {
     pub project_root: Option<PathBuf>,
-    /// Nearest `.git` at or above the scanned files, `None` outside a repo.
+    /// The repo above the files, when it tracks their project.
     pub repo_root: Option<PathBuf>,
     pub workspace_roots: Vec<PathBuf>,
     pub package_json: Option<Arc<PackageJson>>,
@@ -3472,9 +3472,7 @@ impl ProjectCtx {
 
         let mut ctx = ProjectCtx {
             project_root: root.clone(),
-            repo_root: common_ancestor(files)
-                .and_then(|start| walk_up_finding(&start, ".git"))
-                .map(|dir| dot_if_empty(&dir).to_path_buf()),
+            repo_root: common_ancestor(files).and_then(|start| repo_root_above(&start)),
             workspace_roots,
             package_json: pkg.clone(),
             tsconfig: tsc.clone(),
@@ -7182,26 +7180,104 @@ pub(crate) fn detect_match_root(files: &[&SourceFile]) -> Option<PathBuf> {
     common_ancestor(files).map(|start| match_root_above(&start))
 }
 
-/// The nearest dir at or above `start` holding a `.git`.
+/// The repo above `start`, when it tracks the project.
 /// Else the project root above `start`.
 /// Never empty: the working dir is spelled `.`.
 pub(crate) fn match_root_above(start: &Path) -> PathBuf {
-    walk_up_finding(start, ".git").map_or_else(
-        || project_root_above(start),
-        |dir| dot_if_empty(&dir).to_path_buf(),
-    )
+    repo_root_above(start).unwrap_or_else(|| project_root_above(start))
+}
+
+/// The nearest dir at or above `start` holding a `.git`.
+/// Kept only when git tracks a file of the project.
+/// Never empty: the working dir is spelled `.`.
+pub(crate) fn repo_root_above(start: &Path) -> Option<PathBuf> {
+    let repo = dot_if_empty(&walk_up_finding(start, ".git")?).to_path_buf();
+    let project = project_root_above(start);
+    (project == repo || git_tracks_files_below(&project)).then_some(repo)
 }
 
 /// The first dir up from `start` with a `package.json` or a `.git`.
 /// The repo bounds the walk: no package.json above it roots the project.
-/// Else `start` itself.
+/// A `.git` alone, tracking nothing below `start`, is foreign.
+/// Then, as with no marker at all, `start` itself.
 /// Never empty: the working dir is spelled `.`.
 pub(crate) fn project_root_above(start: &Path) -> PathBuf {
     let root = walk_up(start, |dir| {
         dir.join("package.json").exists() || dir.join(".git").exists()
     })
     .unwrap_or_else(|| start.to_path_buf());
-    dot_if_empty(&root).to_path_buf()
+    let root = dot_if_empty(&root).to_path_buf();
+    let foreign = root.join(".git").exists()
+        && !root.join("package.json").exists()
+        && !start.join(".git").exists()
+        && !git_tracks_files_below(start);
+    if foreign {
+        dot_if_empty(start).to_path_buf()
+    } else {
+        root
+    }
+}
+
+/// Time `git ls-files` gets to list a first file.
+const GIT_LS_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cap on the first line read from `git ls-files`.
+const GIT_LS_FILES_LINE_MAX: u64 = 4096;
+
+/// Most dirs whose git verdict the memo holds.
+const GIT_TRACKED_MEMO_MAX: usize = 256;
+
+/// True when git tracks a file at or below `dir`.
+/// git finds the repo from `dir`: `GIT_CEILING_DIRECTORIES` holds.
+/// One `git ls-files` per dir and per run.
+fn git_tracks_files_below(dir: &Path) -> bool {
+    static MEMO: OnceLock<Mutex<FxHashMap<PathBuf, bool>>> = OnceLock::new();
+    let dir = dot_if_empty(dir);
+    let key = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let memo = MEMO.get_or_init(Mutex::default);
+    if let Some(&tracked) = memo.lock().ok().as_ref().and_then(|m| m.get(&key)) {
+        return tracked;
+    }
+    let tracked = lists_a_tracked_file(&key);
+    if let Ok(mut held) = memo.lock() {
+        if held.len() >= GIT_TRACKED_MEMO_MAX {
+            held.clear();
+        }
+        held.insert(key, tracked);
+    }
+    tracked
+}
+
+/// Reads the first file `git ls-files` lists in `dir`.
+/// Git then stops on the closed pipe, else at the timeout.
+/// `GIT_DIR` or `GIT_WORK_TREE` skip the repo search.
+fn lists_a_tracked_file(dir: &Path) -> bool {
+    use std::io::{BufRead, Read};
+    let Ok(mut child) = std::process::Command::new("git")
+        .args(["ls-files", "--", "."])
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            let mut first = std::io::BufReader::new(stdout).take(GIT_LS_FILES_LINE_MAX);
+            let read = first.read_until(b'\n', &mut line);
+            let _ = sender.send(read.is_ok() && !line.is_empty());
+        });
+    }
+    let tracked = receiver.recv_timeout(GIT_LS_FILES_TIMEOUT).unwrap_or(false);
+    let _ = child.kill();
+    let _ = child.wait();
+    tracked
 }
 
 fn common_ancestor(files: &[&SourceFile]) -> Option<PathBuf> {
@@ -7934,28 +8010,77 @@ mod tests {
         assert!(project.in_fuzz_crate(&root.join("fuzz/fuzz_targets/parse.rs")));
     }
 
-    // A package.json in a repo roots the project, not the dir names.
+    /// Runs `git <args>` in `dir`.
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    // A tracked package.json roots the project, not the dir names.
+    // An untracked one roots the dir names too.
     #[test]
-    fn a_nested_package_keeps_its_dirs_below_the_repo() {
+    fn a_nested_package_keeps_its_dirs_below_the_repo_once_tracked() {
+        for tracked in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let repo = dir.path();
+            std::fs::write(repo.join("README.md"), "x\n").unwrap();
+            let proj = repo.join("test/fixtures/proj");
+            std::fs::create_dir_all(proj.join("src")).unwrap();
+            std::fs::write(proj.join("package.json"), "{}").unwrap();
+            let path = proj.join("src/limits.ts");
+            std::fs::write(&path, "export const maxUsers = 10;\n").unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["add", if tracked { "-A" } else { "README.md" }]);
+            let file = SourceFile {
+                path: path.clone(),
+                language: crate::files::Language::TypeScript,
+            };
+            let ctx = ProjectCtx::load(&[&file], &Config::default());
+            let root = if tracked { repo } else { proj.as_path() };
+            assert_eq!(ctx.project_root.as_deref(), Some(proj.as_path()));
+            assert_eq!(ctx.match_root(), Some(root), "tracked: {tracked}");
+            assert_eq!(detect_match_root(&[&file]).as_deref(), Some(root));
+            let language = crate::files::Language::TypeScript;
+            let file_ctx = crate::rules::file_ctx::FileCtx::build(&path, "", language, &ctx);
+            assert_eq!(file_ctx.path_segments.in_test_dir, tracked);
+        }
+    }
+
+    // A repo above that tracks none of the project's files.
+    #[test]
+    fn a_foreign_repo_never_roots_an_untracked_project() {
         let dir = TempDir::new().unwrap();
-        let repo = dir.path();
-        std::fs::create_dir(repo.join(".git")).unwrap();
-        let proj = repo.join("test/fixtures/proj");
-        std::fs::create_dir_all(proj.join("src")).unwrap();
-        std::fs::write(proj.join("package.json"), "{}").unwrap();
-        let path = proj.join("src/limits.ts");
-        std::fs::write(&path, "export const maxUsers = 10;\n").unwrap();
-        let file = SourceFile {
-            path: path.clone(),
-            language: crate::files::Language::TypeScript,
-        };
-        let ctx = ProjectCtx::load(&[&file], &Config::default());
-        assert_eq!(ctx.project_root.as_deref(), Some(proj.as_path()));
-        assert_eq!(ctx.match_root(), Some(repo));
-        assert_eq!(detect_match_root(&[&file]).as_deref(), Some(repo));
-        let language = crate::files::Language::TypeScript;
+        let outer = dir.path();
+        std::fs::write(outer.join("notes.md"), "x\n").unwrap();
+        git(outer, &["init", "-q"]);
+        git(outer, &["add", "notes.md"]);
+        let app = outer.join("demos/app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        let manifest = app.join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname = \"app\"\n").unwrap();
+        let path = app.join("src/lib.rs");
+        std::fs::write(&path, "pub struct Config { pub port: u16 }\n").unwrap();
+        let files = [
+            SourceFile {
+                path: manifest,
+                language: crate::files::Language::Toml,
+            },
+            SourceFile {
+                path: path.clone(),
+                language: crate::files::Language::Rust,
+            },
+        ];
+        let refs: Vec<&SourceFile> = files.iter().collect();
+        let ctx = ProjectCtx::load(&refs, &Config::default());
+        assert_eq!(ctx.project_root.as_deref(), Some(app.as_path()));
+        assert_eq!(ctx.match_root(), Some(app.as_path()));
+        let language = crate::files::Language::Rust;
         let file_ctx = crate::rules::file_ctx::FileCtx::build(&path, "", language, &ctx);
-        assert!(file_ctx.path_segments.in_test_dir);
+        assert!(!file_ctx.path_segments.is_relaxed_dir);
     }
 
     // Rules read canonical paths; the root keeps the spelling it was given.
@@ -8000,11 +8125,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
         let repo = dir.path().join("test/depot");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
-        assert_eq!(project_root_above(&repo.join("src")), repo);
         let path = repo.join("src/lib.rs");
         std::fs::write(&path, "pub fn f() {}\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        assert_eq!(project_root_above(&repo.join("src")), repo);
         let file = SourceFile {
             path,
             language: crate::files::Language::Rust,

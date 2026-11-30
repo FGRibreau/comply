@@ -1000,6 +1000,7 @@ fn scans_root_at_the_repo_under_a_stray_package_json() {
         ],
     );
     git(repo, &["init", "-q"]);
+    git(repo, &["add", "-A"]);
     let full = findings_below_repo(repo, repo, ".");
     for sentinel in [
         "src/lib.rs:1 rust-impl-debug-on-public-types",
@@ -1028,8 +1029,19 @@ fn scans_root_at_the_repo_under_a_stray_package_json() {
 
 /// Findings of `rule` for `comply <args> --json` run in `cwd`.
 fn rule_findings(cwd: &std::path::Path, args: &[&str], rule: &str) -> usize {
+    rule_findings_with(cwd, args, rule, &[])
+}
+
+/// [`rule_findings`] with the extra environment `envs`.
+fn rule_findings_with(
+    cwd: &std::path::Path,
+    args: &[&str],
+    rule: &str,
+    envs: &[(&str, &std::path::Path)],
+) -> usize {
     let out = common::comply()
         .current_dir(cwd)
+        .envs(envs.iter().copied())
         .args(args)
         .arg("--json")
         .output()
@@ -1126,6 +1138,38 @@ fn a_karma_config_above_the_package_is_never_read() {
     }
     // Without a config, every cwd reports the spec.
     assert_eq!(without, vec![1; runs.len()], "{runs:?}");
+}
+
+#[test]
+fn a_foreign_repo_never_roots_an_untracked_project() {
+    // The repo above tracks none of the crate's files.
+    let dir = TempDir::new().unwrap();
+    let outer = dir.path();
+    fs::write(outer.join("notes.md"), "x\n").unwrap();
+    git(outer, &["init", "-q"]);
+    git(outer, &["add", "notes.md"]);
+    let app = outer.join("demos/app");
+    let lib = "pub struct Config {\n    pub port: u16,\n}\n";
+    write_files(
+        &app,
+        [
+            ("Cargo.toml".to_string(), LONE_CRATE),
+            ("src/lib.rs".to_string(), lib),
+        ],
+    );
+    let rule = "rust-impl-debug-on-public-types";
+    let absolute = app.to_str().unwrap();
+    for scope in [".", absolute] {
+        assert_eq!(rule_findings(&app, &[scope], rule), 1, "comply {scope}");
+    }
+    // Once tracked, the repo roots the crate below `demos/`.
+    git(outer, &["add", "-A"]);
+    for scope in [".", absolute] {
+        assert_eq!(rule_findings(&app, &[scope], rule), 0, "comply {scope}");
+        let ceiling = [("GIT_CEILING_DIRECTORIES", outer)];
+        let found = rule_findings_with(&app, &[scope], rule, &ceiling);
+        assert_eq!(found, 1, "comply {scope}, ceiling above the crate");
+    }
 }
 
 /// Diagnostics `comply lsp` publishes for `files` below `workspace`.
