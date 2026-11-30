@@ -507,6 +507,23 @@ fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
         .collect())
 }
 
+/// Each extension list, with the language it selects.
+const LANGUAGE_BY_EXTENSION: &[(&[&str], Language)] = &[
+    (TS_EXTENSIONS, Language::TypeScript),
+    (TSX_EXTENSIONS, Language::Tsx),
+    (JS_EXTENSIONS, Language::JavaScript),
+    (RUST_EXTENSIONS, Language::Rust),
+    (VUE_EXTENSIONS, Language::Vue),
+    (TOML_EXTENSIONS, Language::Toml),
+    (JSON_EXTENSIONS, Language::Json),
+    (CSS_EXTENSIONS, Language::Css),
+    (YAML_EXTENSIONS, Language::Yaml),
+    (SQL_EXTENSIONS, Language::Sql),
+    (MARKDOWN_EXTENSIONS, Language::Markdown),
+    (HTML_EXTENSIONS, Language::Html),
+    (DOCKERFILE_EXTENSIONS, Language::Dockerfile),
+];
+
 /// Returns None for unsupported extensions (silently skipped).
 /// Dirs above `root`, the match root, never name a language.
 fn classify(path: &Path, root: Option<&Path>) -> Option<SourceFile> {
@@ -530,35 +547,10 @@ fn classify(path: &Path, root: Option<&Path>) -> Option<SourceFile> {
         });
     }
     let language = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if TS_EXTENSIONS.contains(&ext) {
-            Language::TypeScript
-        } else if TSX_EXTENSIONS.contains(&ext) {
-            Language::Tsx
-        } else if JS_EXTENSIONS.contains(&ext) {
-            Language::JavaScript
-        } else if RUST_EXTENSIONS.contains(&ext) {
-            Language::Rust
-        } else if VUE_EXTENSIONS.contains(&ext) {
-            Language::Vue
-        } else if TOML_EXTENSIONS.contains(&ext) {
-            Language::Toml
-        } else if JSON_EXTENSIONS.contains(&ext) {
-            Language::Json
-        } else if CSS_EXTENSIONS.contains(&ext) {
-            Language::Css
-        } else if YAML_EXTENSIONS.contains(&ext) {
-            Language::Yaml
-        } else if SQL_EXTENSIONS.contains(&ext) {
-            Language::Sql
-        } else if MARKDOWN_EXTENSIONS.contains(&ext) {
-            Language::Markdown
-        } else if HTML_EXTENSIONS.contains(&ext) {
-            Language::Html
-        } else if DOCKERFILE_EXTENSIONS.contains(&ext) {
-            Language::Dockerfile
-        } else {
-            return None;
-        }
+        let (_, language) = LANGUAGE_BY_EXTENSION
+            .iter()
+            .find(|(exts, _)| exts.contains(&ext))?;
+        *language
     } else if path
         .file_name()
         .and_then(|n| n.to_str())
