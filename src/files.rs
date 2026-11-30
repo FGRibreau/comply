@@ -153,7 +153,7 @@ impl Language {
         }
         // Files with no extension (e.g. `Dockerfile`, `Dockerfile.prod`) must be
         // checked by name BEFORE the extension-based early-return below.
-        if name == "Dockerfile" || name.starts_with("Dockerfile.") {
+        if is_dockerfile_name(name) {
             return Some(Language::Dockerfile);
         }
         let ext = path.extension()?.to_str()?;
@@ -181,17 +181,17 @@ impl Language {
             Some(Language::Markdown)
         } else if HTML_EXTENSIONS.contains(&ext) {
             Some(Language::Html)
-        } else if DOCKERFILE_EXTENSIONS.contains(&ext)
-            || path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "Dockerfile" || n.starts_with("Dockerfile."))
-        {
+        } else if DOCKERFILE_EXTENSIONS.contains(&ext) || is_dockerfile_name(name) {
             Some(Language::Dockerfile)
         } else {
             None
         }
     }
+}
+
+/// `Dockerfile` or a `Dockerfile.<variant>` name.
+fn is_dockerfile_name(name: &str) -> bool {
+    name == "Dockerfile" || name.starts_with("Dockerfile.")
 }
 
 /// True when `path` holds JavaScript source rather than TypeScript. Rules use
@@ -544,16 +544,12 @@ fn classify(path: &Path) -> Option<SourceFile> {
             Language::Markdown
         } else if HTML_EXTENSIONS.contains(&ext) {
             Language::Html
-        } else if DOCKERFILE_EXTENSIONS.contains(&ext) {
+        } else if DOCKERFILE_EXTENSIONS.contains(&ext) || is_dockerfile_name(name) {
             Language::Dockerfile
         } else {
             return None;
         }
-    } else if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "Dockerfile" || n.starts_with("Dockerfile."))
-    {
+    } else if is_dockerfile_name(name) {
         Language::Dockerfile
     } else {
         return None;
@@ -586,6 +582,33 @@ mod tests {
             assert_eq!(lang_for(ext), Language::JavaScript);
         }
         assert_eq!(lang_for("rs"), Language::Rust);
+    }
+
+    // `classify` reads each file `Language::from_path` reads, the same way.
+    // One gap, on purpose: `Dockerfile.md` reads like `a.md`.
+    #[test]
+    fn classify_reads_each_file_that_from_path_reads() {
+        let exts = [
+            "", "ts", "tsx", "js", "rs", "vue", "toml", "json", "css", "yml", "sql", "md", "html",
+            "prod", "nginx", "conf", "x",
+        ];
+        for dir in ["", "nginx/"] {
+            for stem in ["Dockerfile", "a", "nginx"] {
+                let bare = (format!("{dir}{stem}"), None);
+                let dotted = exts.map(|ext| (format!("{dir}{stem}.{ext}"), Some(ext)));
+                for (path, ext) in std::iter::once(bare).chain(dotted) {
+                    let Some(language) = Language::from_path(Path::new(&path)) else {
+                        continue;
+                    };
+                    let like_a = ext
+                        .filter(|_| stem == "Dockerfile")
+                        .and_then(|ext| classify(Path::new(&format!("{dir}a.{ext}"))));
+                    let expected = like_a.map_or(language, |file| file.language);
+                    let got = classify(Path::new(&path)).map(|file| file.language);
+                    assert_eq!(got, Some(expected), "{path}");
+                }
+            }
+        }
     }
 
     #[test]

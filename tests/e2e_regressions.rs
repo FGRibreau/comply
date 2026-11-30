@@ -854,3 +854,26 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+// A `Dockerfile.<variant>` is a Dockerfile, staged or on disk.
+#[test]
+fn a_dockerfile_variant_is_linted() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Dockerfile.prod"),
+        "FROM alpine:3.20\nWORKDIR app\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    for mode in ["--staged", "."] {
+        common::comply()
+            .current_dir(root)
+            .arg(mode)
+            .assert()
+            .stdout(predicate::str::contains(
+                "Dockerfile.prod:2:1: error [dockerfile-absolute-workdir]",
+            ));
+    }
+}
