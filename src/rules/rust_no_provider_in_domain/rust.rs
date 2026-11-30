@@ -139,7 +139,7 @@ fn provider_named_by(
 /// code, or no provider is configured, so there is nothing to report.
 fn resolve_scope(ctx: &CheckCtx) -> Option<Vec<String>> {
     let domain_globs = ctx.config.string_list(super::META.id, "domain_globs", ctx.lang);
-    if !crate::rules::path_utils::matches_any_glob(ctx.path, &domain_globs) {
+    if !crate::rules::path_utils::matches_any_glob(ctx.relative_match_path(), &domain_globs) {
         return None;
     }
     let providers: Vec<String> = ctx
@@ -397,5 +397,21 @@ mod tests {
         assert_eq!(segments("TwilioClient"), ["twilio", "client"]);
         assert_eq!(segments("OpenAIClient"), ["open", "ai", "client"]);
         assert_eq!(segments("TWILIO_ACCOUNT_SID"), ["twilio", "account", "sid"]);
+    }
+
+    // `domain_globs` read the path below the root.
+    // Dirs above the root never match.
+    #[test]
+    fn domain_globs_read_the_path_below_the_root() {
+        let src = "struct TwilioNumber { twilio_phone_sid: String }";
+        let run = |root: &str, rel: &str| {
+            let mut project = crate::project::ProjectCtx::empty();
+            project.project_root = Some(std::path::PathBuf::from(root));
+            let file = crate::rules::file_ctx::default_static_file_ctx();
+            let path = std::path::Path::new(root).join(rel);
+            crate::rules::test_helpers::run_rule_with_ctx(&Check, src, path, &project, file)
+        };
+        assert!(run("/w/domain/depot", ADAPTER_PATH).is_empty());
+        assert!(!run("/w/depot", DOMAIN_PATH).is_empty());
     }
 }

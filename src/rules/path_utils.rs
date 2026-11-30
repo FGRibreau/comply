@@ -1974,6 +1974,7 @@ pub(crate) fn generated_relative_paths() -> Vec<String> {
 /// Each spelling of `rel`, with its scan mode's root.
 /// `p` is `--staged`, `./p` is `comply .`, `<root>/p` is `comply <root>`.
 /// Most roots sit under dirs that predicates name: `test/`, `fixtures/`, …
+/// The trap roots hold every dir name predicates read.
 #[cfg(test)]
 pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
     const ROOTS: &[&str] = &[
@@ -1983,9 +1984,8 @@ pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
         "/home/runner/work/app/app",
         "/builds/groupe/test/projet",
         "/w/app/test/lib/e2e/depot",
-        "/w/fixtures/components/ui/locales/lib/api/migrations/examples/__mocks__/depot",
-        "/w/fixtures/__fixtures__/mocks/__mocks__/generated/vendor/depot",
     ];
+    let trap_roots = crate::rules::test_helpers::trap_roots().iter();
     let mut out = vec![
         (PathBuf::from(rel), PathBuf::new()),
         (Path::new(".").join(rel), PathBuf::from(".")),
@@ -1993,6 +1993,8 @@ pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
     out.extend(
         ROOTS
             .iter()
+            .copied()
+            .chain(trap_roots.map(String::as_str))
             .map(|root| (Path::new(root).join(rel), PathBuf::from(root))),
     );
     out
@@ -3501,7 +3503,7 @@ mod aux_path_tests {
     }
 
     // `FileCtx` reads dir names below the root.
-    // The trap roots name fixtures/, mocks/, generated/ and vendor/.
+    // The trap roots name every dir it reads.
     #[test]
     fn segment_predicates_ignore_the_spelling_and_the_root() {
         use crate::rules::file_ctx::FileCtx;

@@ -75,12 +75,16 @@ fn is_cache_wrapper(expr: &Expression) -> bool {
     }
 }
 
+/// Reports `name`, unless the framework consumes that export.
 fn emit(
     name: &str,
     span: oxc_span::Span,
     ctx: &CheckCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if is_exempt_export(name, ctx.match_path()) {
+        return;
+    }
     let (line, column) = byte_offset_to_line_col(ctx.source, span.start as usize);
     diagnostics.push(Diagnostic {
         path: Arc::clone(&ctx.path_arc),
@@ -183,9 +187,6 @@ impl OxcCheck for Check {
                         if starts_with_uppercase(name) {
                             return;
                         }
-                        if is_exempt_export(name, ctx.path) {
-                            return;
-                        }
                         if !body_has_await_or_fetch(ctx.source, func.span()) {
                             return;
                         }
@@ -217,9 +218,6 @@ impl OxcCheck for Check {
                             if starts_with_uppercase(name) {
                                 continue;
                             }
-                            if is_exempt_export(name, ctx.path) {
-                                continue;
-                            }
                             if !body_has_await_or_fetch(ctx.source, init.span()) {
                                 continue;
                             }
@@ -239,9 +237,6 @@ impl OxcCheck for Check {
                     let Some(id) = &func.id else { return };
                     let name = id.name.as_str();
                     if starts_with_uppercase(name) {
-                        return;
-                    }
-                    if is_exempt_export(name, ctx.path) {
                         return;
                     }
                     if !body_has_await_or_fetch(ctx.source, func.span()) {
@@ -472,6 +467,18 @@ export async function generateMetadata() {
 }
 "#;
         assert!(run_next_at(src, "pages/api/users.ts").is_empty());
+    }
+
+    // The #1784 exemption keys on `pages/api/` below the project root.
+    // Elsewhere, a `handler` is a fetcher, whatever dirs sit above.
+    #[test]
+    fn still_flags_handler_outside_pages_api() {
+        let src = r#"export async function handler(query: string) {
+    const res = await fetch(`/api/search?q=${query}`)
+    return res.json()
+}
+"#;
+        assert_eq!(run_next_at(src, "app/search/page.tsx").len(), 1);
     }
 
     // Regression for #2208: `app/sitemap.ts` exports a framework-consumed

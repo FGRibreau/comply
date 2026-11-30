@@ -92,7 +92,7 @@ impl OxcCheck for Check {
             return;
         }
 
-        let path = ctx.path.to_string_lossy();
+        let path = ctx.relative_match_path().to_string_lossy();
         let is_android_file = path_matches(ctx, "android_path_patterns", &path);
         let is_ios_file = !is_android_file && path_matches(ctx, "ios_path_patterns", &path);
 
@@ -232,5 +232,25 @@ impl crate::rules::test_helpers::RunRule for Check {
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
         crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Platform globs read the path below the root.
+    // Dirs above the root never match.
+    #[test]
+    fn platform_globs_read_the_path_below_the_root() -> anyhow::Result<()> {
+        let src = "import { ToastAndroid } from 'react-native';\n";
+        let toml = "[rules.use-react-native-platform-components]\n\
+                    android_path_patterns = [\"**/android/**\"]\n";
+        let run = |root: &str, rel: &str| {
+            crate::rules::test_helpers::run_oxc_rule_under_root(&Check, src, root, rel, toml)
+        };
+        assert_eq!(run("/w/android/depot", "src/Toast.tsx")?.len(), 1);
+        assert!(run("/w/depot", "android/Toast.tsx")?.is_empty());
+        Ok(())
     }
 }

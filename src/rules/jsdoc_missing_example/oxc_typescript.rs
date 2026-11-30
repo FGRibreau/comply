@@ -29,7 +29,12 @@ impl OxcCheck for Check {
         let public_patterns = ctx
             .config
             .string_list("jsdoc-missing-example", "public_patterns", ctx.lang);
-        if !public_patterns.is_empty() && !crate::rules::path_utils::matches_any_glob(ctx.path, &public_patterns) {
+        if !public_patterns.is_empty()
+            && !crate::rules::path_utils::matches_any_glob(
+                ctx.relative_match_path(),
+                &public_patterns,
+            )
+        {
             return;
         }
 
@@ -169,5 +174,19 @@ mod tests {
             "/**\n * @deprecated Use `defineRobotsSchema()` instead.\n */\nexport function asSeoCollection(c: number): number {\n  return c;\n}",
         );
         assert!(d.is_empty());
+    }
+
+    // `public_patterns` read the path below the root.
+    // Dirs above the root never match.
+    #[test]
+    fn public_patterns_read_the_path_below_the_root() -> anyhow::Result<()> {
+        let src = "/**\n * Adds two numbers.\n */\nexport function add(a: number, b: number): number {\n  return a + b;\n}";
+        let toml = "[rules.jsdoc-missing-example]\npublic_patterns = [\"**/public/**\"]\n";
+        let run = |root: &str, rel: &str| {
+            crate::rules::test_helpers::run_oxc_rule_under_root(&Check, src, root, rel, toml)
+        };
+        assert!(run("/w/public/depot", "src/internal.ts")?.is_empty());
+        assert_eq!(run("/w/depot", "public/api.ts")?.len(), 1);
+        Ok(())
     }
 }

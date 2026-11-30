@@ -56,7 +56,7 @@ impl OxcCheck for Check {
         // `is_generated` covers the `@generated` banner and comply's path
         // signals; the globs cover the outputs that carry neither, such as a
         // Supabase `database.types.ts`.
-        if ctx.file.is_generated || matches_any_glob(ctx.path, &globs) {
+        if ctx.file.is_generated || matches_any_glob(ctx.relative_match_path(), &globs) {
             return Vec::new();
         }
 
@@ -274,10 +274,21 @@ export interface components {
         rel: &str,
         source: &str,
     ) -> Vec<crate::diagnostic::Diagnostic> {
-        let dir = tempfile::tempdir().expect("tempdir");
+        run_in_project_under("depot", generated, rel, source)
+    }
+
+    /// [`run_in_project`], with the project in `dir` below a temp dir.
+    fn run_in_project_under(
+        dir: &str,
+        generated: &[(&str, &str)],
+        rel: &str,
+        source: &str,
+    ) -> Vec<crate::diagnostic::Diagnostic> {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let root = parent.path().join(dir);
         let mut files = Vec::new();
         for (name, contents) in generated.iter().copied().chain([(rel, source)]) {
-            let path = dir.path().join(name);
+            let path = root.join(name);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
             std::fs::write(&path, contents).expect("write fixture");
             if let Some(language) = Language::from_path(&path) {
@@ -286,9 +297,9 @@ export interface components {
         }
         let refs: Vec<&SourceFile> = files.iter().collect();
         let mut project = ProjectCtx::for_test_with_files(&refs);
-        project.project_root = Some(dir.path().to_path_buf());
+        project.project_root = Some(root.clone());
 
-        let path = dir.path().join(rel);
+        let path = root.join(rel);
         let language = Language::from_path(&path).unwrap_or(Language::TypeScript);
         let file = FileCtx::build(&path, source, language, &project);
         if !super::super::META.applies_to_file(&file) {
@@ -299,6 +310,20 @@ export interface components {
 
     fn run_with_supabase(source: &str) -> Vec<crate::diagnostic::Diagnostic> {
         run_in_project(&[("src/database.types.ts", SUPABASE)], "src/user.ts", source)
+    }
+
+    // A repo named `openapi-client` is not codegen output.
+    #[test]
+    fn generated_globs_read_the_path_below_the_root() {
+        let source = "export interface Profile {\n\
+                        id: string;\n\
+                        email: string;\n\
+                        full_name: string | null;\n\
+                        created_at: string;\n\
+                      }";
+        let generated = [("src/database.types.ts", SUPABASE)];
+        let found = run_in_project_under("openapi-client", &generated, "src/user.ts", source);
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

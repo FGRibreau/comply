@@ -135,6 +135,12 @@ impl<'a> CheckCtx<'a> {
         &self.match_path
     }
 
+    /// `match_path` without its leading `/`: `src/x.ts`.
+    /// Config globs and file names read this form.
+    pub fn relative_match_path(&self) -> &Path {
+        self.match_path.strip_prefix("/").unwrap_or(&self.match_path)
+    }
+
     /// `match_path` below the file's nearest package.
     /// All of it when that package sits outside the root.
     pub fn below_package(&self) -> &Path {

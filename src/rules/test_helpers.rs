@@ -19,8 +19,10 @@
 
 #![cfg(test)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
@@ -35,19 +37,175 @@ use oxc_semantic::{Semantic, SemanticBuilder};
 
 /// A scan root under no dir name a predicate reads.
 const NEUTRAL_ROOT: &str = "/w/depot";
-/// A scan root under every dir name a predicate reads.
-const TRAP_ROOT: &str = concat!(
-    "/w/fixtures/__fixtures__/__testfixtures__/mocks/__mocks__/mock/generated/vendor",
-    "/test/tests/__tests__/test-d/dtslint/tap/spec/integration/e2e/fuzz_targets/benches",
-    "/examples/samples/scripts/tools/bin/cli/migrations/config/plugins/entities",
-    "/app/pages/routes/components/ui/lib/api/src/server/workers/functions/supabase/nginx",
-    "/locales/i18n/docs/dist/build/public/testing/node_modules/.storybook/depot",
-);
+
+/// The code whose literals name the dirs predicates read.
+const PREDICATE_SOURCES: [&str; 2] = ["src/rules", "src/project"];
+
+/// Calls that read a path one component at a time.
+const COMPONENT_READS: [&str; 4] = [
+    "as_os_str",
+    "components()",
+    "Component::Normal",
+    "OsStr::new",
+];
+
+/// Words that name a `const` list of dirs: `LOCALE_DIRS`.
+const DIR_LIST_WORDS: [&str; 3] = ["DIRS", "DIR_", "SEGMENTS"];
+
+/// The most bytes in one trap root.
+/// macOS caps a path at 1024 bytes, staged files included.
+const TRAP_ROOT_BYTES_MAX: usize = 640;
+
+/// Scan roots under every dir name a predicate reads.
+/// The names come from the predicates' literals, never by hand.
+pub(crate) fn trap_roots() -> &'static [String] {
+    static ROOTS: OnceLock<Result<Vec<String>, String>> = OnceLock::new();
+    match ROOTS.get_or_init(derive_trap_roots) {
+        Ok(roots) => roots,
+        Err(err) => panic!("deriving the trap roots: {err}"),
+    }
+}
+
+/// The dir names read in [`PREDICATE_SOURCES`], packed into roots.
+fn derive_trap_roots() -> Result<Vec<String>, String> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in PREDICATE_SOURCES {
+        for entry in ignore::Walk::new(crate_dir.join(dir)) {
+            let file = entry.map_err(|err| err.to_string())?.into_path();
+            if file.extension().is_some_and(|ext| ext == "rs") {
+                files.push(file);
+            }
+        }
+    }
+    // Tests wait on this parse: it uses every CPU.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut names = BTreeSet::new();
+    std::thread::scope(|scope| -> Result<(), String> {
+        let workers: Vec<_> = files
+            .chunks(files.len().div_ceil(threads).max(1))
+            .map(|part| scope.spawn(move || dir_names_read_in(part)))
+            .collect();
+        for worker in workers {
+            names.extend(worker.join().map_err(|_| "an extraction thread panicked")??);
+        }
+        Ok(())
+    })?;
+    if names.is_empty() {
+        return Err(format!("no dir name read in {PREDICATE_SOURCES:?}"));
+    }
+    Ok(pack_under_roots(&names))
+}
+
+/// [`dir_names_read_by`] over each file of `files`.
+fn dir_names_read_in(files: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(file).map_err(|err| err.to_string())?;
+        names.extend(dir_names_read_by(&source)?);
+    }
+    Ok(names)
+}
+
+/// Dir names `source` reads, outside test code.
+/// An edge-slash literal keeps its segments: `pages/api/`.
+/// A bare name counts near a component read.
+/// Or in a `const` list of dirs.
+fn dir_names_read_by(source: &str) -> Result<Vec<String>, String> {
+    let tree = crate::project::parse_rust_source(source).ok_or("a source that parses")?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut names = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+        if node.kind() != "string_literal" {
+            continue;
+        }
+        let text = node
+            .utf8_text(source.as_bytes())
+            .map_err(|err| err.to_string())?;
+        let literal = text.trim_start_matches('"').trim_end_matches('"');
+        let name = if literal.starts_with('/') || literal.ends_with('/') {
+            let segments: Vec<&str> = literal.split('/').filter(|s| !s.is_empty()).collect();
+            let all_dirs = !segments.is_empty() && segments.iter().all(|s| is_dir_name(s));
+            all_dirs.then(|| segments.join("/"))
+        } else {
+            let row = node.start_position().row;
+            let is_read = || reads_components_near(&lines, row) || is_in_dir_list(node, source);
+            (is_dir_name(literal) && is_read()).then(|| literal.to_string())
+        };
+        // Parent walks are costly. Only a name pays the cfg check.
+        let in_tests =
+            || crate::rules::rust_helpers::cfg_gates_compilation(node, source.as_bytes(), "test");
+        names.extend(name.filter(|_| !in_tests()));
+    }
+    Ok(names)
+}
+
+/// True when `name` can be one dir of a path.
+fn is_dir_name(name: &str) -> bool {
+    let is_name_byte = |b: u8| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b);
+    !matches!(name, "" | "." | "..") && name.len() <= 64 && name.bytes().all(is_name_byte)
+}
+
+/// True when a line up to `row` reads path components.
+fn reads_components_near(lines: &[&str], row: usize) -> bool {
+    lines
+        .iter()
+        .take(row.saturating_add(1))
+        .skip(row.saturating_sub(4))
+        .any(|line| COMPONENT_READS.iter().any(|read| line.contains(read)))
+}
+
+/// True when `node` sits in a `const` list of dirs.
+/// A `static` one counts too.
+fn is_in_dir_list(node: tree_sitter::Node, source: &str) -> bool {
+    let mut scope = node.parent();
+    while let Some(decl) = scope {
+        if matches!(decl.kind(), "const_item" | "static_item") {
+            let name = decl.child_by_field_name("name");
+            let name = name.and_then(|name| name.utf8_text(source.as_bytes()).ok());
+            return name.is_some_and(|name| DIR_LIST_WORDS.iter().any(|word| name.contains(word)));
+        }
+        scope = decl.parent();
+    }
+    false
+}
+
+/// `names` packed under roots of at most [`TRAP_ROOT_BYTES_MAX`] bytes.
+/// A name already inside a longer one is left out.
+fn pack_under_roots(names: &BTreeSet<String>) -> Vec<String> {
+    const TAIL: &str = "/depot";
+    let inside = |name: &str, other: &str| {
+        name != other && format!("/{other}/").contains(&format!("/{name}/"))
+    };
+    let mut roots: Vec<String> = Vec::new();
+    for name in names {
+        if names.iter().any(|other| inside(name, other)) {
+            continue;
+        }
+        let joined = roots
+            .last()
+            .map_or(usize::MAX, |root| root.len().saturating_add(name.len()));
+        if joined.saturating_add(TAIL.len()) >= TRAP_ROOT_BYTES_MAX {
+            roots.push(String::from("/w"));
+        }
+        if let Some(root) = roots.last_mut() {
+            root.push('/');
+            root.push_str(name);
+        }
+    }
+    for root in &mut roots {
+        root.push_str(TAIL);
+    }
+    roots
+}
 
 /// The dir of a project nested in its repo.
 const NESTED_PROJECT: &str = "nested";
 
-/// Asserts `run` finds the same under both roots.
+/// Asserts `run` finds the same under every root.
 /// The project and its indexed files are copied there.
 /// The project sits at each root, then one dir below.
 fn assert_same_findings_under_a_trap_root(
@@ -95,12 +253,14 @@ fn assert_same_findings_under_a_trap_root(
     };
     for nested in [None, Some(NESTED_PROJECT)] {
         let neutral = findings(NEUTRAL_ROOT, nested)?;
-        assert_eq!(
-            neutral,
-            findings(TRAP_ROOT, nested)?,
-            "{} under a root below dirs that predicates name, project in {nested:?}",
-            path.display()
-        );
+        for trap_root in trap_roots() {
+            assert_eq!(
+                neutral,
+                findings(trap_root, nested)?,
+                "{} under {trap_root}, project in {nested:?}",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -241,6 +401,26 @@ pub fn run_oxc_rule_with_toml(
     let mut ctx = CheckCtx::for_test(path.as_ref(), src);
     ctx.config = &config;
     run_oxc_check_in(check, &ctx)
+}
+
+/// [`run_oxc_rule_with_toml`] on `rel` below the scan root `root`.
+pub fn run_oxc_rule_under_root(
+    check: &dyn OxcCheck,
+    src: &str,
+    root: &str,
+    rel: &str,
+    toml: &str,
+) -> anyhow::Result<Vec<Diagnostic>> {
+    let dir = tempfile::TempDir::new()?;
+    std::fs::write(dir.path().join("comply.toml"), toml)?;
+    let config = crate::config::Config::load_from(dir.path())?;
+    let mut project = ProjectCtx::empty();
+    project.project_root = Some(PathBuf::from(root));
+    let path = Path::new(root).join(rel);
+    let lang = Language::from_path(&path).unwrap_or(Language::TypeScript);
+    let file = crate::rules::file_ctx::default_static_file_ctx();
+    let ctx = CheckCtx::new(&path, src, &config, &project, file, lang);
+    Ok(run_oxc_check_in(check, &ctx))
 }
 
 /// Parses `ctx.source`, then runs `check` behind the guard.
@@ -583,5 +763,60 @@ mod tests {
             !rule.meta.applies_to_file(&test_file),
             "skip_in_test_dir must suppress the rule inside __tests__/"
         );
+    }
+
+    // Each way a predicate names a dir counts.
+    // Test code does not.
+    #[test]
+    fn dir_names_come_from_the_predicates_literals() -> Result<(), String> {
+        let source = r#"
+const LOCALE_DIRS: &[&str] = &["/locale/", "langs"];
+const MESSAGES: &[&str] = &["oops"];
+fn label() -> &'static str { "routes" }
+fn is_api(path: &Path) -> bool {
+    path.to_string_lossy().contains("/pages/api/")
+}
+fn is_vendored(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "vendor" || c.as_os_str() == ".")
+}
+#[cfg(test)]
+mod tests { const X_DIRS: &[&str] = &["fixtures", "/spec/"]; }
+"#;
+        let mut names = dir_names_read_by(source)?;
+        names.sort_unstable();
+        assert_eq!(names, ["langs", "locale", "pages/api", "vendor"]);
+        Ok(())
+    }
+
+    // Roots stay under the cap and keep each name whole.
+    #[test]
+    fn packed_roots_hold_every_name_within_the_cap() {
+        let numbered = (0..200).map(|n| format!("dir{n}"));
+        let names: BTreeSet<String> = numbered
+            .chain(["pages/api", "api"].map(String::from))
+            .collect();
+        let roots = pack_under_roots(&names);
+        assert!(roots.len() > 1, "{roots:?}");
+        for root in &roots {
+            assert!(root.len() <= TRAP_ROOT_BYTES_MAX, "{root}");
+            assert!(
+                root.starts_with("/w/") && root.ends_with("/depot"),
+                "{root}"
+            );
+        }
+        let joined = roots.join("\n");
+        for name in ["dir0", "dir199", "pages/api"] {
+            assert!(joined.contains(&format!("/{name}/")), "{name} in {joined}");
+        }
+        assert_eq!(joined.matches("/api/").count(), 1, "{joined}");
+    }
+
+    // The roots name what the rules read, as `pages/api/`.
+    #[test]
+    fn trap_roots_name_the_dirs_rules_read() {
+        let roots = trap_roots().join("\n");
+        for name in ["pages/api", "__tests__", "vendor", "locale"] {
+            assert!(roots.contains(&format!("/{name}/")), "{name} in {roots}");
+        }
     }
 }

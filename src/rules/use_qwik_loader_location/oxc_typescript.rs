@@ -272,7 +272,7 @@ fn module_export_name<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
 /// True when the file path matches any configured glob for `key`. An invalid
 /// glob in config is skipped rather than aborting the rule.
 fn path_matches(ctx: &CheckCtx, key: &str) -> bool {
-    let path = ctx.path.to_string_lossy();
+    let path = ctx.relative_match_path().to_string_lossy();
     ctx.config
         .string_list(super::META.id, key, ctx.lang)
         .iter()
@@ -306,5 +306,24 @@ impl crate::rules::test_helpers::RunRule for Check {
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<crate::diagnostic::Diagnostic> {
         crate::rules::test_helpers::run_oxc_check(self, src, path, project, file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Route globs read the path below the root.
+    // Dirs above the root never match.
+    #[test]
+    fn route_globs_read_the_path_below_the_root() -> anyhow::Result<()> {
+        let src = "import { routeLoader$ } from '@builder.io/qwik-city';\n\
+                   export const useData = routeLoader$(() => 1);\n";
+        let run = |root: &str, rel: &str| {
+            crate::rules::test_helpers::run_oxc_rule_under_root(&Check, src, root, rel, "")
+        };
+        assert_eq!(run("/w/src/routes/depot", "src/components/index.ts")?.len(), 1);
+        assert!(run("/w/depot", "src/routes/index.ts")?.is_empty());
+        Ok(())
     }
 }

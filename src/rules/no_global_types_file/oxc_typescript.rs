@@ -16,7 +16,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        let path_str = ctx.path.to_string_lossy();
+        let path_str = ctx.relative_match_path().to_string_lossy();
 
         let is_forbidden = path_str == "types.ts"
             || path_str == "src/types.ts"
@@ -39,5 +39,24 @@ impl OxcCheck for Check {
             severity: Severity::Error,
             span: None,
         }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Names read the path below the root, whatever the root.
+    #[test]
+    fn names_read_the_path_below_the_root() -> anyhow::Result<()> {
+        let src = "export type Id = string;";
+        let run = |root: &str, rel: &str| {
+            crate::rules::test_helpers::run_oxc_rule_under_root(&Check, src, root, rel, "")
+        };
+        for root in ["/w/depot", "/w/src"] {
+            assert_eq!(run(root, "src/types.ts")?.len(), 1, "{root}");
+            assert!(run(root, "src/user/types.ts")?.is_empty(), "{root}");
+        }
+        Ok(())
     }
 }

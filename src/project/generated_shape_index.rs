@@ -57,7 +57,7 @@ pub struct GeneratedShapeIndex {
 impl GeneratedShapeIndex {
     /// Read every generated file among `candidates` and flatten its object
     /// types. `root` anchors the `origin` display paths; `None` leaves them
-    /// absolute. Dir names are read below `match_root`.
+    /// absolute. Dir names and globs are read below `match_root`.
     pub fn build(
         candidates: &[PathBuf],
         globs: &[String],
@@ -124,14 +124,15 @@ impl GeneratedShapeIndex {
 /// config's option types as a contract would put every project's `Options` type
 /// up for redeclaration.
 ///
-/// Dir names are read below `match_root`.
+/// Dir names and globs are read below `match_root`.
 fn is_generated_output(path: &Path, globs: &[String], match_root: Option<&Path>) -> bool {
     use crate::rules::path_utils::path_for_matching;
     let match_path = PathBuf::from(path_for_matching(path, match_root));
     if crate::rules::path_utils::is_config_file(&match_path) {
         return false;
     }
-    crate::rules::path_utils::matches_any_glob(path, globs)
+    let below_root = match_path.strip_prefix("/").unwrap_or(&match_path);
+    crate::rules::path_utils::matches_any_glob(below_root, globs)
         || crate::rules::file_ctx::is_generated_path(&match_path)
 }
 
@@ -372,6 +373,23 @@ mod tests {
             Some(dir.path()),
         );
         assert!(index.is_empty());
+    }
+
+    // A repo under a `codegen/` dir is not codegen output.
+    #[test]
+    fn globs_read_the_path_below_the_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("codegen/depot");
+        let index_of = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+            std::fs::write(&path, "export interface User { id: string; email: string }")
+                .expect("write fixture");
+            let globs = ["**/codegen/**".to_string()];
+            GeneratedShapeIndex::build(&[path], &globs, Some(&*root), Some(&*root))
+        };
+        assert!(index_of("src/domain.ts").is_empty());
+        assert!(!index_of("codegen/schema.ts").is_empty());
     }
 
     /// `openapi-ts.config.ts` configures the generator; it is not its output,

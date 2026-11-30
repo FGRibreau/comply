@@ -24,7 +24,9 @@ impl OxcCheck for Check {
         let paths = ctx
             .config
             .string_list(super::META.id, "paths", ctx.lang);
-        if !paths.is_empty() && !crate::rules::path_utils::matches_any_glob(ctx.path, &paths) {
+        if !paths.is_empty()
+            && !crate::rules::path_utils::matches_any_glob(ctx.relative_match_path(), &paths)
+        {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
@@ -405,5 +407,17 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    // The default `src/api/**` reads the path below the root.
+    #[test]
+    fn paths_read_the_path_below_the_root() -> anyhow::Result<()> {
+        let src = "function f(x: number) { const v = x ?? 0; return v; }";
+        let run = |root: &str, rel: &str| {
+            crate::rules::test_helpers::run_oxc_rule_under_root(&Check, src, root, rel, "")
+        };
+        assert!(run("/w/src/api/depot", "lib/t.ts")?.is_empty());
+        assert_eq!(run("/w/depot", "src/api/t.ts")?.len(), 1);
+        Ok(())
     }
 }
