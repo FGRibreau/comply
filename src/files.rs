@@ -690,6 +690,7 @@ mod tests {
             ("a.dockerfile", Some(Language::Dockerfile)),
             ("Dockerfile", Some(Language::Dockerfile)),
             ("Dockerfile.dockerfile", Some(Language::Dockerfile)),
+            // Masked by its extension: fixed in `fix/classify-nom-masque`.
             ("Dockerfile.prod", None),
             ("Dockerfile.", None),
             ("dockerfile", None),
