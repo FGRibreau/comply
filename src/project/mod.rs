@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::files::SourceFile;
 use crate::frameworks::FrameworkDef;
+use crate::rules::path_utils::dot_if_empty;
 
 pub mod eslint_ignore;
 pub mod generated_shape_index;
@@ -3471,7 +3472,9 @@ impl ProjectCtx {
 
         let mut ctx = ProjectCtx {
             project_root: root.clone(),
-            repo_root: common_ancestor(files).and_then(|start| walk_up_finding(&start, ".git")),
+            repo_root: common_ancestor(files)
+                .and_then(|start| walk_up_finding(&start, ".git"))
+                .map(|dir| dot_if_empty(&dir).to_path_buf()),
             workspace_roots,
             package_json: pkg.clone(),
             tsconfig: tsc.clone(),
@@ -7181,18 +7184,24 @@ pub(crate) fn detect_match_root(files: &[&SourceFile]) -> Option<PathBuf> {
 
 /// The nearest dir at or above `start` holding a `.git`.
 /// Else the project root above `start`.
+/// Never empty: the working dir is spelled `.`.
 pub(crate) fn match_root_above(start: &Path) -> PathBuf {
-    walk_up_finding(start, ".git").unwrap_or_else(|| project_root_above(start))
+    walk_up_finding(start, ".git").map_or_else(
+        || project_root_above(start),
+        |dir| dot_if_empty(&dir).to_path_buf(),
+    )
 }
 
 /// The first dir up from `start` with a `package.json` or a `.git`.
 /// The repo bounds the walk: no package.json above it roots the project.
 /// Else `start` itself.
+/// Never empty: the working dir is spelled `.`.
 pub(crate) fn project_root_above(start: &Path) -> PathBuf {
-    walk_up(start, |dir| {
+    let root = walk_up(start, |dir| {
         dir.join("package.json").exists() || dir.join(".git").exists()
     })
-    .unwrap_or_else(|| start.to_path_buf())
+    .unwrap_or_else(|| start.to_path_buf());
+    dot_if_empty(&root).to_path_buf()
 }
 
 fn common_ancestor(files: &[&SourceFile]) -> Option<PathBuf> {
@@ -8003,6 +8012,33 @@ mod tests {
         let ctx = ProjectCtx::load(&[&file], &Config::default());
         assert_eq!(ctx.project_root.as_deref(), Some(repo.as_path()));
         assert!(ctx.package_json.is_none());
+    }
+
+    // Bare paths below the cwd share the dir `""`.
+    #[test]
+    fn a_detected_root_is_never_empty() {
+        let absolute = std::env::current_dir().unwrap().join("src/a.ts");
+        let spellings = [
+            "a.ts",
+            "./a.ts",
+            "src/a.ts",
+            "./src/a.ts",
+            "test/b.ts",
+            "../a.ts",
+            absolute.to_str().unwrap(),
+        ];
+        for first in spellings {
+            for second in spellings {
+                let files = [first, second].map(|path| SourceFile {
+                    path: PathBuf::from(path),
+                    language: crate::files::Language::TypeScript,
+                });
+                let files: Vec<&SourceFile> = files.iter().collect();
+                for root in [detect_project_root(&files), detect_match_root(&files)] {
+                    assert_ne!(root.as_deref(), Some(Path::new("")), "{first} {second}");
+                }
+            }
+        }
     }
 
     use super::*;

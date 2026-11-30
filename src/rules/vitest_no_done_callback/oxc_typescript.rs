@@ -44,13 +44,10 @@ fn dir_has_karma_config(dir: &Path) -> bool {
     KARMA_CONFIG_NAMES.iter().any(|name| dir.join(name).is_file())
 }
 
-/// True when `path` sits in a subtree configured to run under Karma/Jasmine —
-/// i.e. a `karma.conf.*` exists in its directory or any ancestor up to (and
-/// including) the project root. In such a subtree the test runner is Jasmine,
-/// not Vitest, and `done` is the canonical async callback.
-///
-/// The walk is bounded by the nearest `package.json` directory; when no
-/// manifest is found it falls back to walking to the filesystem root.
+/// True when a `karma.conf.*` sits between `path` and its package.
+/// Karma's `processArgs` reads it from the cwd only.
+/// It lives in karma's `lib/cli.js`.
+/// npm scripts run in the package dir.
 fn runs_under_karma(ctx: &CheckCtx, path: &Path) -> bool {
     let Some(start) = path.parent() else {
         return false;

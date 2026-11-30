@@ -845,11 +845,6 @@ fn collect_all_diagnostics(
         let changed: Vec<&SourceFile> = discovered.iter().collect();
         let root = crate::project::detect_project_root(&changed)
             .unwrap_or_else(|| crate::project::project_root_above(std::path::Path::new(".")));
-        let root = if root.as_os_str().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            root
-        };
         full_project_files = files::discover(&cli::ScanMode::All(root))?;
         full_project_files.iter().collect()
     } else {

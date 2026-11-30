@@ -14,8 +14,6 @@
 //!    reached through `inherits = "…"` count, so a manifest that defines the
 //!    settings once on a base profile and inherits them is fine.
 
-use std::path::Path;
-
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, TextCheck};
 
@@ -227,14 +225,16 @@ fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
     let Some(root) = ctx.project.project_root.as_deref() else {
         return false;
     };
-    let Some(start) = ctx.path.parent().and_then(Path::parent) else {
+    let Some(manifest_dir) = ctx.path.parent() else {
         return false;
     };
     // Outside the project, whatever the spelling of the root.
-    if crate::rules::path_utils::relative_to_root(start, Some(root)).is_absolute() {
+    if crate::rules::path_utils::relative_to_root(manifest_dir, Some(root)).is_absolute() {
         return false;
     }
-    crate::rules::path_utils::ancestors_up_to(start, Some(root))
+    // The first dir holds this manifest.
+    crate::rules::path_utils::ancestors_up_to(manifest_dir, Some(root))
+        .skip(1)
         .any(|directory| directory.join("Cargo.toml").is_file())
 }
 
@@ -328,6 +328,22 @@ mod tests {
         let diagnostics =
             crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("rustfmt.toml"), "[workspace]\n"));
         assert!(diagnostics.is_empty());
+    }
+
+    // `comply .` lists `./Cargo.toml`, `--staged` lists `Cargo.toml`.
+    #[test]
+    fn flags_a_standalone_manifest_in_the_working_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let source = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+        for root in [Path::new("."), cwd.as_path()] {
+            let mut project = crate::project::ProjectCtx::default();
+            project.project_root = Some(root.to_path_buf());
+            for path in ["./Cargo.toml", "Cargo.toml"] {
+                let ctx = CheckCtx::for_test_with_project(Path::new(path), source, &project);
+                let found = crate::rules::test_helpers::run_text_check(&Check, &ctx);
+                assert_eq!(found.len(), 1, "{path} under {}", root.display());
+            }
+        }
     }
 
     #[test]

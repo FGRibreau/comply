@@ -27,9 +27,21 @@ thread_local! {
 /// A full memo empties before the next insert.
 const CANON_CACHE_MAX: usize = 4096;
 
+/// `dir`, or `.` when `dir` is empty.
+/// The parent of a bare `a.ts` is `""`: the working dir.
+pub(crate) fn dot_if_empty(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }
+}
+
 /// `std::fs::canonicalize(p)` with a per-thread memo, falling back to `p`
 /// itself on error (same as the previous inline `unwrap_or_else`).
+/// An empty `p` is the working dir.
 pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
+    let p = dot_if_empty(p);
     CANON_CACHE.with(|c| {
         if let Some(v) = c.borrow().get(p) {
             return v.clone();
@@ -47,8 +59,10 @@ pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
 /// `dir` and its ancestors, up to `stop` or `/`.
 /// Compared canonical, two spellings of `stop` still meet.
 /// A relative `dir` climbs past the working dir.
+/// An empty `dir` or `stop` is the working dir.
 pub fn ancestors_up_to(dir: &Path, stop: Option<&Path>) -> impl Iterator<Item = PathBuf> + use<> {
     let stop = stop.map(canonicalize_cached);
+    let dir = dot_if_empty(dir);
     let mut next = Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
     std::iter::from_fn(move || {
         let current = next.take()?;
@@ -263,11 +277,7 @@ pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path
     let Some(root) = root else {
         return Cow::Borrowed(path);
     };
-    let root = if root.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        root
-    };
+    let root = dot_if_empty(root);
     if let Ok(rel) = path.strip_prefix(root) {
         return Cow::Borrowed(rel);
     }
@@ -276,7 +286,7 @@ pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path
             return Cow::Borrowed(path);
         }
         // `comply .` run in a subdir of the root.
-        let Ok(abs) = std::path::absolute(path) else {
+        let Ok(abs) = std::path::absolute(dot_if_empty(path)) else {
             return Cow::Borrowed(path);
         };
         let rel = relative_to_root(&abs, Some(root));
@@ -3466,6 +3476,23 @@ mod aux_path_tests {
         let root = cwd.parent().unwrap();
         let walk: Vec<PathBuf> = ancestors_up_to(Path::new("src"), Some(root)).collect();
         assert_eq!(walk, [cwd.join("src"), cwd.clone(), root.to_path_buf()]);
+    }
+
+    // The parent of a bare `a.ts` is `""`.
+    #[test]
+    fn an_empty_dir_or_bound_is_the_working_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.parent().unwrap();
+        let walk: Vec<PathBuf> = ancestors_up_to(Path::new(""), Some(root)).collect();
+        assert_eq!(walk, [cwd.clone(), root.to_path_buf()]);
+        let walk: Vec<PathBuf> = ancestors_up_to(Path::new("src"), Some(Path::new(""))).collect();
+        assert_eq!(walk, [cwd.join("src"), cwd.clone()]);
+        assert_eq!(
+            canonicalize_cached(Path::new("")),
+            canonicalize_cached(&cwd)
+        );
+        let rel = relative_to_root(Path::new(""), Some(root));
+        assert_eq!(rel.as_ref(), Path::new(cwd.file_name().unwrap()));
     }
 
     /// One `framework` project per scan root. One per path is slow.

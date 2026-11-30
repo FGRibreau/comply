@@ -1026,6 +1026,108 @@ fn scans_root_at_the_repo_under_a_stray_package_json() {
     assert_eq!(pwd, in_sub, "cd test && comply $PWD");
 }
 
+/// Findings of `rule` for `comply <args> --json` run in `cwd`.
+fn rule_findings(cwd: &std::path::Path, args: &[&str], rule: &str) -> usize {
+    let out = common::comply()
+        .current_dir(cwd)
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "comply {args:?}: {stderr}"
+    );
+    let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("comply {args:?}: {err}: {stderr}"));
+    all.iter().filter(|f| f["ruleId"] == rule).count()
+}
+
+const LONE_CRATE: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+#[test]
+fn a_lone_crate_is_reported_in_every_scan_mode() {
+    // Its own manifest never makes the crate a workspace member.
+    let dir = TempDir::new().unwrap();
+    let depot = &dir.path().join("depot");
+    write_files(depot, [("Cargo.toml".to_string(), LONE_CRATE)]);
+    git(depot, &["init", "-q"]);
+    git(depot, &["add", "-A"]);
+    let pwd = depot.to_str().unwrap();
+    for (cwd, scope) in [
+        (depot.as_path(), "."),
+        (depot.as_path(), pwd),
+        (depot.as_path(), "--staged"),
+        (dir.path(), "depot"),
+    ] {
+        let found = rule_findings(cwd, &[scope], "cargo-release-profile-lto");
+        assert_eq!(found, 1, "comply {scope} in {}", cwd.display());
+    }
+}
+
+#[test]
+fn a_manifest_above_the_repo_never_makes_a_crate_a_member() {
+    // Each spelling of the crate stops at the repo.
+    let dir = TempDir::new().unwrap();
+    let stray = "[workspace]\nmembers = [\"r/crates/a\"]\n";
+    fs::write(dir.path().join("Cargo.toml"), stray).unwrap();
+    let repo = &dir.path().join("r");
+    write_files(repo, [("crates/a/Cargo.toml".to_string(), LONE_CRATE)]);
+    git(repo, &["init", "-q"]);
+    for scope in [
+        ".",
+        "./crates/a/Cargo.toml",
+        "crates/a/Cargo.toml",
+        "crates",
+    ] {
+        let found = rule_findings(repo, &[scope], "cargo-release-profile-lto");
+        assert_eq!(found, 1, "comply {scope}");
+    }
+}
+
+#[test]
+fn a_karma_config_above_the_package_is_never_read() {
+    // Karma reads `./karma.conf.*` from the cwd only.
+    // So the package bounds the walk.
+    let dir = TempDir::new().unwrap();
+    let repo = &dir.path().join("repo");
+    let workspace = r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#;
+    let app = r#"{"name":"app","version":"0.0.0","devDependencies":{"vitest":"^3.0.0"}}"#;
+    let karma = "module.exports = function (config) { config.set({}); };\n";
+    let spec = "import { it } from 'vitest';\nit('waits', (done) => { done(); });\n";
+    write_files(
+        repo,
+        [
+            ("package.json".to_string(), workspace),
+            ("packages/app/package.json".to_string(), app),
+            ("packages/app/src/a.test.ts".to_string(), spec),
+        ],
+    );
+    git(repo, &["init", "-q"]);
+    git(repo, &["add", "-A"]);
+    let runs: Vec<(&str, &str)> = [".", "packages/app", "packages/app/src"]
+        .into_iter()
+        .flat_map(|cwd| [(cwd, "."), (cwd, "--staged")])
+        .collect();
+    let verdicts = || -> Vec<usize> {
+        runs.iter()
+            .map(|(cwd, scope)| rule_findings(&repo.join(cwd), &[scope], "vitest-no-done-callback"))
+            .collect()
+    };
+    let without = verdicts();
+    for karma_dir in [repo.as_path(), dir.path()] {
+        let config = karma_dir.join("karma.conf.js");
+        fs::write(&config, karma).unwrap();
+        git(repo, &["add", "-A"]);
+        let at = config.display();
+        assert_eq!(verdicts(), without, "{runs:?}, config {at}");
+        fs::remove_file(&config).unwrap();
+    }
+    // Without a config, every cwd reports the spec.
+    assert_eq!(without, vec![1; runs.len()], "{runs:?}");
+}
+
 /// Diagnostics `comply lsp` publishes for `files` below `workspace`.
 /// Written `path:line rule`, paths below the workspace.
 /// `with_folder` announces the workspace at `initialize`.
