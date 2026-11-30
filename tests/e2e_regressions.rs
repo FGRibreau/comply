@@ -2798,6 +2798,82 @@ fn type_aware_falls_back_to_a_machine_wide_typescript_go() {
         .stderr(predicate::str::contains("could not be resolved").not());
 }
 
+// npm reads the project's own config, and Volta its pin.
+// So comply runs npm from `/`, in its own group.
+#[cfg(unix)]
+#[test]
+fn npm_is_asked_for_its_root_outside_the_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        "{\"include\":[\"src\"]}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
+    let bin = TempDir::new().unwrap();
+    let mark = bin.path().join("npm.mark");
+    let npm = bin.path().join("npm");
+    let body = format!(
+        "#!/bin/sh\necho \"$(pwd) $$ $(/bin/ps -o pgid= -p $$)\" > '{}'\n",
+        mark.display()
+    );
+    fs::write(&npm, body).unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    common::comply()
+        .current_dir(dir.path())
+        .env_remove("COMPLY_TYPESCRIPT_GO_ROOTS")
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .arg(".")
+        .output()
+        .unwrap();
+    let seen = written(&mark, std::time::Duration::from_secs(1));
+    let fields: Vec<&str> = seen.split_whitespace().collect();
+    assert_eq!(fields.len(), 3, "npm was not asked: {seen:?}");
+    assert_eq!(fields[0], "/", "npm ran in {}", fields[0]);
+    assert_eq!(fields[1], fields[2], "npm shared a group: {seen}");
+}
+
+// The sidecar answers, then exits 3.
+// Its answer is not trusted, and the run is refused.
+#[test]
+fn a_sidecar_that_exits_in_error_is_refused() {
+    let preload_dir = TempDir::new().unwrap();
+    let preload = preload_dir.path().join("exit3.cjs");
+    fs::write(
+        &preload,
+        "if (/\\.mjs$/.test(process.argv[1] || \"\")) {\n  \
+         process.on(\"exit\", () => { process.exitCode = 3; });\n}\n",
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        "{\"compilerOptions\": {\"strict\": true}, \"include\": [\"src\"]}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.ts"), SNIFFS_ANY).unwrap();
+    let out = common::comply()
+        .current_dir(dir.path())
+        .env("NODE_OPTIONS", format!("--require {}", preload.display()))
+        .args(["rules", "ts-no-typeof-operator", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("needs the typescript-go API"), "{stderr}");
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("the type-aware sidecar ended with exit status: 3"),
+        "{stderr}"
+    );
+}
+
 /// Enables the two opt-in French copy rules.
 const COPY_RULES_TOML: &str = "[rules.french-nbsp-before-punctuation]\ndisabled = false\n\
     [rules.copy-apostrophe-style]\ndisabled = false\n";
@@ -3209,6 +3285,85 @@ fn rust_crate(files: &[(&str, &str)]) -> TempDir {
         fs::write(path, content).unwrap();
     }
     dir
+}
+
+/// A build script that records its pid, then sleeps.
+const SLEEPING_BUILD: &str = "fn main() {\n    \
+    let file = std::env::var(\"SLEEPER_PID_FILE\").unwrap();\n    \
+    std::fs::write(file, std::process::id().to_string()).unwrap();\n    \
+    std::thread::sleep(std::time::Duration::from_secs(60));\n}\n";
+
+/// Whether process `pid` still runs after `wait`.
+#[cfg(unix)]
+fn outlives(pid: &str, wait: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < wait {
+        let probe = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if !probe.success() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    true
+}
+
+/// The text of `file`, once something wrote it.
+/// Empty if nothing did within `wait`.
+fn written(file: &std::path::Path, wait: std::time::Duration) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        let text = fs::read_to_string(file).unwrap_or_default();
+        if !text.is_empty() || started.elapsed() > wait {
+            return text.trim().to_owned();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+// Ctrl-C sends SIGINT; a supervisor sends SIGTERM.
+// Either stops comply mid-build, and the build script with it.
+#[cfg(unix)]
+#[test]
+fn a_signal_to_comply_stops_the_tools_it_started() {
+    use wait_timeout::ChildExt as _;
+    for signal in ["INT", "TERM"] {
+        let dir = rust_crate(&[
+            ("build.rs", SLEEPING_BUILD),
+            ("src/lib.rs", "pub fn one() -> u8 {\n    1\n}\n"),
+        ]);
+        let marks = TempDir::new().unwrap();
+        let pid_file = marks.path().join("build.pid");
+        let mut comply = std::process::Command::new(assert_cmd::cargo::cargo_bin("comply"))
+            .current_dir(dir.path())
+            .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+            .env("SLEEPER_PID_FILE", &pid_file)
+            .arg(".")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = written(&pid_file, std::time::Duration::from_secs(300));
+        assert!(!pid.is_empty(), "{signal}: the build script never ran");
+        let sent = std::process::Command::new("kill")
+            .args([format!("-{signal}"), comply.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{signal}: kill failed");
+        let ended = comply.wait_timeout(std::time::Duration::from_secs(30));
+        assert!(
+            matches!(ended, Ok(Some(_))),
+            "{signal}: comply kept running"
+        );
+        let wait = std::time::Duration::from_secs(10);
+        assert!(
+            !outlives(&pid, wait),
+            "{signal}: the build script outlived comply"
+        );
+    }
 }
 
 const LEN_ZERO_IN_TEST: &str =
@@ -4375,10 +4530,8 @@ fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
             "(--cap-lints)",
         ),
     ] {
-        let (code, findings, stderr) = clippy_findings(&[
-            (".cargo/config.toml", config),
-            ("src/lib.rs", LEN_ZERO),
-        ]);
+        let (code, findings, stderr) =
+            clippy_findings(&[(".cargo/config.toml", config), ("src/lib.rs", LEN_ZERO)]);
         assert_eq!(code, Some(2), "{config}: {stderr}");
         assert!(findings.is_empty(), "{config}: {findings:?}");
         assert!(stderr.contains(".cargo/config.toml"), "{config}: {stderr}");
@@ -4702,6 +4855,17 @@ fn json_output_names_each_unanalyzed_file() {
 /// oxlint runs the shell `lint`.
 #[cfg(unix)]
 fn run_stubbed_batch(lint: &str, args: &[&str]) -> std::process::Output {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    run_stubbed_batch_with(lint, args, std::env::split_paths(&path).collect())
+}
+
+/// `run_stubbed_batch`, with `tail` after the stub on PATH.
+#[cfg(unix)]
+fn run_stubbed_batch_with(
+    lint: &str,
+    args: &[&str],
+    tail: Vec<std::path::PathBuf>,
+) -> std::process::Output {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -4714,9 +4878,8 @@ fn run_stubbed_batch(lint: &str, args: &[&str]) -> std::process::Output {
     fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
     common::without_type_aware_rules(root);
     let bin = stub_oxlint(lint);
-    let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
+    dirs.extend(tail);
     common::comply()
         .current_dir(root)
         .env("PATH", std::env::join_paths(dirs).unwrap())
@@ -4751,6 +4914,27 @@ fn an_oxlint_child_holding_stdout_stops_the_run() {
     assert!(stderr.contains("held its stdout open"), "{stderr}");
     let elapsed = started.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+}
+
+// oxlint's child holds stdout, and no `kill` is on PATH.
+// comply kills that child all the same.
+#[cfg(unix)]
+#[test]
+fn a_held_stream_is_killed_without_a_kill_tool() {
+    let marks = TempDir::new().unwrap();
+    let pid_file = marks.path().join("sleep.pid");
+    let held = format!(
+        "/bin/sleep 40 &\necho $! > '{}'\n\
+         echo '{{\"diagnostics\": [], \"number_of_files\": 1}}'",
+        pid_file.display()
+    );
+    let output = run_stubbed_batch_with(&held, &["."], Vec::new());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("held its stdout open"), "{stderr}");
+    let pid = written(&pid_file, std::time::Duration::from_secs(5));
+    assert!(!pid.is_empty(), "the stub never started sleep");
+    let wait = std::time::Duration::from_secs(5);
+    assert!(!outlives(&pid, wait), "sleep outlived comply");
 }
 
 // `.eslintignore` drops `gen.ts` and `out/` from a full scan.
@@ -5028,7 +5212,11 @@ fn crate_with_a_staged_change() -> TempDir {
         "//! Fixture.\n#![deny(missing_docs)]\n/// One.\npub const ONE: u8 = 1;\n",
     )]));
     let lib = dir.path().join("src/lib.rs");
-    fs::write(lib, "//! Fixture.\n#![deny(missing_docs)]\n/// Two.\npub const TWO: u8 = 2;\n").unwrap();
+    fs::write(
+        lib,
+        "//! Fixture.\n#![deny(missing_docs)]\n/// Two.\npub const TWO: u8 = 2;\n",
+    )
+    .unwrap();
     git(dir.path(), &["add", "src/lib.rs"]);
     dir
 }
@@ -5052,7 +5240,10 @@ fn refuses_the_divergent(root: &std::path::Path, args: &[&str], path: &str, why:
     assert_eq!(code, Some(2), "{args:?}: {stdout}{stderr}");
     assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
     assert!(stderr.contains("differ from"), "{args:?}: {stderr}");
-    assert!(stderr.contains(&format!("\n  {path}\n")), "{args:?}: {stderr}");
+    assert!(
+        stderr.contains(&format!("\n  {path}\n")),
+        "{args:?}: {stderr}"
+    );
     assert!(stderr.contains(why), "{args:?}: {stderr}");
 }
 
@@ -5127,7 +5318,8 @@ fn an_untracked_cargo_config_is_refused() {
 fn an_untracked_module_beside_a_judged_file_is_refused() {
     let dir = crate_with_a_staged_change();
     let root = dir.path();
-    let lib = "//! Fixture.\n#![deny(missing_docs)]\nmod m;\n/// Two.\npub const TWO: u8 = m::ONE;\n";
+    let lib =
+        "//! Fixture.\n#![deny(missing_docs)]\nmod m;\n/// Two.\npub const TWO: u8 = m::ONE;\n";
     fs::write(root.join("src/lib.rs"), lib).unwrap();
     git(root, &["add", "src/lib.rs"]);
     fs::write(root.join("src/m.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
@@ -5147,7 +5339,11 @@ fn an_untracked_module_only_cargo_reads_is_refused() {
     fs::write(root.join("src/lib.rs"), lib).unwrap();
     git(root, &["add", "src/lib.rs"]);
     fs::create_dir(root.join("build")).unwrap();
-    fs::write(root.join("build/gen.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
+    fs::write(
+        root.join("build/gen.rs"),
+        "/// One.\npub const ONE: u8 = 1;\n",
+    )
+    .unwrap();
     let compiled = "had cargo compile them";
     refuses_the_divergent(root, &["--staged"], "build/gen.rs", compiled);
     git(root, &["commit", "-qm", "gen"]);

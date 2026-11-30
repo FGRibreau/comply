@@ -38,6 +38,7 @@ mod oxc_helpers;
 mod oxlint;
 mod oxlint_config;
 mod parsing;
+mod process_group;
 mod project;
 mod rules;
 mod runner_helpers;

@@ -14,12 +14,11 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use wait_timeout::ChildExt;
 
 use crate::files::SourceFile;
 
@@ -76,40 +75,54 @@ pub(crate) fn run_capped(
     } else {
         Stdio::null()
     };
-    #[cfg(unix)]
-    {
-        // Its own group lets a kill reach what it starts.
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .stdin(input)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to invoke {tool}"))?;
+    let mut child = crate::process_group::spawn(
+        cmd.stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .with_context(|| format!("failed to invoke {tool}"))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // A tool that never reads must not block comply.
         std::thread::spawn(move || pipe.write_all(&bytes));
     }
-    let stdout = spawn_reader(child.stdout.take(), cap);
-    let stderr = spawn_reader(child.stderr.take(), cap);
-    let Some(status) = child
-        .wait_timeout(timeout)
-        .with_context(|| format!("failed to wait for {tool}"))?
-    else {
-        kill_group(child.id());
-        child.kill().ok();
-        child.wait().ok();
+    let readers = [
+        spawn_reader(child.stdout.take(), cap),
+        spawn_reader(child.stderr.take(), cap),
+    ];
+    let streams = drain(&mut child, &readers, timeout, tool, cap);
+    let status = crate::process_group::reap(&mut child)
+        .with_context(|| format!("failed to wait for {tool}"))?;
+    let Some([stdout, stderr]) = streams? else {
         return Ok(None);
     };
-    let stdout = collect(&stdout, tool, "stdout", cap, child.id())?;
-    let stderr = collect(&stderr, tool, "stderr", cap, child.id())?;
     Ok(Some(Output {
         status,
         stdout,
         stderr,
     }))
+}
+
+/// Both streams of `child`, once it exits within `timeout`.
+/// `None` when it outstayed it: its group is killed.
+/// Its leader stays unreaped, keeping the group id.
+fn drain(
+    child: &mut Child,
+    readers: &[mpsc::Receiver<Kept>; 2],
+    timeout: Duration,
+    tool: &str,
+    cap: u64,
+) -> Result<Option<[Vec<u8>; 2]>> {
+    let did_exit = crate::process_group::wait_exit(child, timeout)
+        .with_context(|| format!("failed to wait for {tool}"));
+    if !matches!(did_exit, Ok(true)) {
+        crate::process_group::kill(child);
+        child.kill().ok();
+        return did_exit.map(|_| None);
+    }
+    let [stdout, stderr] = readers;
+    let stdout = collect(stdout, tool, "stdout", cap, child)?;
+    let stderr = collect(stderr, tool, "stderr", cap, child)?;
+    Ok(Some([stdout, stderr]))
 }
 
 /// A stream's kept bytes, and whether it overflowed.
@@ -133,16 +146,16 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>, cap: u64) -> mpsc::Rec
 }
 
 /// The bytes `reader` kept of `stream`, once `tool` exited.
-/// A held stream kills the group `leader` headed.
+/// A held stream kills the group of `child`, still unreaped.
 fn collect(
     reader: &mpsc::Receiver<Kept>,
     tool: &str,
     stream: &str,
     cap: u64,
-    leader: u32,
+    child: &Child,
 ) -> Result<Vec<u8>> {
     let Ok((kept, did_overflow)) = reader.recv_timeout(DRAIN_GRACE) else {
-        kill_group(leader);
+        crate::process_group::kill(child);
         bail!("{tool} exited, but a process it started held its {stream} open");
     };
     if did_overflow {
@@ -150,33 +163,6 @@ fn collect(
     }
     Ok(kept)
 }
-
-/// How long the `kill` of a process group may run.
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Kills the process group `leader` heads.
-/// std reaches no group, so the `kill` tool does.
-/// A failed kill leaves the group running.
-#[cfg(unix)]
-fn kill_group(leader: u32) {
-    let group = format!("-{leader}");
-    let killer = Command::new("kill")
-        .args(["-s", "KILL", "--", &group])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut killer) = killer
-        && !matches!(killer.wait_timeout(KILL_TIMEOUT), Ok(Some(_)))
-    {
-        killer.kill().ok();
-        killer.wait().ok();
-    }
-}
-
-/// No process group exists off Unix.
-#[cfg(not(unix))]
-fn kill_group(_leader: u32) {}
 
 /// The start of `output`, for an error to quote.
 pub(crate) fn excerpt(output: &[u8]) -> String {

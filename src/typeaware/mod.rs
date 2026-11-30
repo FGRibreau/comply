@@ -34,15 +34,14 @@
 //! It carries no type annotation to analyze.
 
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use wait_timeout::ChildExt;
 
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
@@ -290,38 +289,24 @@ fn existing_unique(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf
 /// npm's own global `node_modules`.
 /// `None` when npm is absent, fails, or is too slow.
 /// Only npm knows its prefix, so npm is asked.
+/// It runs from `/`: the judged project must not pick it.
 fn npm_global_root() -> Option<PathBuf> {
-    let mut child = Command::new("npm")
-        .args(["root", "-g"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let Ok(Some(status)) = child.wait_timeout(NPM_ROOT_TIMEOUT) else {
-        return give_up(child);
-    };
-    if !status.success() {
-        return give_up(child);
+    let mut cmd = Command::new("npm");
+    cmd.args(["root", "-g"]).current_dir("/");
+    let output = crate::runner_helpers::run_capped(
+        &mut cmd,
+        None,
+        NPM_ROOT_TIMEOUT,
+        "npm",
+        NPM_ROOT_OUTPUT_CAP,
+    )
+    .ok()??;
+    if !output.status.success() {
+        return None;
     }
-    let mut stdout = String::new();
-    child
-        .stdout
-        .take()?
-        .take(NPM_ROOT_OUTPUT_CAP)
-        .read_to_string(&mut stdout)
-        .ok()?;
+    let stdout = String::from_utf8(output.stdout).ok()?;
     let root = stdout.lines().next()?.trim();
     (!root.is_empty()).then(|| PathBuf::from(root))
-}
-
-/// Stop a child that outstayed its deadline.
-/// A failed kill or wait means the OS was first.
-/// That is the same outcome, so neither is recoverable.
-fn give_up(mut child: std::process::Child) -> Option<PathBuf> {
-    child.kill().ok();
-    child.wait().ok();
-    None
 }
 
 /// Volta's home: `$VOLTA_HOME`, else `~/.volta`.
@@ -422,6 +407,18 @@ fn run_sidecar_within(
         .into());
     };
 
+    if !output.status.success() {
+        return Err(ToolchainError::Unusable {
+            what: format!(
+                "the type-aware sidecar ended with {}, so no type-aware rule ran on {}. sidecar \
+                 stderr: {}",
+                output.status,
+                quoted_files(checked.to_vec()),
+                crate::runner_helpers::excerpt(&output.stderr)
+            ),
+        }
+        .into());
+    }
     let response: SidecarResponse = serde_json::from_slice(&output.stdout).with_context(|| {
         let stderr = crate::runner_helpers::excerpt(&output.stderr);
         format!("failed to parse type-aware sidecar output. sidecar stderr: {stderr}")
