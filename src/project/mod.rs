@@ -3173,9 +3173,6 @@ pub struct ProjectCtx {
     // single-file edits don't have a multi-file view yet.
     import_index: OnceLock<ImportIndex>,
 
-    // Cross-file i18n locale index. Built lazily when first accessed.
-    locale_index: OnceLock<LocaleIndex>,
-
     // The object shapes the project's code generators own. Built lazily on
     // first access: only the rules comparing a hand-written type against
     // codegen output pay the parse, and a project with no generated file pays
@@ -3548,12 +3545,6 @@ impl ProjectCtx {
     /// slice.
     pub fn import_index(&self) -> &ImportIndex {
         self.import_index.get_or_init(ImportIndex::default)
-    }
-
-    /// Access the locale index (i18n translation keys). Lazily initialized,
-    /// returns empty index if not built.
-    pub fn locale_index(&self) -> &LocaleIndex {
-        self.locale_index.get_or_init(LocaleIndex::default)
     }
 
     /// The object shapes the project's code generators own, keyed by the field
