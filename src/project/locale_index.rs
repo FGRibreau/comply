@@ -237,25 +237,38 @@ pub(crate) fn is_locale_file(path: &Path, root: Option<&Path>) -> bool {
             .is_some_and(is_locale_stem)
 }
 
-/// True when `stem` names a locale.
-/// As `fr`, `fr-FR`, `pt_BR`, `es-419` or `fil-PH`.
-/// A three-letter language needs an uppercase region: `foo-ba` names none.
-fn is_locale_stem(stem: &str) -> bool {
-    let is_lower = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase());
-    if stem.len() == 2 {
-        return is_lower(stem);
-    }
-    let Some((language, region)) = stem.split_once(['-', '_']) else {
-        return false;
-    };
-    if region.contains(['-', '_']) || !is_lower(language) {
+/// True when `stem` is a BCP 47 locale tag.
+/// A language, then an optional script and region: `zh-Hans-CN`.
+/// A three-letter language needs an uppercase region: `fil-PH`.
+pub(crate) fn is_locale_stem(stem: &str) -> bool {
+    let mut subtags = stem.split(['-', '_']).peekable();
+    let language = subtags.next().unwrap_or_default();
+    subtags.next_if(|subtag| is_script_subtag(subtag));
+    let region = subtags.next_if(|subtag| is_region_subtag(subtag));
+    if subtags.next().is_some() || !language.bytes().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
     match language.len() {
-        2 => (2..=3).contains(&region.len()),
-        3 => region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase()),
+        2 => true,
+        3 => region.is_some_and(|region| region.bytes().all(|b| b.is_ascii_uppercase())),
         _ => false,
     }
+}
+
+/// An ISO 15924 script, title-cased as BCP 47 writes it: `Hans`.
+/// A lowercase word such as `kits` names none.
+fn is_script_subtag(subtag: &str) -> bool {
+    let mut letters = subtag.bytes();
+    subtag.len() == 4
+        && letters.next().is_some_and(|b| b.is_ascii_uppercase())
+        && letters.all(|b| b.is_ascii_lowercase())
+}
+
+/// An ISO 3166 region (`GB`, `gb`) or a UN M.49 one (`419`).
+fn is_region_subtag(subtag: &str) -> bool {
+    let is_letters = subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_digits = subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit());
+    is_letters || is_digits
 }
 
 fn extract_keys(value: &Value, prefix: &mut String, keys: &mut FxHashSet<String>) {
@@ -301,12 +314,20 @@ mod tests {
         ("language and region", "config/fr-FR.json", true),
         ("underscore region", "config/pt_BR.json", true),
         ("numeric region", "config/es-419.json", true),
+        ("lowercase region", "config/en-gb.json", true),
+        ("language and script", "config/sr-Latn.json", true),
+        ("underscore script", "config/zh_Hant.json", true),
+        ("script and region", "config/zh-Hans-CN.json", true),
+        ("Filipino", "config/fil-PH.json", true),
         ("Filipino under locale/", "locale/fil-PH.json", true),
         ("Cantonese under l10n/", "l10n/yue-HK.json", true),
         ("Hawaiian under intl/", "intl/haw-US.json", true),
         ("Asturian at the root", "ast-ES.json", true),
         ("Central Kurdish", "config/ckb-IQ.json", true),
         ("any name in a locale dir", "locales/common.json", true),
+        ("a word after a language code", "config/my-app.json", false),
+        ("not a language code", "config/db-cfg.json", false),
+        ("a lowercase four-letter word", "config/ui-kits.json", false),
         ("three letters, lowercase tail", "config/foo-ba.json", false),
         ("version suffix", "config/api_v1.json", false),
         ("three parts", "config/a-b-c.json", false),

@@ -58,37 +58,13 @@ fn is_composable_name(stem: &str) -> bool {
     stem.starts_with("use") && stem.len() > 3 && stem.as_bytes()[3].is_ascii_uppercase()
 }
 
-/// Returns `true` when `stem` is exactly a BCP 47 / CLDR locale tag of the form
-/// `<language><sep><region>`, where `sep` is either an underscore (`zh_CN`) or a
-/// hyphen (`zh-CN`): 2-3 lowercase ASCII letters (ISO 639 language), the
-/// separator, then 2-3 ASCII letters (ISO 3166 region). Both separators are in
-/// widespread use — underscore by CLDR/Java intl conventions, hyphen by BCP 47
-/// itself (Vue/JS libraries such as Varlet use it exclusively) — so locale files
-/// like `ar_EG.ts`, `zh_CN.ts`, `en-US.ts`, or `ja-JP.ts` cannot adopt kebab-case.
-///
-/// An UPPERCASE region (`zh_CN`, `en-US`) is accepted anywhere — it never collides
-/// with a lowercase snake_case or kebab-case source filename. A lowercase region
-/// (`en_gb`, `zh-tw`) is accepted only when `in_locale_dir` is true: outside a
-/// locale/i18n directory it is indistinguishable from an ordinary snake_case or
-/// kebab-case filename whose first segment happens to be a 2-letter ISO 639 code
-/// (`to_str`, `id_map`, `de_dup`).
+/// True when `stem` is a locale tag.
+/// A cased tag counts anywhere: `en-US`, `zh-Hans`.
+/// A lowercase one counts only when `in_locale_dir`.
+/// Elsewhere it reads as a plain name: `to_str`.
 fn is_locale_tag(stem: &str, in_locale_dir: bool) -> bool {
-    let Some((language, country)) = stem.split_once('_').or_else(|| stem.split_once('-')) else {
-        return false;
-    };
-    let is_iso_segment = |segment: &str, want_upper: bool| {
-        (2..=3).contains(&segment.len())
-            && segment.bytes().all(|b| {
-                if want_upper {
-                    b.is_ascii_uppercase()
-                } else {
-                    b.is_ascii_lowercase()
-                }
-            })
-    };
-    is_iso_segment(language, false)
-        && (is_iso_segment(country, true)
-            || (in_locale_dir && is_iso_segment(country, false)))
+    let is_cased = stem.bytes().any(|b| b.is_ascii_uppercase());
+    crate::project::locale_index::is_locale_stem(stem) && (is_cased || in_locale_dir)
 }
 
 pub(crate) fn is_pascal_case(stem: &str) -> bool {

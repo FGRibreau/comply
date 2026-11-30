@@ -170,15 +170,16 @@ mod tests {
         assert!(diags.is_empty());
     }
 
-    // Outside a locale dir, a short stem must read `xx-YY`.
-    // The first three names counted before the shared detector.
+    // Outside a locale dir, only a BCP 47 stem counts.
+    // `my-app` and `db-cfg` look like tags, yet are not.
+    // The first three counted before the shared detector.
     #[test]
-    fn a_short_stem_counts_only_when_it_starts_with_a_language_code() {
+    fn a_stem_outside_a_locale_dir_counts_only_as_a_locale_tag() {
         let json = r#"{"nested": {"key": "value"}}"#;
-        for stem in ["api_v1", "a-b-c", "foo-ba"] {
+        for stem in ["api_v1", "a-b-c", "foo-ba", "my-app", "db-cfg"] {
             assert!(check(&format!("/config/{stem}.json"), json).is_empty(), "{stem}");
         }
-        for stem in ["en-US", "pt_BR", "es-419", "my-app", "db-cfg"] {
+        for stem in ["en-US", "pt_BR", "es-419", "zh-Hans-CN"] {
             assert_eq!(check(&format!("/config/{stem}.json"), json).len(), 1, "{stem}");
         }
     }

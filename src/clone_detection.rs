@@ -678,12 +678,10 @@ fn are_symmetric_name_pair(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// directly following one of these is treated as a candidate locale code.
 const LOCALE_CONTEXT_SEGMENTS: &[&str] = &["locale", "locales", "i18n", "translations", "lang"];
 
-/// Extracts the base language subtag from a locale-code path segment, or `None`
-/// if the segment is not locale-shaped. A locale code is one or more `-`/`_`
-/// separated subtags whose first subtag is a 2–3 letter language code (BCP-47
-/// `ar`, `ar-SA`, `zh-Hans-CN`, `be-tarask`); the base language is that first
-/// subtag, lowercased.
-fn locale_base_language(segment: &str) -> Option<String> {
+/// The first subtag of `segment`, lowercased, if language-shaped.
+/// That shape is 2 or 3 letters, as in `be-tarask`.
+/// Later subtags are not read: `is_locale_stem` is stricter.
+fn leading_language_subtag(segment: &str) -> Option<String> {
     let first = segment.split(['-', '_']).next()?;
     let is_language_code =
         (2..=3).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_alphabetic());
@@ -760,8 +758,8 @@ fn are_locale_variant_pair(a: &std::path::Path, b: &std::path::Path) -> bool {
     };
     // Locale-shaped code segments sharing a base language.
     match (
-        locale_base_language(&code(&segs_a, pos_a)),
-        locale_base_language(&code(&segs_b, pos_b)),
+        leading_language_subtag(&code(&segs_a, pos_a)),
+        leading_language_subtag(&code(&segs_b, pos_b)),
     ) {
         (Some(base_a), Some(base_b)) => base_a == base_b,
         _ => false,
