@@ -274,9 +274,6 @@ pub struct ImportedSymbol {
 pub struct Usage {
     /// Absolute path of the file that imports the symbol.
     pub importer: PathBuf,
-    /// Local binding name in the importer (may differ from the exported name
-    /// via `as` renaming).
-    pub local_name: String,
     /// 1-based line number of the import.
     pub line: usize,
 }
@@ -306,8 +303,6 @@ pub struct CallSite {
     /// Byte length of the call expression.
     pub byte_len: usize,
     pub kind: CallKind,
-    /// Argument names at call site (None if not a simple identifier).
-    pub args: Vec<Option<String>>,
 }
 
 /// Aggregated info about a bare specifier (npm package) across all files.
@@ -599,7 +594,6 @@ impl ImportIndex {
                     .or_default()
                     .push(Usage {
                         importer: importer.clone(),
-                        local_name: imp.local_name.clone(),
                         line: imp.line,
                     });
             }
@@ -643,7 +637,6 @@ impl ImportIndex {
                         byte_offset: call.byte_offset,
                         byte_len: call.byte_len,
                         kind: call.kind,
-                        args: call.args.clone(),
                     });
             }
         }
@@ -922,48 +915,12 @@ impl ImportIndex {
         self.client_reachable.contains(self.canonical_key(path))
     }
 
-    /// Every import site across the project that resolves to `path`.
-    /// Unlike `get_importers` (one entry per importing file), this yields
-    /// one entry per actual import statement and exposes `ImportKind` —
-    /// rules that need to distinguish named from namespace imports consume
-    /// this instead (e.g. `dead-export` treats namespace importers as
-    /// "uses everything" because the per-name usage map doesn't populate
-    /// for `import * as ns`).
-    #[must_use]
-    pub fn get_imports_to(&self, path: &Path) -> Vec<&ImportedSymbol> {
-        let path = self.canonical_key(path);
-        let mut out = Vec::new();
-        for imps in self.imports.values() {
-            for imp in imps {
-                if imp.source_path.as_deref() == Some(path) {
-                    out.push(imp);
-                }
-            }
-        }
-        out
-    }
-
-    /// True if `symbol` is exported by at least one indexed file.
-    #[must_use]
-    pub fn is_exported_anywhere(&self, symbol: &str) -> bool {
-        self.exports
-            .values()
-            .any(|v| v.iter().any(|e| e.name == symbol))
-    }
-
     /// Iterate every (path, exports) pair — used by rules that need to walk
     /// the full export surface (e.g. barrel-file detection).
     pub fn iter_exports(&self) -> impl Iterator<Item = (&Path, &[ExportedSymbol])> {
         self.exports
             .iter()
             .map(|(p, v)| (p.as_path(), v.as_slice()))
-    }
-
-    /// Iterate every imported symbol across all indexed files. Lets rules
-    /// inspect import specifiers the index could not resolve to a concrete
-    /// file (`source_path == None`), e.g. build-tool path aliases.
-    pub fn iter_imports(&self) -> impl Iterator<Item = &ImportedSymbol> {
-        self.imports.values().flat_map(|v| v.iter())
     }
 
     /// Bare specifiers (npm package names) collected from all imports.
@@ -1072,12 +1029,6 @@ impl ImportIndex {
         self.dynamic_import_dirs
             .iter()
             .any(|dir| path.starts_with(dir))
-    }
-
-    /// All import cycles (SCCs with 2+ members), computed once via Tarjan.
-    #[must_use]
-    pub fn cycles(&self) -> &[Vec<PathBuf>] {
-        &self.cycles
     }
 
     /// Cycle containing `path`, if any.
@@ -1671,7 +1622,6 @@ struct LocalCall {
     byte_offset: usize,
     byte_len: usize,
     kind: CallKind,
-    args: Vec<Option<String>>,
 }
 
 /// Grow the Next.js client graph from the `"use client"` `seeds` over the
@@ -2321,19 +2271,6 @@ fn extract_call(node: Node, source: &[u8], kind: CallKind, out: &mut Vec<LocalCa
     let pos = node.start_position();
     let range = node.byte_range();
 
-    // Extract argument names (None for non-identifier arguments)
-    let mut args = Vec::new();
-    if let Some(args_node) = node.child_by_field_name("arguments") {
-        let mut cursor = args_node.walk();
-        for child in args_node.named_children(&mut cursor) {
-            if child.kind() == "identifier" {
-                args.push(child.utf8_text(source).ok().map(String::from));
-            } else {
-                args.push(None);
-            }
-        }
-    }
-
     out.push(LocalCall {
         local_name: name.to_string(),
         line: pos.row + 1,
@@ -2341,7 +2278,6 @@ fn extract_call(node: Node, source: &[u8], kind: CallKind, out: &mut Vec<LocalCa
         byte_offset: range.start,
         byte_len: range.len(),
         kind,
-        args,
     });
 }
 
@@ -4669,7 +4605,6 @@ fn oxc_extract_call_new(
     oxc_push_call(
         lines,
         &new_expr.callee,
-        &new_expr.arguments,
         new_expr.span.start as usize,
         new_expr.span.end as usize,
         CallKind::New,
@@ -4685,7 +4620,6 @@ fn oxc_extract_call_call(
     oxc_push_call(
         lines,
         &call.callee,
-        &call.arguments,
         call.span.start as usize,
         call.span.end as usize,
         CallKind::Call,
@@ -4694,33 +4628,20 @@ fn oxc_extract_call_call(
 }
 
 /// Shared body for `new X(...)` / `X(...)`. Only fires when the callee is a
-/// bare identifier; argument names are `Some` for plain identifiers, `None`
-/// otherwise (spreads, member access, literals, …).
+/// bare identifier.
 fn oxc_push_call(
     lines: &[usize],
     callee: &oxc_ast::ast::Expression,
-    arguments: &[oxc_ast::ast::Argument],
     start: usize,
     end: usize,
     kind: CallKind,
     out: &mut Vec<LocalCall>,
 ) {
-    use oxc_ast::ast::{Argument, Expression};
+    use oxc_ast::ast::Expression;
 
     let Expression::Identifier(id) = callee else {
         return;
     };
-    let args = arguments
-        .iter()
-        .map(|arg| match arg {
-            // tree-sitter parses `undefined` as its own node kind (not an
-            // identifier), so it yields `None`; match that here.
-            Argument::Identifier(id) if id.name.as_str() != "undefined" => {
-                Some(id.name.as_str().to_string())
-            }
-            _ => None,
-        })
-        .collect();
 
     out.push(LocalCall {
         local_name: id.name.as_str().to_string(),
@@ -4729,7 +4650,6 @@ fn oxc_push_call(
         byte_offset: start,
         byte_len: end - start,
         kind,
-        args,
     });
 }
 
@@ -6592,11 +6512,13 @@ mod tests {
         );
 
         // …but it is not traversed during cycle detection, so no spurious SCC.
-        assert!(
-            index.cycles().is_empty(),
-            "code-split dynamic-import edge must not close a cycle, got: {:?}",
-            index.cycles()
-        );
+        for path in &paths {
+            assert_eq!(
+                index.cycle_for(path),
+                None,
+                "code-split dynamic-import edge must not close a cycle"
+            );
+        }
     }
 
     // A genuine static eager cycle (both edges are `import` declarations read at
@@ -7392,17 +7314,6 @@ mod tests {
         ]);
         let usages = index.get_usages(&paths[0], "foo");
         assert_eq!(usages.len(), 2);
-    }
-
-    #[test]
-    fn is_exported_anywhere_checks_all_files() {
-        let (_dir, index, _paths) = build_index(&[
-            ("a.ts", "export const alpha = 1;"),
-            ("b.ts", "export const beta = 2;"),
-        ]);
-        assert!(index.is_exported_anywhere("alpha"));
-        assert!(index.is_exported_anywhere("beta"));
-        assert!(!index.is_exported_anywhere("gamma"));
     }
 
     #[test]

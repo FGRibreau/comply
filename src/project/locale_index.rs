@@ -21,37 +21,6 @@ impl LocaleIndex {
         Self::default()
     }
 
-    /// Build index from a list of JSON file paths and their contents.
-    pub fn build(files: &[(&Path, &str)]) -> Self {
-        let mut index = Self::new();
-
-        for (path, content) in files {
-            if !is_locale_file(path) {
-                continue;
-            }
-
-            let Some(dir) = path.parent() else { continue };
-            let Some(locale_name) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-
-            let Ok(json) = serde_json::from_str::<Value>(content) else {
-                continue;
-            };
-
-            let mut keys = FxHashSet::default();
-            extract_keys(&json, &mut String::new(), &mut keys);
-
-            index
-                .dirs
-                .entry(dir.to_path_buf())
-                .or_default()
-                .insert(locale_name.to_string(), keys);
-        }
-
-        index
-    }
-
     /// Build index by scanning a directory for locale JSON files.
     pub fn build_from_dir(dir: &Path) -> Self {
         let mut index = Self::new();
@@ -91,40 +60,6 @@ impl LocaleIndex {
         index
     }
 
-    /// Ensure the directory containing `path` is indexed.
-    pub fn ensure_indexed(&mut self, path: &Path) {
-        let Some(dir) = path.parent() else { return };
-        if self.dirs.contains_key(dir) {
-            return;
-        }
-        let dir_index = Self::build_from_dir(dir);
-        self.dirs.extend(dir_index.dirs);
-    }
-
-    /// Get all locales in the same directory as the given file.
-    pub fn get_locales_in_dir(&self, path: &Path) -> Option<&FxHashMap<String, FxHashSet<String>>> {
-        let dir = path.parent()?;
-        self.dirs.get(dir)
-    }
-
-    /// Get keys for a specific locale file.
-    pub fn get_keys(&self, path: &Path) -> Option<&FxHashSet<String>> {
-        let dir = path.parent()?;
-        let locale = path.file_stem()?.to_str()?;
-        self.dirs.get(dir)?.get(locale)
-    }
-
-    /// Find the base locale (en, or first alphabetically).
-    pub fn get_base_locale(&self, path: &Path) -> Option<&str> {
-        let locales = self.get_locales_in_dir(path)?;
-        // Prefer "en" as base
-        if locales.contains_key("en") {
-            return Some("en");
-        }
-        // Fall back to first alphabetically
-        locales.keys().map(|s| s.as_str()).min()
-    }
-
     /// Get missing keys: keys in base locale but not in target locale.
     pub fn get_missing_keys(&self, path: &Path) -> Vec<String> {
         let Some(dir) = path.parent() else {
@@ -162,47 +97,6 @@ impl LocaleIndex {
         let mut missing: Vec<String> = base_keys.difference(target_keys).cloned().collect();
         missing.sort();
         missing
-    }
-
-    /// Get extra keys: keys in target locale but not in base locale.
-    pub fn get_extra_keys(&self, path: &Path) -> Vec<String> {
-        let Some(dir) = path.parent() else {
-            return vec![];
-        };
-        let Some(locale) = path.file_stem().and_then(|s| s.to_str()) else {
-            return vec![];
-        };
-        let Some(locales) = self.dirs.get(dir) else {
-            return vec![];
-        };
-
-        let base = if locales.contains_key("en") {
-            "en"
-        } else {
-            match locales.keys().map(|s| s.as_str()).min() {
-                Some(b) => b,
-                None => return vec![],
-            }
-        };
-
-        if locale == base {
-            return vec![];
-        }
-
-        let Some(base_keys) = locales.get(base) else {
-            return vec![];
-        };
-        let Some(target_keys) = locales.get(locale) else {
-            return vec![];
-        };
-
-        let mut extra: Vec<String> = target_keys.difference(base_keys).cloned().collect();
-        extra.sort();
-        extra
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.dirs.is_empty()
     }
 }
 
@@ -303,97 +197,54 @@ mod tests {
         assert_eq!(keys.len(), 2);
     }
 
-    #[test]
-    fn builds_index_from_files() {
-        let files: Vec<(&Path, &str)> = vec![
-            (
-                Path::new("/app/locales/en.json"),
-                r#"{"greeting": "Hello", "farewell": "Goodbye"}"#,
-            ),
-            (
-                Path::new("/app/locales/fr.json"),
-                r#"{"greeting": "Bonjour"}"#,
-            ),
-        ];
-        let index = LocaleIndex::build(&files);
-        assert!(!index.is_empty());
-
-        let en_keys = index.get_keys(Path::new("/app/locales/en.json")).unwrap();
-        assert!(en_keys.contains("greeting"));
-        assert!(en_keys.contains("farewell"));
-
-        let fr_keys = index.get_keys(Path::new("/app/locales/fr.json")).unwrap();
-        assert!(fr_keys.contains("greeting"));
-        assert!(!fr_keys.contains("farewell"));
+    /// Writes each `(stem, json)` as `locales/<stem>.json` in a temp dir.
+    fn locales_dir(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::TempDir::new().unwrap();
+        let dir = root.path().join("locales");
+        std::fs::create_dir(&dir).unwrap();
+        for (stem, json) in files {
+            std::fs::write(dir.join(format!("{stem}.json")), json).unwrap();
+        }
+        (root, dir)
     }
 
     #[test]
     fn finds_missing_keys() {
-        let files: Vec<(&Path, &str)> = vec![
-            (
-                Path::new("/app/locales/en.json"),
-                r#"{"greeting": "Hello", "farewell": "Goodbye"}"#,
-            ),
-            (
-                Path::new("/app/locales/fr.json"),
-                r#"{"greeting": "Bonjour"}"#,
-            ),
-        ];
-        let index = LocaleIndex::build(&files);
+        let (_root, dir) = locales_dir(&[
+            ("en", r#"{"greeting": "Hello", "farewell": "Goodbye"}"#),
+            ("fr", r#"{"greeting": "Bonjour"}"#),
+        ]);
+        let index = LocaleIndex::build_from_dir(&dir);
 
-        let missing = index.get_missing_keys(Path::new("/app/locales/fr.json"));
+        let missing = index.get_missing_keys(&dir.join("fr.json"));
         assert_eq!(missing, vec!["farewell"]);
 
         // Base locale has no missing keys
-        let missing_en = index.get_missing_keys(Path::new("/app/locales/en.json"));
-        assert!(missing_en.is_empty());
-    }
-
-    #[test]
-    fn finds_extra_keys() {
-        let files: Vec<(&Path, &str)> = vec![
-            (
-                Path::new("/app/locales/en.json"),
-                r#"{"greeting": "Hello"}"#,
-            ),
-            (
-                Path::new("/app/locales/fr.json"),
-                r#"{"greeting": "Bonjour", "extra": "Extra"}"#,
-            ),
-        ];
-        let index = LocaleIndex::build(&files);
-
-        let extra = index.get_extra_keys(Path::new("/app/locales/fr.json"));
-        assert_eq!(extra, vec!["extra"]);
+        assert!(index.get_missing_keys(&dir.join("en.json")).is_empty());
     }
 
     #[test]
     fn prefers_en_as_base() {
-        let files: Vec<(&Path, &str)> = vec![
-            (Path::new("/app/locales/fr.json"), r#"{"a": "A"}"#),
-            (Path::new("/app/locales/en.json"), r#"{"a": "A", "b": "B"}"#),
-            (Path::new("/app/locales/de.json"), r#"{"a": "A"}"#),
-        ];
-        let index = LocaleIndex::build(&files);
+        let (_root, dir) = locales_dir(&[
+            ("fr", r#"{"a": "A"}"#),
+            ("en", r#"{"a": "A", "b": "B"}"#),
+            ("de", r#"{"a": "A"}"#),
+        ]);
+        let index = LocaleIndex::build_from_dir(&dir);
 
-        assert_eq!(
-            index.get_base_locale(Path::new("/app/locales/fr.json")),
-            Some("en")
-        );
+        // `b` is only in `en`, so `en` is the base.
+        assert_eq!(index.get_missing_keys(&dir.join("fr.json")), vec!["b"]);
+        assert_eq!(index.get_missing_keys(&dir.join("de.json")), vec!["b"]);
     }
 
     #[test]
     fn falls_back_to_alphabetical_base() {
-        let files: Vec<(&Path, &str)> = vec![
-            (Path::new("/app/locales/fr.json"), r#"{"a": "A", "b": "B"}"#),
-            (Path::new("/app/locales/de.json"), r#"{"a": "A"}"#),
-        ];
-        let index = LocaleIndex::build(&files);
+        let (_root, dir) =
+            locales_dir(&[("fr", r#"{"a": "A", "b": "B"}"#), ("de", r#"{"a": "A"}"#)]);
+        let index = LocaleIndex::build_from_dir(&dir);
 
-        // "de" comes before "fr" alphabetically
-        assert_eq!(
-            index.get_base_locale(Path::new("/app/locales/fr.json")),
-            Some("de")
-        );
+        // `de` sorts first, so it is the base.
+        assert!(index.get_missing_keys(&dir.join("de.json")).is_empty());
+        assert!(index.get_missing_keys(&dir.join("fr.json")).is_empty());
     }
 }

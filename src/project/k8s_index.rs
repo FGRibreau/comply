@@ -15,9 +15,7 @@
 //!   - for `Deployment` / `StatefulSet` / `DaemonSet` / `ReplicaSet` /
 //!     `Job`: record `spec.template.metadata.labels` so rules can
 //!     resolve a `Service`/`NetworkPolicy` selector against the actual
-//!     pod label set;
-//!   - for `Service`: record `spec.selector` so `ServiceMonitor`
-//!     rules can confirm the target service has a matching selector.
+//!     pod label set.
 //! - Missing namespace defaults to `"default"` (k8s implicit namespace).
 //! - Labels and selectors are stored as plain string maps. Rules that
 //!   need to test "does any workload's labels match all keys/values in
@@ -45,9 +43,6 @@ pub struct K8sIndex {
     /// `spec.template.metadata.labels` of Deployments/StatefulSets/
     /// DaemonSets/ReplicaSets/Jobs.
     pod_labels: FxHashMap<(String, String), FxHashMap<String, String>>,
-    /// `(namespace, service_name) → selector labels` from
-    /// `spec.selector` of Service manifests.
-    service_selectors: FxHashMap<(String, String), FxHashMap<String, String>>,
 }
 
 impl K8sIndex {
@@ -72,11 +67,7 @@ impl K8sIndex {
                     .insert(resource.name.clone());
                 if let Some(labels) = resource.pod_template_labels {
                     idx.pod_labels
-                        .insert((resource.namespace.clone(), resource.name.clone()), labels);
-                }
-                if let Some(selector) = resource.service_selector {
-                    idx.service_selectors
-                        .insert((resource.namespace, resource.name), selector);
+                        .insert((resource.namespace, resource.name), labels);
                 }
             }
         }
@@ -92,18 +83,6 @@ impl K8sIndex {
         self.resources
             .get(&(kind.to_string(), namespace.to_string()))
             .is_some_and(|set| set.contains(name))
-    }
-
-    /// Pod-template labels for a workload, or `None` if the workload
-    /// isn't indexed (or has no `spec.template.metadata.labels`).
-    #[must_use]
-    pub fn pod_template_labels(
-        &self,
-        namespace: &str,
-        workload_name: &str,
-    ) -> Option<&FxHashMap<String, String>> {
-        self.pod_labels
-            .get(&(namespace.to_string(), workload_name.to_string()))
     }
 
     /// True if at least one indexed workload in `namespace` has a
@@ -125,18 +104,6 @@ impl K8sIndex {
             .iter()
             .filter(|((ns, _), _)| ns == namespace)
             .any(|(_, labels)| selector.iter().all(|(k, v)| labels.get(k) == Some(v)))
-    }
-
-    /// Selector labels for a `Service` manifest, or `None` if no such
-    /// service is indexed.
-    #[must_use]
-    pub fn service_selector(
-        &self,
-        namespace: &str,
-        name: &str,
-    ) -> Option<&FxHashMap<String, String>> {
-        self.service_selectors
-            .get(&(namespace.to_string(), name.to_string()))
     }
 
     /// Default namespace string used when `metadata.namespace` is
@@ -162,7 +129,6 @@ struct ResourceEntry {
     namespace: String,
     name: String,
     pod_template_labels: Option<FxHashMap<String, String>>,
-    service_selector: Option<FxHashMap<String, String>>,
 }
 
 #[derive(Debug, Default)]
@@ -225,19 +191,11 @@ fn extract_resource(mapping: Node, source: &[u8]) -> Option<ResourceEntry> {
         _ => None,
     };
 
-    let service_selector = if kind == "Service" {
-        y::descend_mapping(mapping, source, &["spec", "selector"])
-            .map(|m| extract_string_map(m, source))
-    } else {
-        None
-    };
-
     Some(ResourceEntry {
         kind,
         namespace,
         name,
         pod_template_labels,
-        service_selector,
     })
 }
 
@@ -291,6 +249,13 @@ mod tests {
         (dir, index, paths)
     }
 
+    fn selector(pairs: &[(&str, &str)]) -> FxHashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     #[test]
     fn indexes_deployment_with_default_namespace() {
         let (_dir, index, _paths) = build_index(&[(
@@ -301,12 +266,11 @@ mod tests {
              spec:\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: c\n        image: nginx\n",
         )]);
         assert!(index.has_resource("Deployment", "default", "web"));
-        let labels = index.pod_template_labels("default", "web").unwrap();
-        assert_eq!(labels.get("app"), Some(&"web".to_string()));
+        assert!(index.has_pods_matching("default", &selector(&[("app", "web")])));
     }
 
     #[test]
-    fn indexes_service_selector() {
+    fn indexes_service_in_its_namespace() {
         let (_dir, index, _paths) = build_index(&[(
             "svc.yaml",
             "apiVersion: v1\n\
@@ -314,10 +278,8 @@ mod tests {
              metadata:\n  name: api\n  namespace: prod\n\
              spec:\n  selector:\n    app: api\n    tier: backend\n",
         )]);
-        let sel = index.service_selector("prod", "api").unwrap();
-        assert_eq!(sel.get("app"), Some(&"api".to_string()));
-        assert_eq!(sel.get("tier"), Some(&"backend".to_string()));
         assert!(index.has_resource("Service", "prod", "api"));
+        assert!(!index.has_resource("Service", "default", "api"));
     }
 
     #[test]
@@ -371,8 +333,7 @@ mod tests {
         )]);
         assert!(index.has_resource("Service", "default", "api"));
         assert!(index.has_resource("Deployment", "default", "api"));
-        let labels = index.pod_template_labels("default", "api").unwrap();
-        assert_eq!(labels.get("app"), Some(&"api".to_string()));
+        assert!(index.has_pods_matching("default", &selector(&[("app", "api")])));
     }
 
     #[test]
@@ -401,7 +362,7 @@ mod tests {
         let index = K8sIndex::build(&[]);
         assert!(index.is_empty());
         assert!(!index.has_resource("Service", "default", "x"));
-        assert!(index.pod_template_labels("default", "x").is_none());
+        assert!(!index.has_pods_matching("default", &selector(&[])));
     }
 
     #[test]
@@ -413,7 +374,6 @@ mod tests {
              metadata:\n  name: db\n\
              spec:\n  template:\n    metadata:\n      labels:\n        app: db\n    spec:\n      containers:\n      - name: c\n        image: postgres\n",
         )]);
-        let labels = index.pod_template_labels("default", "db").unwrap();
-        assert_eq!(labels.get("app"), Some(&"db".to_string()));
+        assert!(index.has_pods_matching("default", &selector(&[("app", "db")])));
     }
 }

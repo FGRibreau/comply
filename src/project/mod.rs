@@ -1,7 +1,3 @@
-// Infrastructure landing ahead of consumers: chantier #1 ships the
-// ProjectCtx/FileCtx scaffolding, chantiers #2+ migrate rules onto it.
-#![allow(dead_code)]
-
 //! Project-level context loaded once per run.
 //!
 //! Operator consequence: rules that need `package.json` or `tsconfig.json`
@@ -79,10 +75,6 @@ pub struct PackageJson {
     pub peer_dependencies: BTreeMap<String, String>,
     pub optional_dependencies: BTreeMap<String, String>,
     pub engines: BTreeMap<String, String>,
-    /// Keys of the top-level `imports` field — Node.js subpath imports. Each is
-    /// a `#`-prefixed self-referencing alias (e.g. `#import-plugin`, `#dep/*`)
-    /// resolved to an internal file at runtime, never an npm package.
-    pub subpath_imports: BTreeSet<String>,
     /// `imports` field entries paired with their manifest-relative string target,
     /// e.g. `("#app/*", "./app/*")`. Conditional-object targets contribute their
     /// first string condition value (`{ "import": "./x.js" }` → `"./x.js"`); a
@@ -240,11 +232,6 @@ impl PackageJson {
             peer_dependencies: parse_dep_map(&json, "peerDependencies"),
             optional_dependencies: parse_dep_map(&json, "optionalDependencies"),
             engines: parse_dep_map(&json, "engines"),
-            subpath_imports: json
-                .get("imports")
-                .and_then(|node| node.as_object())
-                .map(|obj| obj.keys().cloned().collect())
-                .unwrap_or_default(),
             subpath_import_targets: collect_subpath_import_targets(&json),
             has_browserslist: json.get("browserslist").is_some(),
             is_library: json.get("main").is_some()
@@ -384,27 +371,6 @@ impl PackageJson {
     pub fn min_node_version(&self) -> Option<(u32, u32)> {
         let spec = self.engines.get("node")?;
         spec.split("||").filter_map(parse_node_range_min).min()
-    }
-
-    /// True if `spec` is a Node.js subpath import declared in this manifest's
-    /// `imports` field. Matches an exact key (`#import-plugin`) or a wildcard
-    /// pattern (`#dep/*` covers `#dep/anything`). `spec` is the bare-specifier
-    /// package head, so a subpath like `#dep/db` arrives reduced to `#dep`; a
-    /// `#dep/*` key (prefix `#dep/`) therefore matches it on the trimmed prefix.
-    /// These `#`-aliases resolve to internal files, never an npm dependency.
-    pub fn declares_subpath_import(&self, spec: &str) -> bool {
-        self.subpath_imports.iter().any(|key| {
-            if key == spec {
-                return true;
-            }
-            match key.strip_suffix('*') {
-                Some(prefix) => {
-                    let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
-                    spec == prefix || spec.starts_with(prefix)
-                }
-                None => false,
-            }
-        })
     }
 
     /// True if any `scripts` entry runs `name` (e.g. `vitest`) as a command.
@@ -3096,28 +3062,11 @@ fn collect_runtime_dependencies(manifest: &toml::Value) -> FxHashSet<String> {
         .collect()
 }
 
-/// Parsed Tailwind theme. Populated statically from `@theme` CSS blocks (v4)
-/// or object-literal `theme.extend.colors` in `tailwind.config.{ts,js}` (v3).
-/// Stub today — future chantier.
-#[derive(Debug, Default, Clone)]
-pub struct TailwindTheme {
-    pub colors: BTreeMap<String, String>,
-    pub spacing: BTreeMap<String, String>,
-}
-
-/// Parsed Drizzle config. Stub today — future chantier.
-#[derive(Debug, Default, Clone)]
-pub struct DrizzleConfig {
-    pub driver: Option<String>,
-    pub schema_paths: Vec<PathBuf>,
-}
-
 #[derive(Debug, Default)]
 pub struct ProjectCtx {
     pub project_root: Option<PathBuf>,
     pub workspace_roots: Vec<PathBuf>,
     pub package_json: Option<Arc<PackageJson>>,
-    pub tsconfig: Option<Arc<Tsconfig>>,
     pub framework: Framework,
     pub detected_frameworks: Vec<&'static FrameworkDef>,
     /// User-configured entrypoints globs (from `comply.toml`). Empty by default.
@@ -3148,11 +3097,6 @@ pub struct ProjectCtx {
     // per (start dir, marker) instead of once per file. Nested by marker so
     // hits avoid allocating a composite key.
     manifest_dir_cache: Mutex<FxHashMap<&'static str, FxHashMap<PathBuf, Option<PathBuf>>>>,
-
-    // Lazy project-wide fields. `OnceLock<Option<T>>` keeps the "init once,
-    // cache None on failure, never retry" contract in a single primitive.
-    tailwind_theme: OnceLock<Option<TailwindTheme>>,
-    drizzle_config: OnceLock<Option<DrizzleConfig>>,
 
     // "Does this project use Tailwind?" Probed once: a `tailwind.config.*`
     // file at the project/workspace root or a `tailwindcss` / `@tailwindcss/*`
@@ -3468,7 +3412,6 @@ impl ProjectCtx {
             project_root: root.clone(),
             workspace_roots,
             package_json: pkg.clone(),
-            tsconfig: tsc.clone(),
             framework,
             detected_frameworks,
             entrypoint_globs: config.entrypoints().to_vec(),
@@ -3829,19 +3772,6 @@ impl ProjectCtx {
 
     pub fn has_framework(&self, name: &str) -> bool {
         self.detected_frameworks.iter().any(|f| f.name == name)
-    }
-
-    /// True when the project exposes HTTP API server boundaries — i.e. a
-    /// dedicated HTTP server framework (Express, Hono, Elysia) or a full-stack
-    /// framework with server route handlers (Next.js, Nuxt) is detected. Used by
-    /// boundary-validation rules whose "parse once at the HTTP boundary, trust
-    /// internally" principle only holds for API servers; CLI tools and pure
-    /// libraries have no such boundary.
-    pub fn is_http_api_server(&self) -> bool {
-        const HTTP_SERVER_FRAMEWORKS: &[&str] = &["express", "hono", "elysia", "nextjs", "nuxt"];
-        self.detected_frameworks
-            .iter()
-            .any(|f| HTTP_SERVER_FRAMEWORKS.contains(&f.name.as_str()))
     }
 
     /// True when the project does Vue server-side rendering — Nuxt is detected,
@@ -6084,17 +6014,6 @@ impl ProjectCtx {
                 Some(prefix) => !prefix.is_empty() && spec.starts_with(prefix),
                 None => key == spec,
             })
-    }
-
-    /// Lazily-loaded Tailwind theme. Stub returns `None`; future chantier
-    /// populates this from CSS `@theme` blocks and static v3 TS configs.
-    pub fn tailwind_theme(&self) -> Option<&TailwindTheme> {
-        self.tailwind_theme.get_or_init(|| None).as_ref()
-    }
-
-    /// Lazily-loaded Drizzle config. Stub — see `tailwind_theme`.
-    pub fn drizzle_config(&self) -> Option<&DrizzleConfig> {
-        self.drizzle_config.get_or_init(|| None).as_ref()
     }
 
     /// Package names from all workspace members. Used by `no-implicit-deps`
@@ -8568,13 +8487,6 @@ mod tests {
     }
 
     #[test]
-    fn express_app_is_http_api_server() {
-        // Framework-name path stays intact for dedicated HTTP servers.
-        let ctx = ProjectCtx::for_test_with_framework("express");
-        assert!(ctx.is_http_api_server());
-    }
-
-    #[test]
     fn tsconfig_parses_paths_with_line_comments() {
         let ts = Tsconfig::parse(
             "{\n  // hello\n  \"compilerOptions\":{\"paths\":{\"~/*\":[\"./src/*\"]}}\n}",
@@ -8656,7 +8568,6 @@ mod tests {
     fn empty_ctx_has_no_project_data() {
         let ctx = ProjectCtx::empty();
         assert!(ctx.package_json.is_none());
-        assert!(ctx.tsconfig.is_none());
         assert_eq!(ctx.framework, Framework::Plain);
     }
 
