@@ -180,16 +180,14 @@ fn is_assertion_from_any(message: &str) -> bool {
     rest[..end].trim().trim_matches('`').trim() == "any"
 }
 
+/// `path` reads `/a/b` below the repo root.
 fn is_nuta_test_path(path: &std::path::Path) -> bool {
-    let lower = path.to_string_lossy().replace('\\', "/");
+    let lower = path.to_string_lossy();
     lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains("/__tests__/")
-        || lower.starts_with("__tests__/")
         || lower.contains("/tests/")
         || lower.contains("/test/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test/")
 }
 
 fn is_css_custom_prop_cast_fp(src: &str, line_1based: usize) -> bool {

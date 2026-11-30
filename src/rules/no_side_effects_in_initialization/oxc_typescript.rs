@@ -324,15 +324,14 @@ use std::sync::Arc;
 
 pub struct Check;
 
+/// `path` reads `/a/b` below the repo root.
 fn is_test_file(path: &std::path::Path) -> bool {
     let s = path.to_string_lossy();
     [".test.", ".test-d.", ".spec.", "_spec.", ".unit.", "__tests__", "_test.", ".e2e.", ".cy.", ".mock.", ".bench."]
         .iter()
         .any(|m| s.contains(m))
         || s.contains("/dtslint/")
-        || s.starts_with("dtslint/")
         || s.contains("/test-d/")
-        || s.starts_with("test-d/")
 }
 
 /// Test-runner setup files (Vitest `setupFiles`/`globalSetup`, Jest
@@ -341,25 +340,22 @@ fn is_test_file(path: &std::path::Path) -> bool {
 /// database, or install matchers. They are never tree-shaken. Matched by
 /// convention path/name so a regular module that merely has "setup" inside a
 /// longer identifier (e.g. `setupRouter.ts`) is still flagged.
+/// `path` reads `/a/b` below the repo root.
 fn is_test_setup_path(path: &std::path::Path) -> bool {
-    let s = path.to_string_lossy().replace('\\', "/");
-    if s.contains("/test-helpers/") || s.starts_with("test-helpers/") {
+    let s = path.to_string_lossy();
+    if s.contains("/test-helpers/") {
         return true;
     }
     // Cypress support files (`cypress/support/component.ts`, `…/e2e.ts`,
     // `…/commands.ts`) are loaded by the test runner before each run for their
     // top-level registrations — that is the Cypress support-file contract.
-    if s.contains("/cypress/support/") || s.starts_with("cypress/support/") {
+    if s.contains("/cypress/support/") {
         return true;
     }
     // Playwright component-testing setup files (`playwright/index.{ts,js}`) are
     // the Playwright analogue of Cypress support files: the runner loads them
     // for their top-level fixture registrations (e.g. `setProjectAnnotations`).
-    if s.ends_with("/playwright/index.ts")
-        || s.ends_with("/playwright/index.js")
-        || s.starts_with("playwright/index.ts")
-        || s.starts_with("playwright/index.js")
-    {
+    if s.ends_with("/playwright/index.ts") || s.ends_with("/playwright/index.js") {
         return true;
     }
     let name = path

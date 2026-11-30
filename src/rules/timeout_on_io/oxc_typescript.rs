@@ -14,15 +14,12 @@ const IO_METHOD_SUFFIXES: &[&str] = &[
     "query", "execute", "get", "post", "put", "delete", "patch", "request", "send",
 ];
 
+/// `path` reads `/a/b` below the repo root.
 fn is_test_path(path: &std::path::Path) -> bool {
-    let lower = path.to_string_lossy().replace('\\', "/");
-    lower.starts_with("tests/")
-        || lower.starts_with("test/")
-        || lower.contains("/tests/")
-        || lower.contains("/test/")
-        || lower.contains("/__tests__/")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
+    let path_str = path.to_string_lossy();
+    ["/tests/", "/test/", "/__tests__/", ".test.", ".spec."]
+        .iter()
+        .any(|marker| path_str.contains(marker))
 }
 
 /// Check if a call expression's callee is a known I/O pattern.

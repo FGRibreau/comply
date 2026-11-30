@@ -9,16 +9,9 @@ use std::sync::Arc;
 
 pub struct Check;
 
+/// `ctx_path` reads `/a/b` below the repo root.
 fn is_plugin_file(ctx_path: &std::path::Path) -> bool {
-    ctx_path
-        .to_str()
-        .map(|p| {
-            p.contains("/plugins/")
-                || p.contains("\\plugins\\")
-                || p.starts_with("plugins/")
-                || p.starts_with("plugins\\")
-        })
-        .unwrap_or(false)
+    ctx_path.to_string_lossy().contains("/plugins/")
 }
 
 impl OxcCheck for Check {

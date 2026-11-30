@@ -668,11 +668,9 @@ fn has_integration_fixture_app_shape(normalized: &str) -> bool {
 /// `integration`, an "integration with service X") is excluded: those are
 /// shipped code, not test scaffolding.
 fn is_top_level_integration_dir(normalized: &str) -> bool {
-    let Some(idx) = normalized.find("/integration/") else {
-        return normalized.starts_with("integration/");
-    };
-    let before = &normalized[..idx];
-    !(before == "src" || before.ends_with("/src"))
+    normalized
+        .find("/integration/")
+        .is_some_and(|idx| !normalized[..idx].ends_with("/src"))
 }
 
 /// Test-root directory names that pair with an `internal/` child to form the

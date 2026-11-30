@@ -93,16 +93,13 @@ pub(super) fn function_name_is_sync(name: &str) -> bool {
     name.ends_with("Sync")
 }
 
+/// `path` reads `/a/b` below the repo root.
 pub(super) fn allows_sync_node_api(path: &std::path::Path, source: &str, in_cli_package: bool) -> bool {
-    let lower = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let lower = path.to_string_lossy().to_ascii_lowercase();
     in_cli_package
-        || lower.starts_with("scripts/")
         || lower.contains("/scripts/")
-        || lower.starts_with("bin/")
         || lower.contains("/bin/")
-        || lower.starts_with("tools/")
         || lower.contains("/tools/")
-        || lower.starts_with("cli/")
         || lower.contains("/cli/")
         || file_name_is_config(path)
         || source

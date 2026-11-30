@@ -183,12 +183,10 @@ fn should_check(
     }
 }
 
+/// `path` reads `/a/b` below the repo root.
 fn is_excluded_path(path: &std::path::Path) -> bool {
     let s = path.to_string_lossy();
-    s.contains(".test.")
-        || s.contains(".spec.")
-        || s.contains("/scripts/")
-        || s.starts_with("scripts/")
+    s.contains(".test.") || s.contains(".spec.") || s.contains("/scripts/")
 }
 
 fn is_plain_boolean(ts_type: &TSType) -> bool {

@@ -646,16 +646,14 @@ impl PostFilter for AwaitThenableFilter {
     }
 }
 
+/// `path` reads `/a/b` below the repo root.
 fn is_test_path(path: &std::path::Path) -> bool {
-    let lower = path.to_string_lossy().replace('\\', "/");
+    let lower = path.to_string_lossy();
     lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains("/__tests__/")
-        || lower.starts_with("__tests__/")
         || lower.contains("/tests/")
         || lower.contains("/test/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test/")
 }
 
 // ── tsd type-test post-filter (no-unsafe-call / -argument / -member-access) ──
