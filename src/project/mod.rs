@@ -8084,6 +8084,7 @@ mod tests {
     }
 
     // Rules read canonical paths; the root keeps the spelling it was given.
+    #[cfg(unix)]
     #[test]
     fn a_config_above_a_symlinked_root_is_never_found() {
         let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
@@ -8107,6 +8108,7 @@ mod tests {
         assert!(!ctx.uses_vitest(&path));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_gitignored_import_resolves_under_a_symlinked_root() {
         let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();

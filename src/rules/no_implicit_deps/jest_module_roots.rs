@@ -279,6 +279,7 @@ mod tests {
         string_array_values(source, key)
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_config_above_a_symlinked_root_is_never_read() {
         let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();

@@ -690,8 +690,7 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
         .args(["--staged", "--diff-only", "--json"])
         .output()
         .unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let findings: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    let findings = json_findings(&out, "--staged --diff-only");
     let on = |rule: &str| -> Vec<String> {
         findings
             .iter()
@@ -701,8 +700,8 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
     };
     for rule in ["no-duplicate-function", "no-clones"] {
         let files = on(rule);
-        assert_eq!(files.len(), 1, "{rule}: {stdout}");
-        assert!(files[0].ends_with("b.ts"), "{rule}: {stdout}");
+        assert_eq!(files.len(), 1, "{rule}: {findings:#?}");
+        assert!(files[0].ends_with("b.ts"), "{rule}: {findings:#?}");
     }
 }
 
@@ -798,6 +797,18 @@ const ROOT_DIR_RULES: &[&str] = &[
     "nginx-add-header-always",
 ];
 
+/// The `--json` findings of a finished `comply <scope>` run.
+/// A failed run panics with its stderr.
+fn json_findings(out: &std::process::Output, scope: &str) -> Vec<serde_json::Value> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "comply {scope}: {stderr}"
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("comply {scope}: {err}: {stderr}"))
+}
+
 /// `comply <scope>` findings of [`ROOT_DIR_RULES`], as `path:line rule`.
 /// Paths are below the repo, whatever the spelling.
 fn root_dir_findings(cwd: &std::path::Path, scope: &str) -> std::collections::BTreeSet<String> {
@@ -806,8 +817,8 @@ fn root_dir_findings(cwd: &std::path::Path, scope: &str) -> std::collections::BT
         .args([scope, "--json"])
         .output()
         .unwrap();
-    let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-    all.iter()
+    json_findings(&out, scope)
+        .iter()
         .filter(|f| ROOT_DIR_RULES.contains(&f["ruleId"].as_str().unwrap()))
         .map(|f| {
             let path = f["path"].as_str().unwrap();
@@ -963,9 +974,9 @@ fn findings_below_repo(
         .args([scope, "--json"])
         .output()
         .unwrap();
-    let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
     let repo = fs::canonicalize(repo).unwrap();
-    all.iter()
+    json_findings(&out, scope)
+        .iter()
         .map(|f| {
             let path = fs::canonicalize(cwd.join(f["path"].as_str().unwrap())).unwrap();
             let path = path.strip_prefix(&repo).unwrap().display().to_string();
@@ -975,10 +986,11 @@ fn findings_below_repo(
 }
 
 #[test]
-fn scans_root_at_the_repo_under_a_stray_package_json() {
-    // A package.json above the repo never roots its scan.
-    // The repo sits below a `test/` dir.
-    // It holds its own `test/` dir too.
+fn dir_verdicts_ignore_a_stray_package_json_above_the_repo() {
+    // The repo sits below a `test/` dir and a package.json.
+    // It holds its own `test/` dir.
+    // Dir-name verdicts read only the repo's own dirs.
+    // `a_stray_package_json_above_the_repo_is_not_its_root` holds the root.
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("package.json"), "{}\n").unwrap();
     let repo = &dir.path().join("test/depot");
@@ -1027,6 +1039,7 @@ fn scans_root_at_the_repo_under_a_stray_package_json() {
     assert_eq!(pwd, in_sub, "cd test && comply $PWD");
 }
 
+
 /// Findings of `rule` for `comply <args> --json` run in `cwd`.
 fn rule_findings(cwd: &std::path::Path, args: &[&str], rule: &str) -> usize {
     rule_findings_with(cwd, args, rule, &[])
@@ -1046,14 +1059,10 @@ fn rule_findings_with(
         .arg("--json")
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        matches!(out.status.code(), Some(0 | 1)),
-        "comply {args:?}: {stderr}"
-    );
-    let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|err| panic!("comply {args:?}: {err}: {stderr}"));
-    all.iter().filter(|f| f["ruleId"] == rule).count()
+    json_findings(&out, &args.join(" "))
+        .iter()
+        .filter(|f| f["ruleId"] == rule)
+        .count()
 }
 
 const LONE_CRATE: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";

@@ -2003,9 +2003,9 @@ pub(crate) fn assert_same_verdict_for_any_spelling<T: PartialEq + std::fmt::Debu
 }
 
 /// A temp dir with `real/` and a `link` to it.
-/// Two spellings of one dir, on every OS.
+/// Two spellings of one dir, on Unix.
 /// Returns the dir guard, `real/` canonical, and `link`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn symlinked_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let real = dir.path().canonicalize().unwrap().join("real");
@@ -3391,6 +3391,7 @@ mod aux_path_tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn ancestors_stop_at_the_bound_whatever_its_spelling() {
         let (_dir, real, link) = symlinked_dir();

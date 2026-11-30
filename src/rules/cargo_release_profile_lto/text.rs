@@ -365,6 +365,7 @@ mod tests {
         assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn allows_member_crate_under_a_symlinked_workspace_root() {
         let (_dir, real, link) = crate::rules::path_utils::symlinked_dir();
