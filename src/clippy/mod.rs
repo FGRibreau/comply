@@ -1100,6 +1100,28 @@ mod tests {
         assert_eq!(sources, [ws.join("src/main.rs"), ws.join("src/a b.rs")]);
     }
 
+    // The layout rustc 1.100 writes for a spaced path.
+    // It names `a: b.rs`, a colon then a space.
+    #[test]
+    fn dep_info_sources_reads_a_path_holding_a_colon_and_a_space() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = canonicalize_or_self(dir.path());
+        let file = ws.join("m13.d");
+        let dep_info = "/t/m13.d: /c/clippy.toml src/lib.rs src/a:\\ b.rs Cargo.toml\n\n\
+                        /t/libm13.rmeta: /c/clippy.toml src/lib.rs src/a:\\ b.rs Cargo.toml\n\n\
+                        /c/clippy.toml:\nsrc/lib.rs:\nsrc/a:\\ b.rs:\nCargo.toml:\n\n\
+                        # env-dep:CLIPPY_CONF_DIR=/c\n";
+        std::fs::write(&file, dep_info).unwrap();
+        let sources = dep_info_sources(&ws, &file).unwrap();
+        let expected = [
+            PathBuf::from("/c/clippy.toml"),
+            ws.join("src/lib.rs"),
+            ws.join("src/a: b.rs"),
+            ws.join("Cargo.toml"),
+        ];
+        assert_eq!(sources, expected);
+    }
+
     #[test]
     fn dep_info_sources_reads_files_up_to_its_bound() {
         let dir = tempfile::TempDir::new().unwrap();
