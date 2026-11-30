@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::cli::ScanMode;
 use crate::diagnostic::Diagnostic;
@@ -184,10 +185,55 @@ fn parse_hunk_header(body: &[u8]) -> Option<(usize, usize)> {
     Some((start, count))
 }
 
-/// Filter `diagnostics` in place, keeping only those that land on
-/// lines marked as changed. Clears the input if `changed` is empty.
-pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines) {
-    diagnostics.retain(|d| diag_in_diff(d, changed));
+/// Keeps findings that touch a changed line.
+/// A finding touches every line of its span.
+/// `root` resolves each path, to read spans.
+/// An empty `changed` clears the input.
+pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines, root: &Path) {
+    let mut line_starts: FxHashMap<Arc<Path>, Option<LineStarts>> = FxHashMap::default();
+    diagnostics
+        .retain(|d| diag_in_diff(d, changed) || span_in_diff(d, changed, root, &mut line_starts));
+}
+
+/// A file's byte length, then each line's start offset.
+type LineStarts = (usize, Vec<usize>);
+
+/// True if a changed line falls inside `diag`'s span.
+/// `line_starts` caches each file read, `None` for an unreadable one.
+fn span_in_diff(
+    diag: &Diagnostic,
+    changed: &ChangedLines,
+    root: &Path,
+    line_starts: &mut FxHashMap<Arc<Path>, Option<LineStarts>>,
+) -> bool {
+    let (Some((offset, len)), Some(lines)) = (diag.span, changed.get(diag.path.as_ref() as &Path))
+    else {
+        return false;
+    };
+    let file = line_starts
+        .entry(Arc::clone(&diag.path))
+        .or_insert_with(|| read_line_starts(&root.join(&diag.path)));
+    let Some((file_len, starts)) = file.as_ref() else {
+        return false;
+    };
+    if offset >= *file_len {
+        return false;
+    }
+    let line_of = |byte: usize| starts.partition_point(|&start| start <= byte);
+    let last_byte = offset.saturating_add(len.saturating_sub(1));
+    lines
+        .range(line_of(offset)..=line_of(last_byte))
+        .next()
+        .is_some()
+}
+
+/// Read `path` into its [`LineStarts`].
+/// `None` if the file cannot be read.
+/// A failed read falls back to the anchor line.
+fn read_line_starts(path: &Path) -> Option<LineStarts> {
+    let bytes = std::fs::read(path).ok()?;
+    let newlines = memchr::memchr_iter(b'\n', &bytes).map(|newline| newline.saturating_add(1));
+    Some((bytes.len(), std::iter::once(0).chain(newlines).collect()))
 }
 
 /// Normalise a diagnostic's path to repo-relative form for lookup in
@@ -457,9 +503,41 @@ diff --git a/x.rs b/x.rs
                 span: None,
             },
         ];
-        retain_in_diff(&mut diags, &changed);
+        retain_in_diff(&mut diags, &changed, Path::new(""));
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule_id, "keep");
+    }
+
+    /// A finding on `path`, anchored on line 2, spanning `span`.
+    fn spanned(path: &str, rule_id: &'static str, span: (usize, usize)) -> Diagnostic {
+        Diagnostic {
+            path: std::sync::Arc::from(Path::new(path)),
+            line: 2,
+            column: 1,
+            rule_id: rule_id.into(),
+            message: String::new(),
+            severity: crate::diagnostic::Severity::Error,
+            span: Some(span),
+        }
+    }
+
+    #[test]
+    fn retain_in_diff_keeps_a_span_that_crosses_a_changed_line() {
+        // Lines start at bytes 0, 2, 4, 6 and 8; only line 4 changed.
+        // `gone.ts` changed too, but no longer exists on disk.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("b.ts"), "a\nb\nc\nd\ne\n").unwrap();
+        let diff = b"+++ b/b.ts\n@@ -4 +4 @@\n+++ b/gone.ts\n@@ -4 +4 @@\n";
+        let changed = parse_unified_diff(diff);
+        let mut diags = vec![
+            spanned("b.ts", "lines-2-to-4", (2, 5)),
+            spanned("b.ts", "lines-2-to-3", (2, 3)),
+            spanned("b.ts", "past-the-end", (10, 1)),
+            spanned("gone.ts", "unreadable", (2, 5)),
+        ];
+        retain_in_diff(&mut diags, &changed, dir.path());
+        let kept: Vec<&str> = diags.iter().map(|d| d.rule_id.as_ref()).collect();
+        assert_eq!(kept, ["lines-2-to-4"]);
     }
 
     #[test]

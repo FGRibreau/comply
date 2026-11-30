@@ -34,10 +34,11 @@ pub fn register() -> RuleDef {
     }
 }
 
-/// A block over budget: where it starts and how many words it holds.
+/// A block over budget: start, byte range, word count.
 pub(crate) struct Flag {
     pub line: usize,
     pub column: usize,
+    pub span: (usize, usize),
     pub words: usize,
 }
 
@@ -47,7 +48,12 @@ pub(crate) fn flagged_blocks(comments: Vec<RawComment>, source: &str, max: usize
     comment_blocks::merge(comments, source)
         .into_iter()
         .filter(|block| block.exceeds_budget(max))
-        .map(|block| Flag { line: block.line, column: block.column, words: block.word_count() })
+        .map(|block| Flag {
+            line: block.line,
+            column: block.column,
+            span: block.span,
+            words: block.word_count(),
+        })
         .collect()
 }
 

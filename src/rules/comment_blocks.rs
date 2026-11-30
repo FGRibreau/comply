@@ -43,6 +43,8 @@ pub struct CommentBlock {
     pub line: usize,
     pub column: usize,
     pub lines: Vec<BlockLine>,
+    /// The run's byte range, `(offset, length)`.
+    pub span: (usize, usize),
 }
 
 impl CommentBlock {
@@ -410,10 +412,15 @@ fn build_block(run: &[RawComment]) -> CommentBlock {
             });
         }
     }
+    let start = run[0].start_byte;
+    let end = run
+        .last()
+        .map_or(start, |last| last.start_byte.saturating_add(last.raw.len()));
     CommentBlock {
         line: run[0].line,
         column: run[0].column,
         lines,
+        span: (start, end.saturating_sub(start)),
     }
 }
 

@@ -30,6 +30,8 @@ pub struct ScriptBlock<'src> {
     pub text: &'src str,
     pub start_row: usize,
     pub start_column: usize,
+    /// Where `text` starts in the Vue file, in bytes.
+    pub start_byte: usize,
     pub is_setup: bool,
     pub lang: Option<&'src str>,
 }
@@ -338,6 +340,7 @@ fn script_block_from_element<'src>(
         text,
         start_row: pos.row,
         start_column: pos.column,
+        start_byte: raw.start_byte(),
         is_setup,
         lang,
     })

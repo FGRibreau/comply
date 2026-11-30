@@ -52,6 +52,9 @@ pub fn run_oxc_check_on_vue_block(
             // First line of the block: column is relative to block start.
             d.column += block.start_column;
         }
+        d.span = d
+            .span
+            .map(|(offset, len)| (offset.saturating_add(block.start_byte), len));
     }
 
     diagnostics.extend(inner_diags);
@@ -93,7 +96,7 @@ mod tests {
                 rule_id: "test-flag-catch".into(),
                 message: "found catch".into(),
                 severity: crate::diagnostic::Severity::Error,
-                span: None,
+                span: Some((span.start as usize, span.size() as usize)),
             });
         }
     }
@@ -106,6 +109,7 @@ mod tests {
             text: "try { } catch (e) { }",
             start_row: 2,
             start_column: 0,
+            start_byte: 0,
             is_setup: false,
             lang: None,
         };
@@ -118,11 +122,30 @@ mod tests {
     }
 
     #[test]
+    fn translates_span_offset() {
+        // The script body starts at byte 30 of the Vue file.
+        let block = ScriptBlock {
+            text: "try { } catch (e) { }",
+            start_row: 2,
+            start_column: 0,
+            start_byte: 30,
+            is_setup: false,
+            lang: None,
+        };
+        let ctx = CheckCtx::for_test(Path::new("test.vue"), block.text);
+        let mut diags = Vec::new();
+        run_oxc_check_on_vue_block(&block, &FlagCatch, &ctx, &mut diags);
+        // The catch clause is bytes 8 to 21 of the body.
+        assert_eq!(diags[0].span, Some((38, 13)));
+    }
+
+    #[test]
     fn empty_block_produces_no_diagnostics() {
         let block = ScriptBlock {
             text: "  \n  ",
             start_row: 1,
             start_column: 0,
+            start_byte: 0,
             is_setup: true,
             lang: None,
         };
@@ -168,6 +191,7 @@ mod tests {
             text: "const a = 1;\nlet b = 2;",
             start_row: 5,
             start_column: 0,
+            start_byte: 0,
             is_setup: false,
             lang: None,
         };

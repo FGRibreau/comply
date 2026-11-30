@@ -735,7 +735,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root);
             diag.path = std::sync::Arc::from(normalised);
         }
-        changed_lines::retain_in_diff(&mut after_suppressions, &changed);
+        changed_lines::retain_in_diff(&mut after_suppressions, &changed, &paths_root);
     }
     if cli.fix {
         let rewritten = fix::rewrite_copy(&mut after_suppressions, &paths_root);

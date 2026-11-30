@@ -378,6 +378,64 @@ fn diff_only_survives_a_non_utf8_file_in_the_diff_issue_8502() {
         .stderr(predicate::str::contains("crashed unexpectedly").not());
 }
 
+/// Lines 2 to 5: a comment block over budget.
+const LONG_COMMENT_BLOCK: &str = "\
+export const before = 1;
+// One line of a comment block that keeps going on and on.
+// Two lines of a comment block that keeps going on and on.
+// Three lines of a comment block that keeps going on and on.
+// Four lines of a comment block that keeps going on and on.
+export const after = 2;
+";
+
+/// `comment-max-block-words` findings of a staged `--diff-only` run.
+/// The block is committed. Then line `edited` becomes `text`, staged.
+fn block_findings_after_editing_line(edited: usize, text: &str) -> usize {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.ts"), LONG_COMMENT_BLOCK).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let mut lines: Vec<String> = LONG_COMMENT_BLOCK.lines().map(str::to_owned).collect();
+    lines[edited.saturating_sub(1)] = text.to_owned();
+    fs::write(root.join("a.ts"), lines.join("\n") + "\n").unwrap();
+    git(root, &["add", "-A"]);
+
+    let out = common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .matches("[comment-max-block-words]")
+        .count()
+}
+
+#[test]
+fn diff_only_keeps_a_block_edited_on_its_last_line() {
+    let last = "// Four lines of a comment block that keeps going on and on again.";
+    assert_eq!(block_findings_after_editing_line(5, last), 1);
+}
+
+#[test]
+fn diff_only_keeps_a_block_edited_on_a_middle_line() {
+    let middle = "// Two lines of a comment block that keeps going on and on again.";
+    assert_eq!(block_findings_after_editing_line(3, middle), 1);
+}
+
+#[test]
+fn diff_only_drops_a_block_when_only_the_next_line_changes() {
+    assert_eq!(
+        block_findings_after_editing_line(6, "export const after = 3;"),
+        0
+    );
+}
+
 #[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     // A TypeScript project with a tsconfig.json but no typescript-go API package
