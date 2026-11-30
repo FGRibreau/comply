@@ -70,10 +70,9 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
 }
 
 /// `dir` and its ancestors, up to `stop` or `/`.
-/// Both read canonical: two spellings of `stop` still meet.
-/// A dir outside `stop` ends the walk.
-/// A relative `dir` climbs past the working dir.
-/// An empty `dir` or `stop` is the working dir.
+/// Both are canonical, so every spelling of `stop` meets.
+/// It ends outside `stop`.
+/// An empty path is the working dir.
 pub fn ancestors_up_to(dir: &Path, stop: Option<&Path>) -> impl Iterator<Item = PathBuf> + use<> {
     let stop = stop.map(real_path);
     let mut next = Some(real_path(dir));
@@ -1973,7 +1972,6 @@ pub(crate) fn generated_relative_paths() -> Vec<String> {
 
 /// Each spelling of `rel`, with its scan mode's root.
 /// `p` is `--staged`, `./p` is `comply .`, `<root>/p` is `comply <root>`.
-/// Most roots sit under dirs that predicates name: `test/`, `fixtures/`, …
 /// The trap roots hold every dir name predicates read.
 #[cfg(test)]
 pub(crate) fn spellings(rel: &str) -> Vec<(PathBuf, PathBuf)> {
