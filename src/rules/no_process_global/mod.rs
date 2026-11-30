@@ -19,11 +19,9 @@ mod oxc_typescript;
 
 use crate::diagnostic::Severity;
 use crate::files::Language;
-use crate::project::ProjectCtx;
 use crate::rules::RuleDef;
-use crate::rules::backend::Backend;
+use crate::rules::backend::{Backend, CheckCtx};
 use crate::rules::meta::RuleMeta;
-use std::path::Path;
 
 pub const META: RuleMeta = RuleMeta {
     id: "no-process-global",
@@ -51,16 +49,18 @@ pub const META: RuleMeta = RuleMeta {
 ///   `bin/` segment is the Node convention for CLI sources, and pairing it with
 ///   the manifest's declared `bin` field keeps an unrelated `bin/` directory in
 ///   a non-CLI package from matching.
-fn is_cli_entry_point(path: &Path, source: &str, project: &ProjectCtx) -> bool {
-    if source.starts_with("#!") {
+fn is_cli_entry_point(ctx: &CheckCtx) -> bool {
+    if ctx.source.starts_with("#!") {
         return true;
     }
-    let in_bin_dir = crate::rules::path_utils::relative_to_root(path, project.match_root())
+    let in_bin_dir = ctx
+        .match_path()
         .components()
         .any(|c| matches!(c, std::path::Component::Normal(s) if s == "bin"));
     in_bin_dir
-        && project
-            .nearest_package_json(path)
+        && ctx
+            .project
+            .nearest_package_json(ctx.path)
             .is_some_and(|pkg| pkg.has_bin)
 }
 

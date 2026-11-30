@@ -96,7 +96,7 @@ impl OxcCheck for Check {
         // package that declares a `bin` field) are invoked directly by Node, where
         // pervasive `process.argv`/`process.env`/`process.exit()` is the entry
         // point's job — the browser/edge/Deno portability concern does not apply.
-        if super::is_cli_entry_point(ctx.path, ctx.source, ctx.project) {
+        if super::is_cli_entry_point(ctx) {
             return;
         }
         // `process.env.NODE_ENV` is a build-time constant that bundlers

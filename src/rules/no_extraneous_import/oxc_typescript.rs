@@ -62,12 +62,9 @@ impl OxcCheck for Check {
         }
         // Dual-read: the unit-test harness injects an empty default FileCtx, so
         // the path-segment fields are false in tests — fall back to the pure
-        // path predicate, which reads `ctx.path` directly.
+        // path predicate, which reads `ctx.match_path()` directly.
         if ctx.file.path_segments.in_test_dir
-            || crate::rules::path_utils::is_extraneous_test_file(
-                ctx.path,
-                ctx.project.match_root(),
-            )
+            || crate::rules::path_utils::is_extraneous_test_file(ctx.match_path())
             || crate::rules::path_utils::is_auto_mock_dir_path(ctx.match_path())
             || crate::rules::path_utils::is_test_infra_dir_path(ctx.match_path())
         {
@@ -107,8 +104,8 @@ impl OxcCheck for Check {
         if ctx.file.path_segments.in_aux_dir
             || crate::rules::path_utils::is_build_script_path(
                 ctx.path,
+                ctx.match_path(),
                 &project_root,
-                ctx.project.match_root(),
             )
             || crate::rules::path_utils::is_sample_dir_path(ctx.match_path())
             || crate::rules::path_utils::is_top_level_resources_dir_path(ctx.below_package())

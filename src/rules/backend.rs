@@ -451,7 +451,12 @@ mod backend_tests {
                 continue;
             }
             let source = std::fs::read_to_string(file).expect("rule source");
-            for line in mapping_lines(&source) {
+            let primitives = if file == rules.join("path_utils.rs") {
+                &MAPPERS[..]
+            } else {
+                &[]
+            };
+            for line in mapping_lines(&source, primitives) {
                 offenders.push(format!("{}:{line}", file.display()));
             }
         }
@@ -461,19 +466,23 @@ mod backend_tests {
         );
     }
 
-    /// Lines calling `path_for_matching` outside `cfg(test)` code.
-    fn mapping_lines(source: &str) -> Vec<usize> {
-        const NAME: &str = "path_for_matching";
-        let call = format!("{NAME}(");
-        if !source.contains(&call) {
+    /// The `path_utils` fns that build the mapping itself.
+    const MAPPERS: [&str; 3] = ["relative_to_root", "path_for_matching", "is_inside_root"];
+
+    /// Lines mapping a path outside `cfg(test)` code and `primitives`.
+    fn mapping_lines(source: &str, primitives: &[&str]) -> Vec<usize> {
+        let calls: Vec<usize> = ["path_for_matching(", "relative_to_root("]
+            .iter()
+            .flat_map(|call| source.match_indices(call).map(|(at, _)| at))
+            .collect();
+        if calls.is_empty() {
             return Vec::new();
         }
         let tree = crate::project::parse_rust_source(source).expect("rule source parses");
-        source
-            .match_indices(&call)
-            .map(|(at, _)| at)
+        let mut lines: Vec<usize> = calls
+            .into_iter()
             .filter(|&at| {
-                let end = at.saturating_add(NAME.len());
+                let end = at.saturating_add(1);
                 let Some(node) = tree.root_node().descendant_for_byte_range(at, end) else {
                     return false;
                 };
@@ -483,10 +492,28 @@ mod backend_tests {
                     source.as_bytes(),
                     "test",
                 );
-                node.kind() == "identifier" && !defined && !in_tests
+                let in_primitive =
+                    enclosing_fn_name(node, source).is_some_and(|name| primitives.contains(&name));
+                let exempt = defined || in_tests || in_primitive;
+                node.kind() == "identifier" && !exempt
             })
             .map(|at| source[..at].matches('\n').count().saturating_add(1))
-            .collect()
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    /// The name of the fn whose body holds `node`.
+    fn enclosing_fn_name<'s>(node: tree_sitter::Node, source: &'s str) -> Option<&'s str> {
+        let mut cur = node.parent();
+        while let Some(parent) = cur {
+            if parent.kind() == "function_item" {
+                let name = parent.child_by_field_name("name")?;
+                return name.utf8_text(source.as_bytes()).ok();
+            }
+            cur = parent.parent();
+        }
+        None
     }
 
     struct DefaultAst;

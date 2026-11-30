@@ -228,8 +228,7 @@ fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
     let Some(manifest_dir) = ctx.path.parent() else {
         return false;
     };
-    // Outside the project, whatever the spelling of the root.
-    if crate::rules::path_utils::relative_to_root(manifest_dir, Some(root)).is_absolute() {
+    if !crate::rules::path_utils::is_inside_root(manifest_dir, root) {
         return false;
     }
     // The first dir holds this manifest.

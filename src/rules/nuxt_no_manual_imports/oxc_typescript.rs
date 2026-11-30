@@ -46,7 +46,9 @@ impl OxcCheck for Check {
         // unavailable at the module's own build time, so the explicit
         // `#imports`/`#app`/`nuxt/app` import is required and dropping it breaks
         // compilation.
-        if crate::rules::path_utils::is_nuxt_module_runtime_file(ctx.path, ctx.project) {
+        let below_root = ctx.match_path();
+        if crate::rules::path_utils::is_nuxt_module_runtime_file(ctx.path, below_root, ctx.project)
+        {
             return;
         }
 

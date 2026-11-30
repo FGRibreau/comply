@@ -306,6 +306,16 @@ pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path
         .map_or(Cow::Borrowed(path), |rel| Cow::Owned(rel.to_path_buf()))
 }
 
+/// True when `path` lies inside `root`.
+/// A relative spelling of either reads from the cwd.
+pub fn is_inside_root(path: &Path, root: &Path) -> bool {
+    let absolute = |p: &Path| std::path::absolute(dot_if_empty(p));
+    let (Ok(path), Ok(root)) = (absolute(path), absolute(root)) else {
+        return false;
+    };
+    !relative_to_root(&path, Some(&root)).is_absolute()
+}
+
 /// `path` relative to `root`, written `/a/b`.
 /// The leading `/` lets `contains("/dir/")` match the first segment.
 /// Dropping the root keeps its parent dirs from matching.
@@ -673,9 +683,9 @@ pub fn is_top_level_resources_dir_path(below_package: &Path) -> bool {
 /// directory, or a root-level `build`/`bundle` script (e.g. `build.ts`,
 /// `bundle.mjs`) sitting directly in `project_root`. Both run at dev/CI time
 /// and are not part of the shipped bundle, so importing a devDependency from
-/// them is correct. Dir names count below `scan_root` only.
-pub fn is_build_script_path(path: &Path, project_root: &Path, scan_root: Option<&Path>) -> bool {
-    has_path_segment(&relative_to_root(path, scan_root), &["scripts", "config"])
+/// them is correct. `match_path` is `path` below the repo root, written `/a/b`.
+pub fn is_build_script_path(path: &Path, match_path: &Path, project_root: &Path) -> bool {
+    has_path_segment(match_path, &["scripts", "config"])
         || is_root_level_build_script(path, project_root)
 }
 
@@ -913,9 +923,8 @@ pub fn is_in_client_boundary_dir(path: &Path) -> bool {
 /// with a test-runner tooling prefix (`vitest-`/`jest-`, e.g.
 /// `vitest-custom-reporter.ts`). Consumed by `no-extraneous-import` to allow
 /// test-only devDependency imports.
-/// Only the part of `path` below the scan `root` counts.
-pub fn is_extraneous_test_file(path: &Path, root: Option<&Path>) -> bool {
-    let path = &*relative_to_root(path, root);
+/// `path` is the file below the repo root, written `/a/b`.
+pub fn is_extraneous_test_file(path: &Path) -> bool {
     let path_str = path.to_string_lossy();
     let is_marked = path_str.contains("__tests__")
         || path_str.contains("__testUtils__")
@@ -1592,9 +1601,9 @@ const NUXT_MODULE_DEPS: &[&str] = &["@nuxt/kit", "@nuxt/module-builder"];
 /// alone would exempt the module's application-shaped source. Together they scope
 /// the exemption to module build code, keeping a Nuxt *application* (which has no
 /// `@nuxt/kit`/`@nuxt/module-builder` dependency) subject to the rule.
-pub fn is_nuxt_module_runtime_file(path: &Path, project: &ProjectCtx) -> bool {
-    let rel = relative_to_root(path, project.match_root());
-    let is_runtime_seg = rel.components().any(|c| {
+/// `match_path` is `path` below the repo root, written `/a/b`.
+pub fn is_nuxt_module_runtime_file(path: &Path, match_path: &Path, project: &ProjectCtx) -> bool {
+    let is_runtime_seg = match_path.components().any(|c| {
         matches!(c, std::path::Component::Normal(s)
         if s.to_str().is_some_and(|seg| {
             seg == "runtime" || seg == "client" || seg.starts_with("runtime-")
@@ -1813,9 +1822,11 @@ const NUXT_AUTO_LOADED_DIRS: &[&str] = &[
 /// points, not dead code. The Nuxt-detection gate (a `nuxt.config.{ts,js,mjs}`
 /// in the file's nearest `package.json` directory, or a `nuxt` dependency) keeps
 /// these directory names flaggable in a project that is not Nuxt.
-fn is_nuxt_framework_entry(path: &Path, project: &ProjectCtx) -> bool {
-    let rel = relative_to_root(path, project.match_root());
-    if !has_path_segment(&rel, NUXT_AUTO_LOADED_DIRS) && !is_nuxt_server_route_file(&rel) {
+/// `match_path` is `path` below the repo root, written `/a/b`.
+fn is_nuxt_framework_entry(path: &Path, match_path: &Path, project: &ProjectCtx) -> bool {
+    if !has_path_segment(match_path, NUXT_AUTO_LOADED_DIRS)
+        && !is_nuxt_server_route_file(match_path)
+    {
         return false;
     }
     project.is_nuxt_for_path(path)
@@ -1826,7 +1837,7 @@ fn is_nuxt_framework_entry(path: &Path, project: &ProjectCtx) -> bool {
 /// framework-owned files whose exports/import reachability is implicit.
 /// `match_path` is `path` below the repo root, written `/a/b`.
 pub fn is_framework_entry_point(path: &Path, match_path: &Path, project: &ProjectCtx) -> bool {
-    if is_nuxt_framework_entry(path, project) {
+    if is_nuxt_framework_entry(path, match_path, project) {
         return true;
     }
 
@@ -2247,52 +2258,26 @@ mod aux_path_tests {
         assert!(!is_nuxt_mcp_toolkit_file(Path::new("server/api/tools.ts")));
     }
 
+    /// `is_build_script_path` fed the path a rule passes.
+    fn build_script(path: &Path, root: &Path) -> bool {
+        let below = PathBuf::from(path_for_matching(path, Some(root)));
+        is_build_script_path(path, &below, root)
+    }
+
     #[test]
     fn build_script_and_sample_dir_segments() {
         let root = PathBuf::from("/repo");
-        assert!(is_build_script_path(
-            &root.join("scripts/gen.ts"),
-            &root,
-            Some(&root)
-        ));
-        assert!(is_build_script_path(
-            &root.join("config/helpers.ts"),
-            &root,
-            Some(&root)
-        ));
-        assert!(!is_build_script_path(
-            &root.join("src/appconfig/index.ts"),
-            &root,
-            Some(&root)
-        ));
+        assert!(build_script(&root.join("scripts/gen.ts"), &root));
+        assert!(build_script(&root.join("config/helpers.ts"), &root));
+        assert!(!build_script(&root.join("src/appconfig/index.ts"), &root));
         // Root-level build/bundle scripts are tooling, exempt at the root only.
-        assert!(is_build_script_path(
-            &root.join("build.ts"),
-            &root,
-            Some(&root)
-        ));
-        assert!(is_build_script_path(
-            &root.join("bundle.mjs"),
-            &root,
-            Some(&root)
-        ));
-        assert!(!is_build_script_path(
-            &root.join("src/build.ts"),
-            &root,
-            Some(&root)
-        ));
-        assert!(!is_build_script_path(
-            &root.join("app.ts"),
-            &root,
-            Some(&root)
-        ));
+        assert!(build_script(&root.join("build.ts"), &root));
+        assert!(build_script(&root.join("bundle.mjs"), &root));
+        assert!(!build_script(&root.join("src/build.ts"), &root));
+        assert!(!build_script(&root.join("app.ts"), &root));
         // No build script from a `scripts/` dir above the root.
         let trap = PathBuf::from("/w/scripts/depot");
-        assert!(!is_build_script_path(
-            &trap.join("src/app.ts"),
-            &trap,
-            Some(&trap)
-        ));
+        assert!(!build_script(&trap.join("src/app.ts"), &trap));
         assert!(is_sample_dir_path(&PathBuf::from("samples-dev/x.ts")));
         assert!(is_sample_dir_path(&PathBuf::from("examples/app.ts")));
         // Issue #1563: component-library demo/example directories.
@@ -2827,86 +2812,55 @@ mod aux_path_tests {
 
     #[test]
     fn extraneous_test_file_union() {
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("src/login-form.test.tsx"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("src/foo.spec.ts"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("src/__testUtils__/expectJSON.ts"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("src/endOfWeek/test.ts"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("src/startOfWeek/spec.ts"),
-            None
-        ));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "src/login-form.test.tsx"
+        )));
+        assert!(is_extraneous_test_file(&PathBuf::from("src/foo.spec.ts")));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "src/__testUtils__/expectJSON.ts"
+        )));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "src/endOfWeek/test.ts"
+        )));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "src/startOfWeek/spec.ts"
+        )));
         // Issue #1915: date-fns `.tp.` type-probe convention.
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("src/addBusinessDays/test.tp.ts"),
-            None
-        ));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "src/addBusinessDays/test.tp.ts"
+        )));
         // Issue #1891: root-level test-runner tooling named with a framework prefix.
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("vitest-custom-reporter.ts"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("jest-setup.ts"),
-            None
-        ));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "vitest-custom-reporter.ts"
+        )));
+        assert!(is_extraneous_test_file(&PathBuf::from("jest-setup.ts")));
         // Issue #2118: package-root global setup files named by the setup-file
         // convention (no test directory, no `.setup.` infix).
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("packages/react-query/test-setup.ts"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("test-setup.mts"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("setup-tests.js"),
-            None
-        ));
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("setupTests.ts"),
-            None
-        ));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "packages/react-query/test-setup.ts"
+        )));
+        assert!(is_extraneous_test_file(&PathBuf::from("test-setup.mts")));
+        assert!(is_extraneous_test_file(&PathBuf::from("setup-tests.js")));
+        assert!(is_extraneous_test_file(&PathBuf::from("setupTests.ts")));
         // Issue #4736: test infrastructure housed under a `vitest/` directory
         // (setup files, custom environments) is loaded only by the test runner.
-        assert!(is_extraneous_test_file(
-            &PathBuf::from("packages/plugins/ui-theme/vitest/setup.ts"),
-            None
-        ));
-        assert!(!is_extraneous_test_file(
-            &PathBuf::from("src/app/login.ts"),
-            None
-        ));
+        assert!(is_extraneous_test_file(&PathBuf::from(
+            "packages/plugins/ui-theme/vitest/setup.ts"
+        )));
+        assert!(!is_extraneous_test_file(&PathBuf::from("src/app/login.ts")));
         // Guard: `vitest` must be a `/vitest/` directory segment, not a substring
         // of an unrelated production file or directory name.
-        assert!(!is_extraneous_test_file(
-            &PathBuf::from("src/vitestHelper.ts"),
-            None
-        ));
+        assert!(!is_extraneous_test_file(&PathBuf::from(
+            "src/vitestHelper.ts"
+        )));
         // Guard: the prefix must be a real `vitest-`/`jest-` name boundary, not a
         // substring of an unrelated production file name.
-        assert!(!is_extraneous_test_file(
-            &PathBuf::from("src/jester.ts"),
-            None
-        ));
+        assert!(!is_extraneous_test_file(&PathBuf::from("src/jester.ts")));
         // Guard: a production file whose name merely contains "setup" as part of
         // a larger word must not match the setup-file convention.
-        assert!(!is_extraneous_test_file(
-            &PathBuf::from("src/setupStore.ts"),
-            None
-        ));
+        assert!(!is_extraneous_test_file(&PathBuf::from(
+            "src/setupStore.ts"
+        )));
     }
 
     #[test]
@@ -3422,6 +3376,21 @@ mod aux_path_tests {
         assert_eq!(elsewhere.as_ref(), Path::new("src/x.rs"));
     }
 
+    // A relative path outside the root stays outside.
+    #[test]
+    fn inside_root_reads_both_paths_from_the_working_dir() {
+        assert_same_verdict_for_any_spelling(|path, root| {
+            is_inside_root(path, root.unwrap_or(Path::new("")))
+        });
+        let cwd = std::env::current_dir().unwrap();
+        assert!(is_inside_root(Path::new(""), cwd.parent().unwrap()));
+        assert!(!is_inside_root(Path::new("src"), Path::new("/w/depot")));
+        assert!(!is_inside_root(
+            Path::new("/w/other"),
+            Path::new("/w/depot")
+        ));
+    }
+
     #[test]
     fn ancestors_stop_at_the_bound_whatever_its_spelling() {
         let (_dir, real, link) = symlinked_dir();
@@ -3483,11 +3452,10 @@ mod aux_path_tests {
         });
     }
 
-    // Neither scan mode nor clone location changes a verdict.
+    // Neither scan mode nor clone location changes the mapped path.
     #[test]
-    fn shared_dir_predicates_ignore_the_spelling_and_the_root() {
+    fn path_for_matching_ignores_the_spelling_and_the_root() {
         assert_same_verdict_for_any_spelling(path_for_matching);
-        assert_same_verdict_for_any_spelling(is_extraneous_test_file);
     }
 
     // One test per framework. Slow disk lookups then run in parallel.

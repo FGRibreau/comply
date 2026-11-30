@@ -367,8 +367,7 @@ fn is_opaque_round_trip_struct(
     attrs: &[String],
 ) -> bool {
     let source = ctx.source.as_bytes();
-    let root = ctx.project.match_root();
-    let reachable = is_effectively_pub(struct_node, source, ctx.path, root)
+    let reachable = is_effectively_pub(struct_node, source, ctx.path, ctx.match_path())
         && crate_has_external_consumers(ctx.project, ctx.path);
     if !reachable || !attrs.iter().any(|a| derives_serialize(a)) {
         return false;

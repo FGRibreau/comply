@@ -169,7 +169,7 @@ impl AstCheck for Check {
         // form where the file is pulled in by a non-`pub` `mod foo;` in its
         // parent. It reads those parent files from disk, so it runs after the
         // cheap guards above.
-        if !is_effectively_pub(node, source_bytes, ctx.path, ctx.project.match_root()) {
+        if !is_effectively_pub(node, source_bytes, ctx.path, ctx.match_path()) {
             return;
         }
         if has_doc_hidden(node, source_bytes) {

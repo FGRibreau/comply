@@ -32,8 +32,9 @@
 use rustc_hash::FxHashSet;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::backend::{CheckCtx, TextCheck};
-use crate::rules::path_utils::{is_config_file, relative_to_root};
+use crate::project::ProjectCtx;
+use crate::rules::backend::{CheckCtx, TextCheck, match_path_of};
+use crate::rules::path_utils::is_config_file;
 
 const RULE_ID: &str = "unused-dependency";
 
@@ -86,8 +87,7 @@ impl TextCheck for Check {
             .unwrap_or_else(|| ctx.path.to_path_buf());
         let mut diagnostics = Vec::new();
         let extra_tooling: FxHashSet<&str> = ctx.project.framework_tooling_deps().collect();
-        let root = ctx.project.match_root();
-        let config_refs = config_string_refs(index.indexed_paths(), root);
+        let config_refs = config_string_refs(index.indexed_paths(), ctx.project);
         let dts_refs = ctx
             .project
             .project_root
@@ -172,13 +172,13 @@ fn dts_dependency_refs(root: &std::path::Path) -> FxHashSet<String> {
 /// preset references match the declared dependency. Scoped to config files and
 /// to package-name-shaped strings so a genuinely unused dependency — named in
 /// no config and imported nowhere — is still flagged.
-/// Dir names count below `root`, the scan root.
+/// Dir names count below the repo root.
 fn config_string_refs<'a>(
     indexed: impl Iterator<Item = &'a std::path::Path>,
-    root: Option<&std::path::Path>,
+    project: &ProjectCtx,
 ) -> FxHashSet<String> {
     let mut refs = FxHashSet::default();
-    for path in indexed.filter(|p| is_config_file(&relative_to_root(p, root))) {
+    for path in indexed.filter(|p| is_config_file(&match_path_of(p, project))) {
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };

@@ -182,7 +182,7 @@ use crate::project::import_index::ExportKind;
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::path_utils::{
     is_config_file, is_framework_specific_entry_point, is_in_framework_entry_dir,
-    is_sample_dir_path, relative_to_root,
+    is_sample_dir_path,
 };
 use crate::rules::walker::walk_tree;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -387,23 +387,18 @@ fn is_framework_route_export(path: &Path, export_name: &str) -> bool {
 /// its entry files. It is gated on a `partykit.json` existing in the project, so
 /// a `party/` directory in an unrelated project stays subject to the rule, and
 /// the export-shape scan only runs once both path gates pass.
-fn is_partykit_convention_server_file(
-    path: &Path,
-    project: &crate::project::ProjectCtx,
-    source: &str,
-    lang: crate::files::Language,
-) -> bool {
-    let rel = relative_to_root(path, project.match_root());
-    if !has_path_segment(&rel, "party") && !has_path_segment(&rel, "parties") {
+fn is_partykit_convention_server_file(path: &Path, ctx: &CheckCtx) -> bool {
+    let below_root = ctx.match_path();
+    if !has_path_segment(below_root, "party") && !has_path_segment(below_root, "parties") {
         return false;
     }
     let Some(start_dir) = path.parent() else {
         return false;
     };
-    if !project.has_partykit_manifest(start_dir) {
+    if !ctx.project.has_partykit_manifest(start_dir) {
         return false;
     }
-    has_partykit_server_default_export(source, lang)
+    has_partykit_server_default_export(ctx.source, ctx.lang)
 }
 
 /// True when `source` has a `default`-exported class whose heritage names the
@@ -735,7 +730,7 @@ impl TextCheck for Check {
         // gated on a `partykit.json` existing in the project so a stray `party/`
         // directory in a non-PartyKit project stays subject to the rule.
         if ctx.project.is_partykit_entry_file(&canon)
-            || is_partykit_convention_server_file(&canon, ctx.project, ctx.source, ctx.lang)
+            || is_partykit_convention_server_file(&canon, ctx)
         {
             return Vec::new();
         }
