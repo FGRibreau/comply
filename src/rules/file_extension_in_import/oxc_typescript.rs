@@ -87,21 +87,18 @@ pub(crate) fn project_uses_bundler(ctx: &CheckCtx) -> bool {
     {
         return true;
     }
-    has_bundler_config(ctx.path)
+    has_bundler_config(ctx)
 }
 
-fn has_bundler_config(path: &std::path::Path) -> bool {
-    let mut dir = path.parent();
-    while let Some(d) = dir {
-        if BUNDLER_CONFIG_FILES
-            .iter()
-            .any(|name| d.join(name).is_file())
-        {
-            return true;
-        }
-        dir = d.parent();
-    }
-    false
+/// Looks for a bundler config from the file's dir up.
+/// The walk stops at the root.
+/// A config above it is another project's.
+fn has_bundler_config(ctx: &CheckCtx) -> bool {
+    let Some(dir) = ctx.path.parent() else {
+        return false;
+    };
+    crate::rules::path_utils::ancestors_up_to(dir, ctx.project.match_root())
+        .any(|d| BUNDLER_CONFIG_FILES.iter().any(|name| d.join(name).is_file()))
 }
 
 fn tsconfig_uses_bundler_resolution(ctx: &CheckCtx) -> bool {
@@ -353,6 +350,24 @@ mod tests {
         );
     }
 
+    // A bundler config above the project root is another project's.
+    #[test]
+    fn ignores_a_bundler_config_above_the_root() {
+        let diags = run_with_files(
+            &[
+                ("vite.config.ts", ""),
+                ("app/package.json", r#"{"type":"module"}"#),
+                (
+                    "app/tsconfig.json",
+                    r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#,
+                ),
+            ],
+            "app/src/app.ts",
+            "import { x } from './util';\n",
+        );
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
     // Negative space for #1307 (a): the same extensionless import in a root-level
     // ESM file — nearest tsconfig is ESM (`moduleResolution:bundler` excludes
     // tests/, so root files have no classic signal) and package.json is
@@ -532,10 +547,14 @@ mod tests {
     // Regression for #2243: a monorepo whose root carries vitest.config.ts (a
     // Vite-based bundler) but no vite.config.ts must be recognised as a bundler
     // project, so extensionless relative imports in sub-packages stay silent.
+    // The root package.json makes that dir the project root.
     #[test]
     fn skips_when_root_vitest_config_present() {
         let diags = run_in_project(
-            &[("vitest.config.ts", "export default {}")],
+            &[
+                ("package.json", r#"{"type":"module"}"#),
+                ("vitest.config.ts", "export default {}"),
+            ],
             "export { createTestingPinia } from './testing';\n",
         );
         assert!(

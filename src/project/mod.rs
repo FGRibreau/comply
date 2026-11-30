@@ -5943,14 +5943,14 @@ impl ProjectCtx {
     /// tutorial example code rendered into a documentation site, not compiled
     /// library code, so library-quality rules should not apply to them.
     ///
-    /// Resolved by walking ancestors for the `book.toml` marker (memoized per
-    /// directory by the shared `manifest_dir_cache`), the same project-structure
-    /// detection used for `Cargo.toml` / `package.json`.
+    /// Ancestors are searched for `book.toml`, up to the match root.
+    /// A book above it is another project's.
     pub fn in_mdbook_project(&self, path: &Path) -> bool {
         let Some(start_dir) = path.parent() else {
             return false;
         };
-        walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "book.toml").is_some()
+        crate::rules::path_utils::ancestors_up_to(start_dir, self.match_root())
+            .any(|dir| dir.join("book.toml").is_file())
     }
 
     /// Resolve a `rust-version.workspace = true` inheritance: walk up from the
@@ -6224,12 +6224,15 @@ impl ProjectCtx {
     /// that declares a non-empty `workspaces` field, or that has a
     /// `pnpm-workspace.yaml` beside it — the workspaces root. Walks the chain of
     /// ancestor manifests, jumping to each manifest's parent directory, so a
-    /// member manifest without `workspaces` does not stop the search. Bounded to
-    /// 8 manifest hops to defend against a pathological tree. `None` when no
+    /// member manifest without `workspaces` does not stop the search.
+    /// It climbs to `/`, like npm, yarn and pnpm. `None` when no
     /// ancestor manifest declares a workspace layout.
     fn workspaces_root(&self, importer: &Path) -> Option<PathBuf> {
         let mut probe = importer.join("_");
-        for _ in 0..8 {
+        // Each hop climbs a dir or more.
+        // So the path's depth bounds the walk.
+        let depth = std::path::absolute(importer).map_or(0, |path| path.components().count());
+        for _ in 0..=depth {
             let manifest_dir = self.nearest_package_json_dir(&probe)?;
             let declares_npm_workspaces = self
                 .nearest_package_json(&probe)
@@ -6244,20 +6247,14 @@ impl ProjectCtx {
 
     /// Resolve the project root used to scope [`dep_declared_in_tree`]: the
     /// explicit `project_root` when known, else the topmost ancestor directory
-    /// of `importer` that owns a `package.json`.
+    /// of `importer` that owns a `package.json`, up to the match root.
     fn tree_dep_root(&self, importer: &Path) -> Option<PathBuf> {
         if let Some(root) = self.project_root.clone() {
             return Some(root);
         }
-        let mut topmost: Option<PathBuf> = None;
-        let mut dir = importer.parent();
-        while let Some(d) = dir {
-            if d.join("package.json").is_file() {
-                topmost = Some(d.to_path_buf());
-            }
-            dir = d.parent();
-        }
-        topmost
+        crate::rules::path_utils::ancestors_up_to(importer.parent()?, self.match_root())
+            .filter(|dir| dir.join("package.json").is_file())
+            .last()
     }
 
     /// Soft-delete classification of `model` (compared case-insensitively) per
@@ -8197,6 +8194,56 @@ mod tests {
         let ctx = ProjectCtx::load(&[&file], &Config::default());
         assert_eq!(ctx.project_root.as_deref(), Some(repo.as_path()));
         assert!(ctx.package_json.is_none());
+    }
+
+    // A book.toml above the root is another project's.
+    #[test]
+    fn an_mdbook_above_the_root_is_another_project() -> std::io::Result<()> {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("book.toml"), "[book]\n")?;
+        let root = dir.path().join("depot");
+        std::fs::create_dir_all(root.join("src"))?;
+        let path = root.join("src/lib.rs");
+        let in_book = || {
+            let mut ctx = ProjectCtx::empty();
+            ctx.project_root = Some(root.clone());
+            ctx.in_mdbook_project(&path)
+        };
+        assert!(!in_book());
+        std::fs::write(root.join("book.toml"), "[book]\n")?;
+        assert!(in_book());
+        Ok(())
+    }
+
+    // With no project root, the walk stays below the repo.
+    #[test]
+    fn the_tree_dep_root_stays_below_the_repo() -> std::io::Result<()> {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("package.json"), "{}")?;
+        let repo = dir.path().join("depot");
+        std::fs::create_dir_all(repo.join("src"))?;
+        std::fs::write(repo.join("package.json"), "{}")?;
+        let mut ctx = ProjectCtx::empty();
+        ctx.repo_root = Some(repo.clone());
+        let found = ctx.tree_dep_root(&repo.join("src/a.ts"));
+        assert_eq!(found, Some(std::fs::canonicalize(&repo)?));
+        Ok(())
+    }
+
+    // npm, yarn and pnpm climb every manifest up to `/`.
+    #[test]
+    fn a_workspaces_root_nine_manifests_up_is_found() -> std::io::Result<()> {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("package.json"), r#"{"workspaces":["**"]}"#)?;
+        let mut member = dir.path().to_path_buf();
+        for level in 1..9 {
+            member.push(format!("m{level}"));
+            std::fs::create_dir_all(&member)?;
+            std::fs::write(member.join("package.json"), format!(r#"{{"name":"m{level}"}}"#))?;
+        }
+        let found = ProjectCtx::empty().workspaces_root(&member);
+        assert_eq!(found, Some(dir.path().to_path_buf()));
+        Ok(())
     }
 
     // Bare paths below the cwd share the dir `""`.
