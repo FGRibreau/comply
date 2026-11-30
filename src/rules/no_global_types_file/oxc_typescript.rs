@@ -16,8 +16,7 @@ impl OxcCheck for Check {
         _semantic: &'a oxc_semantic::Semantic<'a>,
         ctx: &CheckCtx,
     ) -> Vec<Diagnostic> {
-        let path_str = ctx.relative_path();
-        let path_str = path_str.to_string_lossy();
+        let path_str = ctx.path.to_string_lossy();
 
         let is_forbidden = path_str == "types.ts"
             || path_str == "src/types.ts"

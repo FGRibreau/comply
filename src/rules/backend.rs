@@ -151,11 +151,6 @@ impl<'a> CheckCtx<'a> {
                 .to_path_buf()
         })
     }
-
-    /// `path` below the scan root, for root-anchored globs.
-    pub fn relative_path(&self) -> std::borrow::Cow<'a, Path> {
-        crate::rules::path_utils::relative_to_root(self.path, self.project.project_root.as_deref())
-    }
 }
 
 impl<'a> CheckCtx<'a> {

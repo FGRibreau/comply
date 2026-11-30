@@ -24,7 +24,7 @@ impl OxcCheck for Check {
         let paths = ctx
             .config
             .string_list(super::META.id, "paths", ctx.lang);
-        if !paths.is_empty() && !crate::rules::path_utils::matches_any_glob(&*ctx.relative_path(), &paths) {
+        if !paths.is_empty() && !crate::rules::path_utils::matches_any_glob(ctx.path, &paths) {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();

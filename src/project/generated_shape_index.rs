@@ -56,8 +56,8 @@ pub struct GeneratedShapeIndex {
 
 impl GeneratedShapeIndex {
     /// Read every generated file among `candidates` and flatten its object
-    /// types. `root` anchors the globs and the `origin` display paths; `None`
-    /// leaves them absolute. Dir names are read below `match_root`.
+    /// types. `root` anchors the `origin` display paths; `None` leaves them
+    /// absolute. Dir names are read below `match_root`.
     pub fn build(
         candidates: &[PathBuf],
         globs: &[String],
@@ -66,7 +66,7 @@ impl GeneratedShapeIndex {
     ) -> Self {
         let mut generated: Vec<&PathBuf> = candidates
             .iter()
-            .filter(|path| is_generated_output(path, globs, root, match_root))
+            .filter(|path| is_generated_output(path, globs, match_root))
             .collect();
         // Two candidate sources (the linted set and the declaration-file walk)
         // can name the same file, and their order is the walk's, not the disk's.
@@ -124,19 +124,14 @@ impl GeneratedShapeIndex {
 /// config's option types as a contract would put every project's `Options` type
 /// up for redeclaration.
 ///
-/// Globs read `path` below `root`, dir names below `match_root`.
-fn is_generated_output(
-    path: &Path,
-    globs: &[String],
-    root: Option<&Path>,
-    match_root: Option<&Path>,
-) -> bool {
-    use crate::rules::path_utils::{path_for_matching, relative_to_root};
+/// Dir names are read below `match_root`.
+fn is_generated_output(path: &Path, globs: &[String], match_root: Option<&Path>) -> bool {
+    use crate::rules::path_utils::path_for_matching;
     let match_path = PathBuf::from(path_for_matching(path, match_root));
     if crate::rules::path_utils::is_config_file(&match_path) {
         return false;
     }
-    crate::rules::path_utils::matches_any_glob(&*relative_to_root(path, root), globs)
+    crate::rules::path_utils::matches_any_glob(path, globs)
         || crate::rules::file_ctx::is_generated_path(&match_path)
 }
 
