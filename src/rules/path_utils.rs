@@ -255,12 +255,10 @@ fn has_path_segment(path: &Path, names: &[&str]) -> bool {
     })
 }
 
-/// The part of `path` below the scan `root`.
-/// A path outside the root comes back unchanged.
-///
-/// An empty root is the working directory.
+/// The part of `path` below `root`, else `path`.
+/// An empty root is the cwd.
 /// Absolute paths also try the canonical root.
-/// Under an absolute root, relative paths start at the cwd.
+/// An absolute root reads relative paths from the cwd.
 pub fn relative_to_root<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, Path> {
     let Some(root) = root else {
         return Cow::Borrowed(path);

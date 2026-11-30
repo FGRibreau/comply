@@ -44,12 +44,9 @@ const TRAP_ROOT: &str = concat!(
     "/locales/i18n/docs/dist/build/public/testing/node_modules/.storybook/depot",
 );
 
-/// Asserts `run` reports the same findings under both roots.
-/// Dir-name checks must read the path below the scan root.
-///
-/// Each root gets its own project and file context.
-/// A temp-dir project is copied under each root.
-/// Its disk reads then still answer.
+/// Asserts `run` finds the same under both roots.
+/// Each root has its own project and file context.
+/// A temp-dir project is copied there, for disk reads.
 fn assert_same_findings_under_a_trap_root(
     path: &Path,
     src: &str,

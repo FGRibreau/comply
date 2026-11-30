@@ -829,12 +829,9 @@ fn write_files<'a>(root: &std::path::Path, files: impl IntoIterator<Item = (Stri
 
 #[test]
 fn full_and_staged_scans_agree_on_root_level_dirs() {
-    // `comply .` lists `./test/x`, `--staged` lists `test/x`.
-    // `comply <dir>` lists `<dir>/test/x`, here under `app/test/`.
-    // Directory predicates must reach one verdict for each spelling.
-    // Parent dirs named by predicates must not change it either.
-    //
-    // The exact set: `deploy/app.conf` is no nginx config.
+    // Each scan mode spells a path its own way.
+    // Neither spelling nor parent dir may change a verdict.
+    // `deploy/app.conf` is no nginx config.
     let expected: std::collections::BTreeSet<String> = [
         "api/db.ts:2 drizzle-serverless-pool-max-one",
         "e2e/login.spec.js:3 playwright-no-wait-for-timeout",
