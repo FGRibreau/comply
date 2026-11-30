@@ -497,6 +497,7 @@ fn invoke_clippy(
         }
         .into());
     };
+    refuse_unreadable_lines(&output.stdout, &manifest)?;
 
     // The exit code is not read here.
     // Clippy exits non-zero on findings and on build failures.
@@ -867,11 +868,40 @@ fn compiler_messages(stdout: &[u8]) -> impl Iterator<Item = RustcDiagnostic> + '
         .filter_map(|envelope| envelope.message)
 }
 
+/// cargo's messages, one per line of `stdout`.
+/// Lines are split as bytes: raw bytes end no stream.
 fn envelopes(stdout: &[u8]) -> impl Iterator<Item = CargoMessage> + '_ {
-    BufReader::new(stdout)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<CargoMessage>(&line).ok())
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<CargoMessage>(line).ok())
+}
+
+/// Refuses cargo output holding a message comply cannot read.
+/// Every cargo message carries a `reason` key.
+/// Such a line may carry a finding.
+/// Plain text is skipped.
+fn refuse_unreadable_lines(stdout: &[u8], manifest: &Path) -> Result<()> {
+    let key = b"\"reason\"";
+    let unreadable = stdout
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .find(|(_, line)| {
+            let is_message = line.windows(key.len()).any(|window| window == key);
+            is_message && serde_json::from_slice::<CargoMessage>(line).is_err()
+        });
+    let Some((index, line)) = unreadable else {
+        return Ok(());
+    };
+    Err(crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "cargo wrote line {} of its output for {} in a form comply cannot read, \
+             so a finding on it would be lost: {}",
+            index.saturating_add(1),
+            manifest.display(),
+            crate::runner_helpers::excerpt(line)
+        ),
+    }
+    .into())
 }
 
 /// Comply diagnostics for the primary spans in `file_filter`.
@@ -1373,6 +1403,39 @@ mod tests {
 
         let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
         assert!(diagnostics.is_empty());
+    }
+
+    // cargo may pass a tool's raw bytes through.
+    // The findings after them still count.
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_stream() {
+        let remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
+        let mut json = b"\xff\xfe raw bytes\n".to_vec();
+        json.extend_from_slice(br#"{"reason":"compiler-message","message":{"message":"needless borrow","code":{"code":"clippy::needless_borrow"},"level":"warning","spans":[{"file_name":"/abs/src/main.rs","line_start":4,"column_start":2,"is_primary":true}]}}"#);
+        let mut filter = FxHashSet::default();
+        filter.insert(PathBuf::from("/abs/src/main.rs"));
+        let diagnostics = parse_clippy_jsonl(&json, Path::new("/abs"), &filter, &remap);
+        assert_eq!(diagnostics.len(), 1);
+    }
+
+    // A message line that fails to parse is refused.
+    // Plain text, even raw bytes, is not a message.
+    #[test]
+    fn a_cargo_message_comply_cannot_read_is_refused_by_line() {
+        let manifest = Path::new("/abs/Cargo.toml");
+        let artifact: &[u8] = br#"{"reason":"compiler-artifact","package_id":"x"}"#;
+        let plain: &[u8] = b"\xff\xfe a tool's raw bytes";
+        let fine = [artifact, plain, b"{ not: json }"].join(&b'\n');
+        assert!(refuse_unreadable_lines(&fine, manifest).is_ok());
+        let drifted: &[u8] = br#"{"reason":"compiler-message","message":{"level":3}}"#;
+        let raw: &[u8] = b"{\"reason\":\"compiler-message\",\"message\":{\xff";
+        for bad in [drifted, raw] {
+            let stdout = [artifact, bad].join(&b'\n');
+            let err = refuse_unreadable_lines(&stdout, manifest).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("line 2 "), "{message}");
+            assert!(message.contains("/abs/Cargo.toml"), "{message}");
+        }
     }
 
     #[test]
