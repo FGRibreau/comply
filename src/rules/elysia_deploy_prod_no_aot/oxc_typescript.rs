@@ -14,21 +14,6 @@ fn is_root_app_file(source: &str, path: &std::path::Path) -> bool {
         return true;
     }
 
-    let in_plugin_dir = path.components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some("middleware")
-                | Some("middlewares")
-                | Some("plugins")
-                | Some("plugin")
-                | Some("routes")
-                | Some("modules")
-        )
-    });
-    if in_plugin_dir {
-        return false;
-    }
-
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     matches!(
         stem,
