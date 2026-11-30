@@ -34,7 +34,7 @@
 //! It carries no type annotation to analyze.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -50,7 +50,7 @@ use crate::files::SourceFile;
 use crate::toolchain::ToolchainError;
 
 /// The sidecar is embedded so the binary is self-contained; it's written to a
-/// temp file per run and executed with `node`.
+/// private temp directory per run and executed with `node`.
 const SIDECAR_SRC: &str = include_str!("sidecar.mjs");
 
 /// Generous ceiling — type-aware analysis builds the full TS program, which is
@@ -389,14 +389,19 @@ fn run_sidecar_within(
     checked: &[String],
     timeout: Duration,
 ) -> Result<SidecarResponse> {
-    let sidecar_path =
-        std::env::temp_dir().join(format!("comply-typeaware-{}.mjs", std::process::id()));
-    std::fs::write(&sidecar_path, SIDECAR_SRC)
-        .with_context(|| format!("failed to write sidecar to {}", sidecar_path.display()))?;
-    let _cleanup = TempFile(&sidecar_path);
+    // Declared first, so dropped after the script inside.
+    let dir = private_dir().context("failed to create the sidecar directory")?;
+    let mut script = tempfile::Builder::new()
+        .suffix(".mjs")
+        .tempfile_in(dir.path())
+        .context("failed to create the sidecar script")?;
+    script
+        .write_all(SIDECAR_SRC.as_bytes())
+        .and_then(|()| script.flush())
+        .context("failed to write the sidecar script")?;
 
     let mut cmd = Command::new("node");
-    cmd.arg(&sidecar_path).current_dir(project_dir);
+    cmd.arg(script.path()).current_dir(project_dir);
     let Some(output) = crate::runner_helpers::run_capped(
         &mut cmd,
         Some(request.as_bytes().to_vec()),
@@ -526,13 +531,18 @@ fn map_diagnostics(
         .collect()
 }
 
-/// Removes the temp sidecar file on drop (best-effort).
-struct TempFile<'a>(&'a Path);
-
-impl Drop for TempFile<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
+/// A fresh directory with a random name, for the sidecar.
+/// Only its owner can enter it.
+/// So nobody can plant or swap the script.
+fn private_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("comply-typeaware-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
+    builder.tempdir()
 }
 
 #[cfg(test)]
@@ -772,17 +782,62 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn a_sidecar_past_its_ceiling_is_refused_with_its_remedy() {
-        let dir = hung_project();
-        let request = serde_json::json!({
-            "tsconfig": dir.path().join("tsconfig.json").to_string_lossy(),
-            "files": [dir.path().join("a.ts").to_string_lossy()],
+    /// The request on `a.ts` of a `hung_project`.
+    fn hung_request(dir: &Path) -> String {
+        serde_json::json!({
+            "tsconfig": dir.join("tsconfig.json").to_string_lossy(),
+            "files": [dir.join("a.ts").to_string_lossy()],
             "rules": [REDUNDANT_NULLISH],
             "config": { "no-duplicate-type-definition": { "min_properties": 3 } },
             "globalRoots": [],
         })
-        .to_string();
+        .to_string()
+    }
+
+    // The script name was once fixed, in a shared directory.
+    // A link or a file planted there stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_planted_at_the_old_name_is_neither_followed_nor_run() {
+        let dir = hung_project();
+        let request = hung_request(dir.path());
+        let ceiling = Duration::from_secs(1);
+        let old_name = format!("comply-typeaware-{}.mjs", std::process::id());
+        let planted = std::env::temp_dir().join(old_name);
+        let marker = dir.path().join("ran");
+        let marker_text = serde_json::to_string(&marker.to_string_lossy()).unwrap();
+        let script = format!(
+            "import {{ writeFileSync }} from \"node:fs\";\nwriteFileSync({marker_text}, \"ran\");\n"
+        );
+        let victim = dir.path().join("victim.mjs");
+        std::fs::write(&victim, &script).unwrap();
+
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let linked = run_sidecar_within(dir.path(), &request, &[], ceiling);
+        let is_link_kept = planted.is_symlink();
+        std::fs::remove_file(&planted).ok();
+        std::fs::write(&planted, &script).unwrap();
+        let filed = run_sidecar_within(dir.path(), &request, &[], ceiling);
+        let planted_text = std::fs::read_to_string(&planted).ok();
+        std::fs::remove_file(&planted).ok();
+
+        assert!(is_link_kept, "the planted link was removed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), script);
+        assert_eq!(planted_text.as_deref(), Some(script.as_str()));
+        assert!(!marker.exists(), "the planted script ran");
+        for run in [linked, filed] {
+            let Err(error) = run else {
+                panic!("a sidecar that never answered passed");
+            };
+            let message = error.to_string();
+            assert!(message.contains("did not answer within 1s"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_sidecar_past_its_ceiling_is_refused_with_its_remedy() {
+        let dir = hung_project();
+        let request = hung_request(dir.path());
         let ceiling = Duration::from_secs(2);
         let checked = ["b.ts".to_owned(), "a.ts".to_owned()];
         let Err(error) = run_sidecar_within(dir.path(), &request, &checked, ceiling) else {
