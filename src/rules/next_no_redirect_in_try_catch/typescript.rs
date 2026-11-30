@@ -150,7 +150,7 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("page.ts"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("page.ts"), source))
     }
 
     #[test]

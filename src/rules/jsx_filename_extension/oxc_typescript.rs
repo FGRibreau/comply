@@ -55,7 +55,7 @@ mod tests {
     fn run_with_path(source: &str, fake_path: &str) -> Vec<Diagnostic> {
         // Parse as TSX so the parser accepts JSX syntax, but present the
         // fake path so the rule sees the `.ts` / `.js` extension.
-        use crate::rules::backend::{CheckCtx, OxcCheck as _};
+        use crate::rules::backend::CheckCtx;
         use oxc_parser::Parser as OxcParser;
         use oxc_semantic::SemanticBuilder;
         use oxc_allocator::Allocator;
@@ -65,11 +65,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test(Path::new(fake_path), source);
-        let mut diagnostics = Vec::new();
-        for node in semantic.nodes().iter() {
-            Check.run(node, &ctx, &semantic, &mut diagnostics);
-        }
-        diagnostics
+        crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx)
     }
 
     #[test]

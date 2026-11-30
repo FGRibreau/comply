@@ -32,7 +32,7 @@ mod tests {
     use std::path::Path;
 
     fn run(src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.sql"), src))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("t.sql"), src))
     }
 
     #[test]
@@ -55,6 +55,6 @@ mod tests {
             crate::project::default_static_project_ctx(),
         );
         let ctx = CheckCtx::for_test_with_file(path, "TRUNCATE TABLE users;", &file);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty());
     }
 }

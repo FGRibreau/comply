@@ -150,7 +150,7 @@ mod tests {
 
     fn check(content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new("/data.json"), content);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     // --- Biome valid fixtures: object / array roots do not fire ---

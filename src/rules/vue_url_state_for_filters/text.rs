@@ -256,7 +256,7 @@ mod tests {
     }
 
     fn run_at(path: &str, src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), src))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(path), src))
     }
 
     fn routed(path: &Path, project: &ProjectCtx) -> bool {
@@ -279,7 +279,7 @@ mod tests {
         edited.repo_root = Some(repo);
         for (case, project) in [("scan root", &scanned), ("editor repo", &edited)] {
             let ctx = CheckCtx::for_test_with_project(&path, "const page = ref(1)", project);
-            assert_eq!(Check.check(&ctx).len(), 1, "{case}");
+            assert_eq!(crate::rules::test_helpers::run_text_check(&Check, &ctx).len(), 1, "{case}");
         }
     }
 
@@ -383,7 +383,7 @@ mod tests {
             ..FileCtx::default()
         };
         assert!(
-            Check.check(&CheckCtx::for_test_with_file(path, "const page = ref(1)", &file))
+            crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_file(path, "const page = ref(1)", &file))
                 .is_empty()
         );
     }

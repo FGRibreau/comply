@@ -362,10 +362,7 @@ mod tests {
             .set_language(&tree_sitter_vue_updated::language())
             .expect("vue grammar");
         let tree = parser.parse(&source, None).expect("parse");
-        let diags = Check.check(
-            &CheckCtx::for_test_with_project(&canon, &source, &project),
-            &tree,
-        );
+        let diags = crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test_with_project(&canon, &source, &project), &tree);
         (dir, diags)
     }
 
@@ -377,7 +374,7 @@ mod tests {
             .expect("vue grammar");
         let tree = parser.parse(&source, None).expect("parse");
         let path = PathBuf::from("t.vue");
-        Check.check(&CheckCtx::for_test(&path, &source), &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(&path, &source), &tree)
     }
 
     // --- Properties of a proven reactive proxy still flag ---
@@ -953,7 +950,7 @@ mod tests {
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parse");
         let path = PathBuf::from("t.vue");
-        let diags = Check.check(&CheckCtx::for_test(&path, source), &tree);
+        let diags = crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(&path, source), &tree);
         assert_eq!((diags[0].line, diags[0].column), (8, 5));
     }
 

@@ -327,7 +327,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("t.ts"), source))
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
     }
 
     fn run_rust(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("src/value.rs"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("src/value.rs"), source))
     }
 
     #[test]

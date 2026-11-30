@@ -508,7 +508,7 @@ mod tests {
     use std::path::Path;
 
     fn run(path: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), ""))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(path), ""))
     }
 
     /// Build a `ProjectCtx` whose TS/JS file set is `stems` (each `<stem>.ts`
@@ -529,7 +529,7 @@ mod tests {
         }
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let project = ProjectCtx::for_test_with_files(&refs);
-        Check.check(&CheckCtx::for_test_with_project(Path::new(target), "", &project))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_project(Path::new(target), "", &project))
     }
 
     #[test]

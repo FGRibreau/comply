@@ -102,7 +102,7 @@ mod tests {
         let mut flagged = Vec::new();
         for (file, &(rel, src)) in sources.iter().zip(files) {
             let ctx = CheckCtx::for_test_full(&file.path, src, &project, default_static_file_ctx());
-            if !Check.check(&ctx).is_empty() {
+            if !crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty() {
                 let canonical = file.path.canonicalize().unwrap();
                 assert_eq!(canonical.strip_prefix(&root).unwrap(), Path::new(rel));
                 flagged.push(rel.to_owned());

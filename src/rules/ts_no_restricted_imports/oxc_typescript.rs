@@ -279,11 +279,7 @@ mod tests {
             .build(&parsed.program)
             .semantic;
         let mut diagnostics = Vec::new();
-        for node in semantic.nodes().iter() {
-            if Check.interested_kinds().contains(&node.kind().ty()) {
-                Check.run(node, &ctx, &semantic, &mut diagnostics);
-            }
-        }
+        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
         diagnostics
     }
 

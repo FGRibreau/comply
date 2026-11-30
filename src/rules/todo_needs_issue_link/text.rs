@@ -139,7 +139,7 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("t.ts"), source))
     }
 
     // --- Should pass (no diagnostic) ---
@@ -322,7 +322,7 @@ mod tests {
         let config = crate::config::Config::load_from(project_dir.path()).expect("load cfg");
         let mut ctx = CheckCtx::for_test(Path::new("t.ts"), source);
         ctx.config = &config;
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     #[test]

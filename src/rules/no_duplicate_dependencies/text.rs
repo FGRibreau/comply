@@ -417,7 +417,7 @@ mod tests {
 
     fn check(content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new("package.json"), content);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     // --- Reported: within-section and same-slot overlaps ---
@@ -549,7 +549,7 @@ mod tests {
   "devDependencies": { "foo": "", "baz": "" }
 }"#;
         let ctx = CheckCtx::for_test(Path::new("tsconfig.json"), src);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty());
     }
 
     #[test]

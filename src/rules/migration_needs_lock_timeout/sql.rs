@@ -42,7 +42,7 @@ mod tests {
 
     fn run(path: &str, src: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new(path), src);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     #[test]

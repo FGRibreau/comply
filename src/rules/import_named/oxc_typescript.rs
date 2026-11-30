@@ -372,7 +372,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, &source, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, &source, &project);
-        let diags = Check.run_on_semantic(&semantic, &ctx);
+        let diags = crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx);
         (dir, diags)
     }
 
@@ -671,7 +671,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, target_src, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, target_src, &project);
-        let diags = Check.run_on_semantic(&semantic, &ctx);
+        let diags = crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx);
         (dir, diags)
     }
 
@@ -823,7 +823,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, target_src, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, target_src, &project);
-        let diags = Check.run_on_semantic(&semantic, &ctx);
+        let diags = crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx);
         (dir, diags)
     }
 

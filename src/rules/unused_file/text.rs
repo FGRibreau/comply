@@ -614,7 +614,7 @@ mod tests {
             &file_ctx,
             crate::files::Language::TypeScript,
         );
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &ctx);
         (dir, diags)
     }
 
@@ -652,7 +652,7 @@ mod tests {
             let language = Language::from_path(path).unwrap();
             let file_ctx = FileCtx::build(path, &source, language, &project);
             let ctx = CheckCtx::new(path, &source, &config, &project, &file_ctx, language);
-            diags.extend(Check.check(&ctx));
+            diags.extend(crate::rules::test_helpers::run_text_check(&Check, &ctx));
         }
         (dir, diags)
     }
@@ -912,7 +912,7 @@ mod tests {
             &file_ctx,
             Language::TypeScript,
         );
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &ctx);
         (dir, diags)
     }
 

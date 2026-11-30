@@ -343,7 +343,7 @@ when_values = ["x"]
             Language::Tsx,
         );
         crate::oxc_helpers::with_oxc_parse(src, path, |semantic| {
-            Check.run_on_semantic(semantic, &ctx)
+            crate::rules::test_helpers::run_oxc_semantic_on(&Check, semantic, &ctx)
         });
     }
 }

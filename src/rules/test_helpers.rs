@@ -26,12 +26,12 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
 use crate::project::ProjectCtx;
 use crate::rules::RuleDef;
-use crate::rules::backend::{AstCheck, Backend, CheckCtx, OxcCheck};
+use crate::rules::backend::{AstCheck, Backend, CheckCtx, OxcCheck, TextCheck};
 use crate::rules::file_ctx::FileCtx;
 use crate::rules::meta::RuleMeta;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser as OxcParser;
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{Semantic, SemanticBuilder};
 
 /// A scan root under no dir name a predicate reads.
 const NEUTRAL_ROOT: &str = "/w/depot";
@@ -47,6 +47,8 @@ const TRAP_ROOT: &str = concat!(
 /// Asserts `run` reports the same findings under both roots.
 /// Dir-name checks must read the path below the scan root.
 /// Each root gets its own project and file context.
+/// A temp-dir project is copied under each root.
+/// Its disk reads then still answer.
 fn assert_same_findings_under_a_trap_root(
     path: &Path,
     src: &str,
@@ -56,9 +58,18 @@ fn assert_same_findings_under_a_trap_root(
     let rel = crate::rules::path_utils::relative_to_root(path, project.match_root());
     let rel = rel.strip_prefix("/").unwrap_or(&rel);
     let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
+    let on_disk = project.match_root().filter(|root| is_in_temp_dir(root));
     let findings = |root: &str| -> Vec<(String, usize, usize)> {
-        let project = project.rerooted(Path::new(root));
-        let path = Path::new(root).join(rel);
+        let stage = on_disk.map(|_| tempfile::TempDir::new().expect("stage dir"));
+        let root = match &stage {
+            Some(stage) => stage.path().join(root.trim_start_matches('/')),
+            None => PathBuf::from(root),
+        };
+        if let Some(from) = on_disk {
+            copy_tree(from, &root);
+        }
+        let project = project.rerooted(&root);
+        let path = root.join(rel);
         let file = FileCtx::build(&path, src, lang, &project);
         run(&path, &project, &file)
             .iter()
@@ -71,6 +82,51 @@ fn assert_same_findings_under_a_trap_root(
         "{} under a root below dirs that predicates name",
         rel.display()
     );
+}
+
+/// The most files a staged project may hold.
+const STAGED_FILES_MAX: usize = 512;
+
+/// True when `dir` sits below the system temp dir.
+/// Tests build their projects there.
+fn is_in_temp_dir(dir: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    dir.is_dir()
+        && canon(dir)
+            .zip(canon(&std::env::temp_dir()))
+            .is_some_and(|(d, t)| d != t && d.starts_with(t))
+}
+
+/// Copies the files and dirs below `from` to `to`.
+/// Links stay out.
+/// Panics past [`STAGED_FILES_MAX`] files.
+fn copy_tree(from: &Path, to: &Path) {
+    let mut copied: usize = 0;
+    let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((src, dst)) = stack.pop() {
+        std::fs::create_dir_all(&dst).expect("staged dir");
+        let entries = std::fs::read_dir(&src)
+            .expect("project dir")
+            .filter_map(|entry| {
+                let entry = entry.expect("project entry");
+                let kind = entry.file_type().expect("entry type");
+                (!kind.is_symlink()).then(|| (kind.is_dir(), entry))
+            });
+        for (is_dir, entry) in entries {
+            let target = dst.join(entry.file_name());
+            if is_dir {
+                stack.push((entry.path(), target));
+            } else {
+                copied = copied.saturating_add(1);
+                assert!(
+                    copied <= STAGED_FILES_MAX,
+                    "{} holds too many files to stage",
+                    from.display()
+                );
+                std::fs::copy(entry.path(), target).expect("staged file");
+            }
+        }
+    }
 }
 
 // ── RunRule unified entry points ──────────────────────────────────────
@@ -102,10 +158,39 @@ pub(crate) fn run_ast_check(
     let Some(tree) = crate::parsing::parse_with_grammar(&mut parser, lang, src.as_bytes()) else {
         return vec![];
     };
-    assert_same_findings_under_a_trap_root(path, src, project, &|p, pr, f| {
-        check.check(&CheckCtx::for_test_full(p, src, pr, f), &tree)
+    run_ast_check_on(
+        check,
+        &CheckCtx::for_test_full(path, src, project, file),
+        &tree,
+    )
+}
+
+/// Runs `run` on `ctx`, after the trap-root guard.
+/// Each run starts with fresh file caches.
+/// The engine does the same per file.
+fn guarded(ctx: &CheckCtx, run: &dyn Fn(&CheckCtx) -> Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let fresh = |c: &CheckCtx| {
+        crate::oxc_helpers::reset_file_caches();
+        run(c)
+    };
+    assert_same_findings_under_a_trap_root(ctx.path, ctx.source, ctx.project, &|p, pr, f| {
+        fresh(&CheckCtx::new(p, ctx.source, ctx.config, pr, f, ctx.lang))
     });
-    check.check(&CheckCtx::for_test_full(path, src, project, file), &tree)
+    fresh(ctx)
+}
+
+/// Runs an `AstCheck` behind the trap-root guard.
+pub fn run_ast_check_on(
+    check: &dyn AstCheck,
+    ctx: &CheckCtx,
+    tree: &tree_sitter::Tree,
+) -> Vec<Diagnostic> {
+    guarded(ctx, &|c| check.check(c, tree))
+}
+
+/// Runs a `TextCheck` on `ctx`, after the trap-root guard.
+pub fn run_text_check(check: &dyn TextCheck, ctx: &CheckCtx) -> Vec<Diagnostic> {
+    guarded(ctx, &|c| check.check(c))
 }
 
 /// Internal: run an OxcCheck with explicit context.
@@ -116,9 +201,6 @@ pub(crate) fn run_oxc_check(
     project: &ProjectCtx,
     file: &FileCtx,
 ) -> Vec<Diagnostic> {
-    assert_same_findings_under_a_trap_root(path, src, project, &|p, pr, f| {
-        run_oxc_check_in(check, &CheckCtx::for_test_full(p, src, pr, f))
-    });
     run_oxc_check_in(check, &CheckCtx::for_test_full(path, src, project, file))
 }
 
@@ -138,20 +220,50 @@ pub fn run_oxc_rule_with_toml(
     run_oxc_check_in(check, &ctx)
 }
 
+/// Parses `ctx.source`, then runs `check` behind the guard.
 fn run_oxc_check_in(check: &dyn OxcCheck, ctx: &CheckCtx) -> Vec<Diagnostic> {
-    crate::oxc_helpers::reset_file_caches();
     let source_type = crate::oxc_helpers::source_type_for_path(ctx.path);
     let allocator = Allocator::default();
     let parse_ret = OxcParser::new(&allocator, ctx.source, source_type).parse();
     let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
+    guarded(ctx, &|c| {
+        if check.interested_kinds().is_empty() {
+            return check.run_on_semantic(&semantic, c);
+        }
+        oxc_nodes(check, &semantic, c)
+    })
+}
+
+/// Runs `run_on_semantic` of an `OxcCheck`, after the trap-root guard.
+pub fn run_oxc_semantic_on<'a>(
+    check: &dyn OxcCheck,
+    semantic: &'a Semantic<'a>,
+    ctx: &CheckCtx,
+) -> Vec<Diagnostic> {
+    guarded(ctx, &|c| check.run_on_semantic(semantic, c))
+}
+
+/// Runs an `OxcCheck` on each node of its kinds.
+/// The trap-root guard runs first.
+pub fn run_oxc_nodes_on<'a>(
+    check: &dyn OxcCheck,
+    semantic: &'a Semantic<'a>,
+    ctx: &CheckCtx,
+) -> Vec<Diagnostic> {
+    guarded(ctx, &|c| oxc_nodes(check, semantic, c))
+}
+
+/// Findings of `check` on the nodes of its kinds.
+fn oxc_nodes<'a>(
+    check: &dyn OxcCheck,
+    semantic: &'a Semantic<'a>,
+    ctx: &CheckCtx,
+) -> Vec<Diagnostic> {
     let kinds = check.interested_kinds();
-    if kinds.is_empty() {
-        return check.run_on_semantic(&semantic, ctx);
-    }
     let mut diagnostics = Vec::new();
     for node in semantic.nodes().iter() {
         if kinds.contains(&node.kind().ty()) {
-            check.run(node, ctx, &semantic, &mut diagnostics);
+            check.run(node, ctx, semantic, &mut diagnostics);
         }
     }
     diagnostics
@@ -367,7 +479,7 @@ pub fn run_rule_by_id(id: &str, src: &str, path: impl AsRef<Path>) -> Vec<Diagno
     match backend {
         Backend::TreeSitter(check) => run_ast_check(check.as_ref(), src, path, project, file),
         Backend::Oxc(check) => run_oxc_check(check.as_ref(), src, path, project, file),
-        Backend::Text(check) => check.check(&CheckCtx::for_test(path, src)),
+        Backend::Text(check) => run_text_check(check.as_ref(), &CheckCtx::for_test(path, src)),
         _ => vec![],
     }
 }

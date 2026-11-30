@@ -56,7 +56,7 @@ mod tests {
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parse");
         let path = std::path::PathBuf::from("component.vue");
-        Check.check(&CheckCtx::for_test(&path, source), &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(&path, source), &tree)
     }
 
     #[test]

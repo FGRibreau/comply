@@ -510,7 +510,7 @@ mod tests {
     /// config-reading path (the default config has an empty `ignore` list).
     fn run_with_ignore(source: &str, ignore: &[&str]) -> Vec<Diagnostic> {
         use crate::config::Config;
-        use crate::rules::backend::{AstCheck, CheckCtx};
+        use crate::rules::backend::CheckCtx;
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let cfg_path = tmp.path().join("comply.toml");
         let ignore_toml = ignore
@@ -538,7 +538,7 @@ mod tests {
             crate::rules::file_ctx::default_static_file_ctx(),
             crate::files::Language::Css,
         );
-        Check.check(&ctx, &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &ctx, &tree)
     }
 
     #[test]

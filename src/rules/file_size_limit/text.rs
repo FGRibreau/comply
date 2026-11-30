@@ -45,7 +45,7 @@ mod tests {
 
     fn run_with_path(path: &str, lines: usize) -> Vec<Diagnostic> {
         let source: String = (0..lines).map(|i| format!("line {i}\n")).collect();
-        Check.check(&CheckCtx::for_test(Path::new(path), &source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(path), &source))
     }
 
     #[test]

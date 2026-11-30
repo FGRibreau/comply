@@ -465,7 +465,7 @@ mod tests {
     use crate::config::Config;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
-    use crate::rules::backend::{AstCheck, CheckCtx};
+    use crate::rules::backend::CheckCtx;
 
     /// Run the rule against a `.vue` file inside a tempdir whose `package.json`
     /// is `pkg_json`, with a real `ProjectCtx` so the SSR gate (`uses_vue_ssr`)
@@ -488,10 +488,7 @@ mod tests {
             .set_language(&tree_sitter_vue_updated::language())
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parser");
-        Check.check(
-            &CheckCtx::for_test_with_project(&canon, source, &project),
-            &tree,
-        )
+        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test_with_project(&canon, source, &project), &tree)
     }
 
     /// `package.json` of a Vue SSR project: declares the SSR renderer, so

@@ -261,12 +261,7 @@ mod tests {
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file_ctx);
 
         let mut diagnostics = Vec::new();
-        let kinds = Check.interested_kinds();
-        for node in semantic.nodes().iter() {
-            if kinds.contains(&node.kind().ty()) {
-                Check.run(node, &ctx, &semantic, &mut diagnostics);
-            }
-        }
+        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
         diagnostics
     }
 

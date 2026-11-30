@@ -127,13 +127,8 @@ mod oxc_tests {
 
         // Per-node dispatch, mirroring `test_helpers::run_oxc_check` (this rule
         // implements `run`, not `run_on_semantic`).
-        let kinds = Check.interested_kinds();
         let mut diags = Vec::new();
-        for node in semantic.nodes().iter() {
-            if kinds.contains(&node.kind().ty()) {
-                Check.run(node, &ctx, &semantic, &mut diags);
-            }
-        }
+        diags.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
         (dir, diags)
     }
 

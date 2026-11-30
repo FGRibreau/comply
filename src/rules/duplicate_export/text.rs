@@ -680,7 +680,7 @@ mod tests {
             &file_ctx,
             crate::files::Language::TypeScript,
         );
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &ctx);
         (dir, diags)
     }
 

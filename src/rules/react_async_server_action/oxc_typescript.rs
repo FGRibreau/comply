@@ -159,7 +159,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, source_type).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&full, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     const SYNC_USE_SERVER: &str = "\"use server\";\nexport function f() { return 1; }\n";

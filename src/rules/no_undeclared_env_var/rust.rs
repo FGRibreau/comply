@@ -154,11 +154,11 @@ mod tests {
         let tree = parser.parse(src, None).expect("parse");
         let mut ctx = CheckCtx::for_test(&path, src);
         ctx.config = &cfg;
-        let found: Vec<(usize, String)> = Check
-            .check(&ctx, &tree)
-            .into_iter()
-            .map(|d| (d.line, d.message))
-            .collect();
+        let found: Vec<(usize, String)> =
+            crate::rules::test_helpers::run_ast_check_on(&Check, &ctx, &tree)
+                .into_iter()
+                .map(|d| (d.line, d.message))
+                .collect();
         assert_eq!(found, vec![(3, super::super::message("BAR"))]);
     }
 

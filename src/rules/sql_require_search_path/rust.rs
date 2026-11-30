@@ -102,7 +102,7 @@ mod tests {
         let tree = parser.parse(src, None).unwrap();
         let path = Path::new(path);
         let ctx = CheckCtx::for_test(path, src);
-        Check.check(&ctx, &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &ctx, &tree)
     }
 
     #[test]

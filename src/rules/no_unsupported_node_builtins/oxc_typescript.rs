@@ -168,7 +168,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, source_type).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&full, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     // Regression for rbaumier/comply#2342 — a conservative `engines.node`

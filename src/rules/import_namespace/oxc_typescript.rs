@@ -138,7 +138,7 @@ mod tests {
     use crate::diagnostic::Diagnostic;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
-    use crate::rules::backend::{CheckCtx, OxcCheck};
+    use crate::rules::backend::CheckCtx;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -185,7 +185,7 @@ mod tests {
         let file_ctx =
             crate::rules::file_ctx::FileCtx::build(&entry_path, &entry_source, lang, &project);
         let ctx = CheckCtx::for_test_full(&entry_path, &entry_source, &project, &file_ctx);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     #[test]

@@ -320,11 +320,11 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("component.vue"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("component.vue"), source))
     }
 
     fn run_named(name: &str, source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(name), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(name), source))
     }
 
     #[test]

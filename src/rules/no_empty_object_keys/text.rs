@@ -173,7 +173,7 @@ mod tests {
 
     fn check_at(path: &str, content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new(path), content);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     // --- Biome invalid.json fixture: every key is empty or whitespace-only ---

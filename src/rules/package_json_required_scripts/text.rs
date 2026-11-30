@@ -84,7 +84,7 @@ mod tests {
 
     /// Run under the default config — no `scripts` configured.
     fn run_default(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("package.json"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("package.json"), source))
     }
 
     /// Build a config that sets `scripts = [...]` for the rule, then run the
@@ -112,7 +112,7 @@ mod tests {
             crate::rules::file_ctx::default_static_file_ctx(),
             crate::files::Language::Json,
         );
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     #[test]
@@ -198,6 +198,6 @@ mod tests {
             crate::rules::file_ctx::default_static_file_ctx(),
             crate::files::Language::Json,
         );
-        assert!(Check.check(&ctx).is_empty());
+        assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty());
     }
 }

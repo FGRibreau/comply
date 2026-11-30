@@ -203,7 +203,7 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("auth.ts"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("auth.ts"), source))
     }
 
     #[test]
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn allows_ci_setup_script() {
         let src = "console.log(`export HOOK0_SECRET=\"${token}\"`);";
-        let diags = Check.check(&CheckCtx::for_test(Path::new("ci-setup.mjs"), src));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("ci-setup.mjs"), src));
         assert!(diags.is_empty());
     }
 }

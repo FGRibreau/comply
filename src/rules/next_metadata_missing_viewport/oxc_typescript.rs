@@ -89,7 +89,7 @@ mod tests {
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let file = FileCtx::default();
         let ctx = CheckCtx::for_test_full(Path::new(path), source, project, &file);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     #[test]

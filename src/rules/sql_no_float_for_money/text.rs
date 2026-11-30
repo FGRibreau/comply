@@ -36,7 +36,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.sql"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("t.sql"), source))
     }
 
     #[test]
@@ -76,8 +76,7 @@ mod tests {
         // same line, but there is no DDL anywhere — must not fire.
         let prose = "quote: 'Wow, Nuxt UI Pro is a total game-changer! \
                      I've been able to focus on the real deal – building the app itself.'";
-        assert!(Check
-            .check(&CheckCtx::for_test(Path::new("Marquee.vue"), prose))
-            .is_empty());
+        let ctx = CheckCtx::for_test(Path::new("Marquee.vue"), prose);
+        assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty());
     }
 }

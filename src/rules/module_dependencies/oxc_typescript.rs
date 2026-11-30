@@ -173,7 +173,7 @@ mod tests {
             crate::rules::file_ctx::default_static_file_ctx(),
             Language::TypeScript,
         );
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     const MATRIX_HEADER: &str =

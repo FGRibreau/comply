@@ -54,7 +54,7 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("component.vue"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("component.vue"), source))
     }
 
     #[test]
@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn ignores_non_vue_file() {
         let source = "<template>\n  <div class=\"a\" class=\"b\"></div>\n</template>";
-        let diags = Check.check(&CheckCtx::for_test(Path::new("component.tsx"), source));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("component.tsx"), source));
         assert!(diags.is_empty());
     }
 }

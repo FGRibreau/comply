@@ -345,7 +345,7 @@ crate::ast_check! { on ["attribute", "directive_attribute"] => |node, source, ct
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::backend::{AstCheck, CheckCtx};
+    use crate::rules::backend::CheckCtx;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
@@ -354,7 +354,7 @@ mod tests {
             .set_language(&tree_sitter_vue_updated::language())
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parser");
-        Check.check(&CheckCtx::for_test(Path::new("t.vue"), source), &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(Path::new("t.vue"), source), &tree)
     }
 
     fn wrap(body: &str) -> String {

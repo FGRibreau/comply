@@ -339,7 +339,9 @@ mod tests {
                     .find(|rule| rule.meta.id == *id)
                     .unwrap();
                 let flagged = rule.backends.iter().any(|(_, backend)| match backend {
-                    crate::rules::backend::Backend::Text(check) => !check.check(&ctx).is_empty(),
+                    crate::rules::backend::Backend::Text(check) => {
+                        !crate::rules::test_helpers::run_text_check(check.as_ref(), &ctx).is_empty()
+                    }
                     _ => false,
                 });
                 assert_eq!(flagged, expected, "{case}: {rel}, {id}");

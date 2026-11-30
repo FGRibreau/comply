@@ -75,10 +75,7 @@ mod tests {
             path: PathBuf::from("t.vue"),
             language: Language::Vue,
         };
-        Check.check(
-            &crate::rules::backend::CheckCtx::for_test(&file.path, source),
-            &tree,
-        )
+        crate::rules::test_helpers::run_ast_check_on(&Check, &crate::rules::backend::CheckCtx::for_test(&file.path, source), &tree)
     }
 
     #[test]

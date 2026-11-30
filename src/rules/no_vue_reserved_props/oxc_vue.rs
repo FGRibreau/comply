@@ -40,7 +40,7 @@ mod tests {
         let tree = parser.parse(source, None).expect("parse");
         let path = PathBuf::from("t.vue");
         let ctx = CheckCtx::for_test(&path, source);
-        Check.check(&ctx, &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &ctx, &tree)
     }
 
     // --- Biome `.vue` fixtures (invalid) — `ref` and `key` flagged, `foo` clean ---

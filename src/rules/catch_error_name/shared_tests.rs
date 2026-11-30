@@ -16,8 +16,7 @@ fn run_vue(body: &str) -> Vec<Diagnostic> {
     let tree = parser.parse(&src, None).expect("parse");
     let path = std::path::PathBuf::from("t.vue");
     let ctx = crate::rules::backend::CheckCtx::for_test(&path, &src);
-    use crate::rules::backend::AstCheck;
-    super::vue::Check.check(&ctx, &tree)
+    crate::rules::test_helpers::run_ast_check_on(&super::vue::Check, &ctx, &tree)
 }
 
 fn run_oxc(src: &str) -> Vec<Diagnostic> {

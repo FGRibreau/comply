@@ -54,7 +54,7 @@ mod tests {
     fn run(source: &str) -> Vec<Diagnostic> {
         let path = Path::new("t.css");
         let ctx = CheckCtx::for_test(path, source);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     #[test]

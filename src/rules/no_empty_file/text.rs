@@ -111,7 +111,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("t.ts"), source))
     }
 
     /// Write `files` to a temp dir, load a real `ProjectCtx` over them (so the
@@ -133,7 +133,7 @@ mod tests {
 
         let target = dir.path().join(target_rel);
         let source = fs::read_to_string(&target).unwrap();
-        let diags = Check.check(&CheckCtx::for_test_with_project(&target, &source, &project));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_project(&target, &source, &project));
         (dir, diags)
     }
 
@@ -176,7 +176,7 @@ mod tests {
     fn empty_index_barrel_not_flagged() {
         // Issue #2285: an empty `index.ts` is an intentional barrel/entry
         // placeholder (Nx project entry, package barrel populated by the build).
-        let diags = Check.check(&CheckCtx::for_test(
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(
             Path::new("modules/schematics/src/index.ts"),
             "",
         ));
@@ -187,25 +187,25 @@ mod tests {
     fn empty_non_index_source_still_flagged() {
         // Negative space: an empty non-index source file has no entry role and
         // is a forgotten-file smell.
-        let diags = Check.check(&CheckCtx::for_test(Path::new("src/service.ts"), ""));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("src/service.ts"), ""));
         assert_eq!(diags.len(), 1);
     }
 
     #[test]
     fn lib_rs_empty_not_flagged() {
-        let diags = Check.check(&CheckCtx::for_test(Path::new("lib.rs"), "// CI-only crate\n"));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("lib.rs"), "// CI-only crate\n"));
         assert_eq!(diags.len(), 0);
     }
 
     #[test]
     fn main_rs_empty_not_flagged() {
-        let diags = Check.check(&CheckCtx::for_test(Path::new("main.rs"), ""));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("main.rs"), ""));
         assert_eq!(diags.len(), 0);
     }
 
     #[test]
     fn other_rs_empty_still_flagged() {
-        let diags = Check.check(&CheckCtx::for_test(Path::new("utils.rs"), "// nothing\n"));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("utils.rs"), "// nothing\n"));
         assert_eq!(diags.len(), 1);
     }
 
@@ -215,7 +215,7 @@ mod tests {
         // src/_features.rs) is a deliberate documentation module — rustdoc
         // output, re-exported as `pub mod _features;`, not empty.
         let source = "//! ## Documentation: Feature Flags\n//!\n//! Available feature flags.\n";
-        let diags = Check.check(&CheckCtx::for_test(Path::new("_features.rs"), source));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("_features.rs"), source));
         assert_eq!(diags.len(), 0);
     }
 
@@ -223,7 +223,7 @@ mod tests {
     fn inner_block_doc_comment_only_rs_not_flagged() {
         // The block form `/*! ... */` is also an inner doc comment.
         let source = "/*! module-level documentation */\n";
-        let diags = Check.check(&CheckCtx::for_test(Path::new("_faq.rs"), source));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("_faq.rs"), source));
         assert_eq!(diags.len(), 0);
     }
 
@@ -231,7 +231,7 @@ mod tests {
     fn inner_doc_comment_plus_code_rs_not_flagged() {
         // A `//!` doc plus real code is unaffected (not empty, as before).
         let source = "//! module docs\npub fn answer() -> u8 { 42 }\n";
-        let diags = Check.check(&CheckCtx::for_test(Path::new("module.rs"), source));
+        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("module.rs"), source));
         assert_eq!(diags.len(), 0);
     }
 
@@ -336,6 +336,6 @@ mod tests {
         );
         assert!(!file.path_segments.in_test_dir);
         assert!(crate::rules::no_empty_file::META.applies_to_file(&file));
-        assert_eq!(Check.check(&CheckCtx::for_test(path, "")).len(), 1);
+        assert_eq!(crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(path, "")).len(), 1);
     }
 }

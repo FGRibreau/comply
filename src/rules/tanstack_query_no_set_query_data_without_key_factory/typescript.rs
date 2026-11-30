@@ -88,7 +88,7 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("t.ts"), source))
     }
 
     #[test]
@@ -125,6 +125,6 @@ mod tests {
         };
         let src = r#"queryClient.setQueryData(["sentinel"], "preserved");"#;
         let ctx = CheckCtx::for_test_with_file(Path::new("t.test.tsx"), src, &file);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty());
     }
 }

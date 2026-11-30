@@ -629,7 +629,7 @@ export const loader = async () => {};
         let semantic =
             oxc_semantic::SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     #[test]
@@ -790,7 +790,7 @@ export const helper = () => {};
         let semantic =
             oxc_semantic::SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     #[test]

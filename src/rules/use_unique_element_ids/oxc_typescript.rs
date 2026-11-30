@@ -443,7 +443,7 @@ mod tests {
         let project = crate::project::default_static_project_ctx();
         let file = crate::rules::file_ctx::default_static_file_ctx();
         let ctx = CheckCtx::new(path, src, &config, project, file, Language::Tsx);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     #[test]

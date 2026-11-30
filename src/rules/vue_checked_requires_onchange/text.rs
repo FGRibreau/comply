@@ -78,7 +78,7 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("c.vue"), source))
+        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("c.vue"), source))
     }
 
     #[test]
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn skips_non_vue() {
-        let d = Check.check(&CheckCtx::for_test(Path::new("f.ts"), "<input checked />"));
+        let d = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("f.ts"), "<input checked />"));
         assert!(d.is_empty());
     }
 }

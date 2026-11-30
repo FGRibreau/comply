@@ -106,7 +106,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn run_with_pkg(pkg_json: &str, source: &str) -> Vec<Diagnostic> {
-        use crate::rules::backend::{CheckCtx, OxcCheck};
+        use crate::rules::backend::CheckCtx;
         use oxc_allocator::Allocator;
         use oxc_parser::Parser as OxcParser;
         use oxc_semantic::SemanticBuilder;
@@ -132,7 +132,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        crate::rules::test_helpers::run_oxc_semantic_on(&Check, &semantic, &ctx)
     }
 
     #[test]

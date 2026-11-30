@@ -63,8 +63,7 @@ mod tests {
         let tree = parser
             .parse(source, None)
             .expect("parser should produce a tree");
-        use crate::rules::backend::AstCheck;
-        Check.check(&CheckCtx::for_test(Path::new(path), source), &tree)
+        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(Path::new(path), source), &tree)
     }
 
     #[test]

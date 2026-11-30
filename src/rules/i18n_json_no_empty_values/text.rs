@@ -76,7 +76,7 @@ mod tests {
 
     fn check(path: &str, content: &str) -> Vec<Diagnostic> {
         let ctx = crate::rules::backend::CheckCtx::for_test(Path::new(path), content);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     #[test]

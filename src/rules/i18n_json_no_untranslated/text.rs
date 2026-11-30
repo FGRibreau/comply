@@ -183,7 +183,7 @@ mod tests {
         let path = dir.path().join("locales").join(filename);
         let content = fs::read_to_string(&path).unwrap();
         let ctx = crate::rules::backend::CheckCtx::for_test(&path, &content);
-        Check.check(&ctx)
+        crate::rules::test_helpers::run_text_check(&Check, &ctx)
     }
 
     #[test]
