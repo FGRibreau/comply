@@ -22,12 +22,11 @@ impl LocaleIndex {
     }
 
     /// Build index from a list of JSON file paths and their contents.
-    /// `root` is the scan root, as for [`is_in_locale_dir`].
-    pub fn build(files: &[(&Path, &str)], root: Option<&Path>) -> Self {
+    pub fn build(files: &[(&Path, &str)]) -> Self {
         let mut index = Self::new();
 
         for (path, content) in files {
-            if !is_locale_file(path, root) {
+            if !is_locale_file(path, None) {
                 continue;
             }
 
@@ -91,6 +90,16 @@ impl LocaleIndex {
         }
 
         index
+    }
+
+    /// Ensure the directory containing `path` is indexed.
+    pub fn ensure_indexed(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else { return };
+        if self.dirs.contains_key(dir) {
+            return;
+        }
+        let dir_index = Self::build_from_dir(dir, None);
+        self.dirs.extend(dir_index.dirs);
     }
 
     /// Get all locales in the same directory as the given file.
@@ -349,19 +358,19 @@ mod tests {
         }
     }
 
+    // A repo cloned under `locales/` indexes only its own `locales/`.
     #[test]
-    fn build_reads_dirs_below_the_root() {
-        let root = Path::new("/w/locales/depot");
-        let settings = root.join("config/settings.json");
-        let common = root.join("locales/common.json");
-        let files: Vec<(&Path, &str)> =
-            vec![(&settings, r#"{"a": "b"}"#), (&common, r#"{"a": "b"}"#)];
-        let index = LocaleIndex::build(&files, Some(root));
-        assert!(
-            index.get_keys(&settings).is_none(),
-            "the root's own dirs count"
-        );
-        assert!(index.get_keys(&common).is_some());
+    fn build_from_dir_reads_dirs_below_the_root() {
+        let clone = tempfile::TempDir::new().unwrap();
+        let root = clone.path().join("locales/depot");
+        for rel in ["config/settings.json", "locales/common.json"] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, r#"{"a": "b"}"#).unwrap();
+        }
+        let index = |dir: &str| LocaleIndex::build_from_dir(&root.join(dir), Some(&root));
+        assert!(index("config").is_empty(), "the clone's dirs count");
+        assert!(!index("locales").is_empty());
     }
 
     #[test]
@@ -398,7 +407,7 @@ mod tests {
                 r#"{"greeting": "Bonjour"}"#,
             ),
         ];
-        let index = LocaleIndex::build(&files, Some(Path::new("/app")));
+        let index = LocaleIndex::build(&files);
         assert!(!index.is_empty());
 
         let en_keys = index.get_keys(Path::new("/app/locales/en.json")).unwrap();
@@ -422,7 +431,7 @@ mod tests {
                 r#"{"greeting": "Bonjour"}"#,
             ),
         ];
-        let index = LocaleIndex::build(&files, Some(Path::new("/app")));
+        let index = LocaleIndex::build(&files);
 
         let missing = index.get_missing_keys(Path::new("/app/locales/fr.json"));
         assert_eq!(missing, vec!["farewell"]);
@@ -444,7 +453,7 @@ mod tests {
                 r#"{"greeting": "Bonjour", "extra": "Extra"}"#,
             ),
         ];
-        let index = LocaleIndex::build(&files, Some(Path::new("/app")));
+        let index = LocaleIndex::build(&files);
 
         let extra = index.get_extra_keys(Path::new("/app/locales/fr.json"));
         assert_eq!(extra, vec!["extra"]);
@@ -457,7 +466,7 @@ mod tests {
             (Path::new("/app/locales/en.json"), r#"{"a": "A", "b": "B"}"#),
             (Path::new("/app/locales/de.json"), r#"{"a": "A"}"#),
         ];
-        let index = LocaleIndex::build(&files, Some(Path::new("/app")));
+        let index = LocaleIndex::build(&files);
 
         assert_eq!(
             index.get_base_locale(Path::new("/app/locales/fr.json")),
@@ -471,7 +480,7 @@ mod tests {
             (Path::new("/app/locales/fr.json"), r#"{"a": "A", "b": "B"}"#),
             (Path::new("/app/locales/de.json"), r#"{"a": "A"}"#),
         ];
-        let index = LocaleIndex::build(&files, Some(Path::new("/app")));
+        let index = LocaleIndex::build(&files);
 
         // "de" comes before "fr" alphabetically
         assert_eq!(
