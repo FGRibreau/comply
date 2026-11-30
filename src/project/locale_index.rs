@@ -209,10 +209,12 @@ impl LocaleIndex {
 
 /// Directories that hold translation files.
 const LOCALE_DIRS: &[&str] = &[
+    "/locale/",
     "/locales/",
     "/translations/",
     "/i18n/",
     "/lang/",
+    "/langs/",
     "/messages/",
 ];
 
@@ -325,6 +327,8 @@ mod tests {
         ("Asturian at the root", "ast-ES.json", true),
         ("Central Kurdish", "config/ckb-IQ.json", true),
         ("any name in a locale dir", "locales/common.json", true),
+        ("any name under locale/", "locale/common.json", true),
+        ("any name under langs/", "langs/common.json", true),
         ("a word after a language code", "config/my-app.json", false),
         ("not a language code", "config/db-cfg.json", false),
         ("a lowercase four-letter word", "config/ui-kits.json", false),

@@ -315,19 +315,6 @@ fn is_fixture_subject_stem(stem: &str) -> bool {
         .all(|segment| is_camel_case(segment) || is_pascal_case(segment))
 }
 
-/// Returns `true` when any ancestor segment of `path` is a locale/i18n
-/// directory. Gates the lowercase-region locale-tag form: a stem like `en_gb`
-/// is a valid BCP 47 tag only when it lives in such a directory, otherwise it
-/// is indistinguishable from an ordinary snake_case filename (`to_str`, `id_map`).
-fn is_in_locale_dir(path: &std::path::Path) -> bool {
-    path.components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some("locale" | "locales" | "i18n" | "lang" | "langs" | "translations" | "messages")
-        )
-    })
-}
-
 fn is_ts_or_jsx_file(path: &std::path::Path) -> bool {
     let s = path.to_string_lossy();
     s.ends_with(".ts")
@@ -431,7 +418,8 @@ impl TextCheck for Check {
         if is_composable_name(convention_stem) {
             return Vec::new();
         }
-        let in_locale_dir = is_in_locale_dir(ctx.match_path());
+        let in_locale_dir =
+            crate::project::locale_index::is_in_locale_dir(ctx.path, ctx.project.match_root());
         if is_locale_tag(convention_stem, in_locale_dir) {
             return Vec::new();
         }
