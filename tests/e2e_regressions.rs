@@ -611,6 +611,91 @@ fn ansi_fixture_does_not_cost_its_batch_its_diagnostics_issue_8402() {
         .stderr(predicate::str::contains("crashed unexpectedly").not());
 }
 
+/// One oxlint finding (`no-debugger`) and one native (`comment-max-words`).
+const ONE_OXLINT_ONE_NATIVE: &str = "// one two three four five six seven eight nine ten eleven twelve.\n\
+     export function f() { debugger; }\n";
+
+/// Sorted (path, rule) pairs that `comply <arg>` prints.
+fn findings_from(cwd: &std::path::Path, arg: &str) -> Vec<(String, String)> {
+    let out = common::comply().current_dir(cwd).arg(arg).output().unwrap();
+    let mut found: Vec<(String, String)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (path, rest) = line.split_once(':')?;
+            let rule = rest.split_once('[')?.1.split_once(']')?.0;
+            Some((path.to_string(), rule.to_string()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A `depot/` with an empty `a/` and a `b/x.js`.
+fn depot_with_b(dir: &TempDir, source: &str) -> std::path::PathBuf {
+    let depot = dir.path().join("depot");
+    fs::create_dir_all(depot.join("a")).unwrap();
+    fs::create_dir_all(depot.join("b")).unwrap();
+    fs::write(
+        depot.join("package.json"),
+        r#"{"name":"t","type":"module"}"#,
+    )
+    .unwrap();
+    fs::write(depot.join("b/x.js"), source).unwrap();
+    depot
+}
+
+// oxlint refuses a path that holds `..`.
+// Each finding keeps the path given, like native rules.
+#[test]
+fn a_path_through_the_parent_lints_js_like_native_rules() {
+    let dir = TempDir::new().unwrap();
+    let depot = depot_with_b(&dir, ONE_OXLINT_ONE_NATIVE);
+    let cwd = depot.join("a");
+    let absolute = format!("{}/../b", cwd.display());
+    for (cwd, arg) in [(&cwd, "../b"), (&cwd, absolute.as_str()), (&depot, "./b")] {
+        let path = format!("{arg}/x.js");
+        let expected = [
+            (path.clone(), "comment-max-words".to_string()),
+            (path, "no-debugger".to_string()),
+        ];
+        assert_eq!(findings_from(cwd, arg), expected, "comply {arg}");
+    }
+}
+
+// Each path of one file keeps its findings.
+#[cfg(unix)]
+#[test]
+fn a_staged_link_keeps_its_oxlint_findings() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("package.json"), r#"{"name":"t","type":"module"}"#).unwrap();
+    fs::write(root.join("x.js"), ONE_OXLINT_ONE_NATIVE).unwrap();
+    std::os::unix::fs::symlink("x.js", root.join("y.js")).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    let expected: Vec<(String, String)> = ["x.js", "y.js"]
+        .into_iter()
+        .flat_map(|path| {
+            ["comment-max-words", "no-debugger"].map(|rule| (path.to_string(), rule.to_string()))
+        })
+        .collect();
+    assert_eq!(findings_from(root, "--staged"), expected);
+}
+
+#[test]
+fn fix_runs_oxlint_on_a_path_through_the_parent() {
+    let dir = TempDir::new().unwrap();
+    let depot = depot_with_b(&dir, "const o = { a: 1 };\nexport const { a: a } = o;\n");
+    common::comply()
+        .current_dir(depot.join("a"))
+        .arg("--fix")
+        .arg("../b")
+        .assert()
+        .stderr(predicate::str::contains("comply: ran 1 fixer(s)"));
+    let js = fs::read_to_string(depot.join("b/x.js")).unwrap();
+    assert!(js.contains("export const { a } = o;"), "{js}");
+}
+
 /// One long exported function and one standalone comment.
 /// Copied verbatim, it trips all three cross-file duplicate rules.
 fn duplicated_module_8611() -> String {

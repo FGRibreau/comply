@@ -168,8 +168,9 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
     cmd.arg("--fix");
     cmd.arg("-c").arg(config_file.path());
     cmd.arg("--");
+    // oxlint refuses a path that holds `..`.
     for f in files {
-        cmd.arg(&f.path);
+        cmd.arg(crate::rules::path_utils::canonicalize_cached(&f.path));
     }
     let status = cmd
         .status()

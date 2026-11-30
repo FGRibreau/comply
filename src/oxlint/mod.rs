@@ -20,12 +20,12 @@ mod schema;
 pub use options::for_rule as options_for;
 
 use anyhow::{Context, Result, bail};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
@@ -33,6 +33,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
 use crate::project::ProjectCtx;
 use crate::rules::meta::RuleMeta;
+use crate::rules::path_utils::canonicalize_cached;
 use schema::{OxlintDiag, OxlintOutput};
 
 /// Max files per oxlint invocation. Conservative chunk size to avoid ARG_MAX.
@@ -107,14 +108,10 @@ pub fn lint_files(
                     .collect();
                 let oxlint_config = crate::oxlint_config::generate(&rule_entries)?;
                 let remap = remap::build_table(&standard_tsgolint);
-                let output = invoke_oxlint(&program_ts, Some(oxlint_config.path()), true)?;
+                let program = GivenPaths::new(&program_ts);
+                let output = invoke_oxlint(&program.canonical, Some(oxlint_config.path()), true)?;
                 let all_diags = parse_json_bytes(&output.stdout, &output.stderr, &remap)?;
-                let changed = changed_path_set(&type_aware_ts);
-                all.extend(
-                    all_diags
-                        .into_iter()
-                        .filter(|d| changed.contains(d.path.as_ref())),
-                );
+                all.extend(GivenPaths::new(&type_aware_ts).restore_known(all_diags));
             }
         } else {
             all.extend(lint_files_with_bindings(
@@ -147,14 +144,10 @@ pub fn lint_files(
                     .collect();
                 let oxlint_config = crate::oxlint_config::generate(&rule_entries)?;
                 let remap = remap::build_table(&module_aware_tsgolint);
-                let output = invoke_oxlint(&program_esm, Some(oxlint_config.path()), true)?;
+                let program = GivenPaths::new(&program_esm);
+                let output = invoke_oxlint(&program.canonical, Some(oxlint_config.path()), true)?;
                 let all_diags = parse_json_bytes(&output.stdout, &output.stderr, &remap)?;
-                let changed = changed_path_set(&type_aware_esm);
-                all.extend(
-                    all_diags
-                        .into_iter()
-                        .filter(|d| changed.contains(d.path.as_ref())),
-                );
+                all.extend(GivenPaths::new(&type_aware_esm).restore_known(all_diags));
             }
         } else {
             all.extend(lint_files_with_bindings(
@@ -253,11 +246,62 @@ fn keep_jest_no_export(diag: &Diagnostic, project: &ProjectCtx) -> bool {
     !imported_by_another_test_file
 }
 
-fn changed_path_set(files: &[&SourceFile]) -> FxHashSet<PathBuf> {
-    files
-        .iter()
-        .map(|f| std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone()))
-        .collect()
+/// The files of one oxlint run, by canonical path.
+/// oxlint refuses a path that holds `..`.
+/// Findings get back the paths given, like native rules.
+struct GivenPaths {
+    /// Each file once, in the order given.
+    canonical: Vec<PathBuf>,
+    given: FxHashMap<PathBuf, Vec<Arc<Path>>>,
+}
+
+impl GivenPaths {
+    fn new(files: &[&SourceFile]) -> Self {
+        let mut canonical = Vec::with_capacity(files.len());
+        let mut given: FxHashMap<PathBuf, Vec<Arc<Path>>> = FxHashMap::default();
+        for file in files {
+            let path = canonicalize_cached(&file.path);
+            let spellings = given.entry(path.clone()).or_default();
+            if spellings.is_empty() {
+                canonical.push(path);
+            }
+            spellings.push(Arc::from(file.path.as_path()));
+        }
+        Self { canonical, given }
+    }
+
+    /// The paths given for the file oxlint reported.
+    /// oxlint reports files below the cwd as relative paths.
+    fn of(&self, reported: &Path) -> Option<&[Arc<Path>]> {
+        self.given
+            .get(&canonicalize_cached(reported))
+            .map(Vec::as_slice)
+    }
+
+    /// Each finding once per path given for its file.
+    /// A finding outside the run keeps its path.
+    fn restore(&self, diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+        let mut out = Vec::with_capacity(diagnostics.len());
+        for diagnostic in diagnostics {
+            match self.of(&diagnostic.path) {
+                Some(paths) => out.extend(paths.iter().map(|path| Diagnostic {
+                    path: Arc::clone(path),
+                    ..diagnostic.clone()
+                })),
+                None => out.push(diagnostic),
+            }
+        }
+        out
+    }
+
+    /// Like `restore`, but a finding outside the run is dropped.
+    fn restore_known(&self, diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+        let known = diagnostics
+            .into_iter()
+            .filter(|diagnostic| self.of(&diagnostic.path).is_some())
+            .collect();
+        self.restore(known)
+    }
 }
 
 fn is_require_import_rule(key: &str) -> bool {
@@ -333,8 +377,9 @@ fn lint_files_with_bindings(
 
     let mut all = Vec::with_capacity(files.len());
     for batch in files.chunks(FILES_PER_BATCH) {
-        let output = invoke_oxlint(batch, Some(oxlint_config.path()), type_aware)?;
-        all.extend(parse_json_bytes(&output.stdout, &output.stderr, &remap)?);
+        let paths = GivenPaths::new(batch);
+        let output = invoke_oxlint(&paths.canonical, Some(oxlint_config.path()), type_aware)?;
+        all.extend(paths.restore(parse_json_bytes(&output.stdout, &output.stderr, &remap)?));
     }
     Ok(all)
 }
@@ -345,7 +390,7 @@ fn lint_files_with_bindings(
 /// build the TypeScript program (slow), so the syntactic-rule batches run
 /// without it.
 fn invoke_oxlint(
-    files: &[&SourceFile],
+    paths: &[PathBuf],
     config_path: Option<&Path>,
     type_aware: bool,
 ) -> Result<std::process::Output> {
@@ -360,9 +405,7 @@ fn invoke_oxlint(
     // `--` terminates option parsing so file paths starting with `-` are not
     // interpreted as flags by oxlint.
     cmd.arg("--");
-    for f in files {
-        cmd.arg(&f.path);
-    }
+    cmd.args(paths);
 
     let child = cmd
         .stdout(Stdio::piped())
@@ -373,7 +416,7 @@ fn invoke_oxlint(
         eprintln!(
             "comply: oxlint timed out after {}s on {} file(s); continuing with partial results",
             OXLINT_BATCH_TIMEOUT.as_secs(),
-            files.len()
+            paths.len()
         );
         return Ok(std::process::Output {
             status: timeout_exit_status(),
@@ -616,54 +659,30 @@ mod tests {
     // Reproducer from issue: mutations.ts with comply-ignore-file: unused-file
 
     #[test]
-    fn changed_path_set_retains_changed_files_and_drops_program_files() {
+    fn a_partial_scan_keeps_changed_files_under_their_given_path() {
         let dir = tempfile::TempDir::new().unwrap();
         let changed_path = dir.path().join("B.tsx");
         let unchanged_path = dir.path().join("A.ts");
         std::fs::write(&changed_path, "").unwrap();
         std::fs::write(&unchanged_path, "").unwrap();
-
         let changed_sf = SourceFile {
             path: changed_path.clone(),
             language: crate::files::Language::Tsx,
         };
-        let set = changed_path_set(&[&changed_sf]);
-
-        // B.tsx (changed) resolves and is present
-        assert!(
-            set.contains(&std::fs::canonicalize(&changed_path).unwrap()),
-            "changed file must be in set"
-        );
-        // A.ts (unchanged program file) is absent
-        assert!(
-            !set.contains(&std::fs::canonicalize(&unchanged_path).unwrap()),
-            "unchanged file must not be in set"
-        );
-
-        // Diagnostics from B.tsx survive; diagnostics from A.ts are dropped.
-        // oxlint canonicalizes paths, so diagnostics carry canonical paths.
-        let make_diag = |path: &std::path::Path| {
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            crate::diagnostic::Diagnostic {
-                path: std::sync::Arc::from(canon.as_path()),
-                line: 1,
-                column: 1,
-                rule_id: std::borrow::Cow::Borrowed("no-unsafe-assignment"),
-                message: "unsafe".into(),
-                severity: crate::diagnostic::Severity::Error,
-                span: None,
-            }
+        // oxlint reads canonical paths, and reports them.
+        let make_diag = |path: &Path| Diagnostic {
+            path: Arc::from(canonicalize_cached(path).as_path()),
+            line: 1,
+            column: 1,
+            rule_id: std::borrow::Cow::Borrowed("no-unsafe-assignment"),
+            message: "unsafe".into(),
+            severity: Severity::Error,
+            span: None,
         };
         let diags = vec![make_diag(&changed_path), make_diag(&unchanged_path)];
-        let filtered: Vec<_> = diags
-            .into_iter()
-            .filter(|d| set.contains(d.path.as_ref()))
-            .collect();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(
-            filtered[0].path.as_ref(),
-            std::fs::canonicalize(&changed_path).unwrap().as_path()
-        );
+        let kept = GivenPaths::new(&[&changed_sf]).restore_known(diags);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path.as_ref(), changed_path.as_path());
     }
 
     #[test]

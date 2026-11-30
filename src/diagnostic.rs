@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// rules (which use `"some-id".into()` on a `&'static str`) get a
 /// zero-alloc `Cow::Borrowed`; only the rare dynamic-rule-id sources
 /// (clippy remap, ignore-comment parser) pay the `Cow::Owned` cost.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Diagnostic {
     #[serde(with = "arc_path_serde")]
