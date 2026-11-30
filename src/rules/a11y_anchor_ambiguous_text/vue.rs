@@ -54,7 +54,10 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("component.vue"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("component.vue"), source),
+        )
     }
 
     #[test]
@@ -73,10 +76,10 @@ mod tests {
 
     #[test]
     fn skips_non_vue() {
-        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(
-            Path::new("file.ts"),
-            "<a href=\"/\">click here</a>",
-        ));
+        let diags = crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("file.ts"), "<a href=\"/\">click here</a>"),
+        );
         assert!(diags.is_empty());
     }
 }

@@ -247,7 +247,10 @@ mod tests {
     }
 
     fn run_at(path: &str, src: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(path), src))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new(path), src),
+        )
     }
 
     fn routed(path: &Path, project: &ProjectCtx) -> bool {
@@ -270,7 +273,11 @@ mod tests {
         edited.repo_root = Some(repo);
         for (case, project) in [("scan root", &scanned), ("editor repo", &edited)] {
             let ctx = CheckCtx::for_test_with_project(&path, "const page = ref(1)", project);
-            assert_eq!(crate::rules::test_helpers::run_text_check(&Check, &ctx).len(), 1, "{case}");
+            assert_eq!(
+                crate::rules::test_helpers::run_text_check(&Check, &ctx).len(),
+                1,
+                "{case}"
+            );
         }
     }
 
@@ -374,8 +381,11 @@ mod tests {
             ..FileCtx::default()
         };
         assert!(
-            crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_file(path, "const page = ref(1)", &file))
-                .is_empty()
+            crate::rules::test_helpers::run_text_check(
+                &Check,
+                &CheckCtx::for_test_with_file(path, "const page = ref(1)", &file)
+            )
+            .is_empty()
         );
     }
 
@@ -394,7 +404,10 @@ mod tests {
         assert!(routed(&root.join("src/pages/List.vue"), &rooted_at(&root)));
 
         let root = dir.path().join("views/app");
-        assert!(!routed(&root.join("src/widgets/DataTable.vue"), &rooted_at(&root)));
+        assert!(!routed(
+            &root.join("src/widgets/DataTable.vue"),
+            &rooted_at(&root)
+        ));
     }
 
     /// The app's root is the directory owning its `package.json`: the editor
@@ -407,7 +420,10 @@ mod tests {
         std::fs::create_dir_all(app.join("src/pages")).unwrap();
         std::fs::write(app.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
 
-        assert!(routed(&app.join("src/pages/List.vue"), &ProjectCtx::empty()));
+        assert!(routed(
+            &app.join("src/pages/List.vue"),
+            &ProjectCtx::empty()
+        ));
 
         let mut monorepo = ProjectCtx::empty();
         monorepo.project_root = Some(dir.path().to_path_buf());

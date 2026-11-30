@@ -84,7 +84,10 @@ mod tests {
 
     /// Run under the default config — no `scripts` configured.
     fn run_default(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("package.json"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("package.json"), source),
+        )
     }
 
     /// Build a config that sets `scripts = [...]` for the rule, then run the

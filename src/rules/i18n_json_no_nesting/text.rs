@@ -177,10 +177,17 @@ mod tests {
     fn a_stem_outside_a_locale_dir_counts_only_as_a_locale_tag() {
         let json = r#"{"nested": {"key": "value"}}"#;
         for stem in ["api_v1", "a-b-c", "foo-ba", "my-app", "db-cfg"] {
-            assert!(check(&format!("/config/{stem}.json"), json).is_empty(), "{stem}");
+            assert!(
+                check(&format!("/config/{stem}.json"), json).is_empty(),
+                "{stem}"
+            );
         }
         for stem in ["en-US", "pt_BR", "es-419", "zh-Hans-CN"] {
-            assert_eq!(check(&format!("/config/{stem}.json"), json).len(), 1, "{stem}");
+            assert_eq!(
+                check(&format!("/config/{stem}.json"), json).len(),
+                1,
+                "{stem}"
+            );
         }
     }
 }

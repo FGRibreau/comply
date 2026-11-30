@@ -92,7 +92,10 @@ mod tests {
 
         let target = dir.path().join(target_rel);
         let source = fs::read_to_string(&target).unwrap();
-        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_project(&target, &source, &project));
+        let diags = crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test_with_project(&target, &source, &project),
+        );
         (dir, diags)
     }
 
@@ -195,7 +198,10 @@ mod tests {
         // LSP single-file mode: no index, so the surface is unknown rather than
         // small. Reporting on the stem alone is what #6877 rejected.
         let source = ts_exports(40);
-        let diags = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("src/utils.ts"), &source));
+        let diags = crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("src/utils.ts"), &source),
+        );
         assert!(diags.is_empty(), "no index means no signal, got {diags:?}");
     }
 

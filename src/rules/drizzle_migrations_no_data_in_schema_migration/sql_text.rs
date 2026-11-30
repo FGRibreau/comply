@@ -71,7 +71,10 @@ mod tests {
     use std::path::Path;
 
     fn run_at(src: &str, fake: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(fake), src))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new(fake), src),
+        )
     }
 
     #[test]

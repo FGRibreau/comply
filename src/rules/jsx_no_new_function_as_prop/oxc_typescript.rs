@@ -186,7 +186,9 @@ mod tests {
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file_ctx);
 
         let mut diagnostics = Vec::new();
-        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
+        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(
+            &Check, &semantic, &ctx,
+        ));
         diagnostics
     }
 

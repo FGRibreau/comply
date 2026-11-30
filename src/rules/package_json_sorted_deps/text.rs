@@ -101,11 +101,17 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("package.json"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("package.json"), source),
+        )
     }
 
     fn run_other(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("index.ts"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("index.ts"), source),
+        )
     }
 
     #[test]

@@ -53,7 +53,10 @@ mod tests {
     use std::path::Path;
 
     fn run(name: &str, source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new(name), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new(name), source),
+        )
     }
 
     #[test]

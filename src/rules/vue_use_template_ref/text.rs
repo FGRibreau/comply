@@ -70,7 +70,11 @@ mod tests {
 
     fn run(source: &str) -> Vec<Diagnostic> {
         let tree = parse(source);
-        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(Path::new("t.vue"), source), &tree)
+        crate::rules::test_helpers::run_ast_check_on(
+            &Check,
+            &CheckCtx::for_test(Path::new("t.vue"), source),
+            &tree,
+        )
     }
 
     /// Run the rule against a `.vue` file inside a tempdir whose `package.json`
@@ -81,7 +85,11 @@ mod tests {
         let vue_path = dir.path().join("t.vue");
         let project = ProjectCtx::empty();
         let tree = parse(source);
-        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test_with_project(&vue_path, source, &project), &tree)
+        crate::rules::test_helpers::run_ast_check_on(
+            &Check,
+            &CheckCtx::for_test_with_project(&vue_path, source, &project),
+            &tree,
+        )
     }
 
     #[test]

@@ -144,7 +144,10 @@ mod tests {
     #[test]
     fn root_api_dir_is_serverless() {
         let src = "const pool = new Pool({ connectionString: 'x' })";
-        assert_eq!(crate::rules::test_helpers::run_rule(&Check, src, "api/db.ts").len(), 1);
+        assert_eq!(
+            crate::rules::test_helpers::run_rule(&Check, src, "api/db.ts").len(),
+            1
+        );
     }
 
     // A partial `api` match is not a serverless hint.

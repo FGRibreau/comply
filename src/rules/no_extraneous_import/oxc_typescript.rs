@@ -77,7 +77,9 @@ impl OxcCheck for Check {
         if ctx.file.path_segments.in_storybook {
             return;
         }
-        if crate::rules::path_utils::is_config_file(ctx.match_path()) || is_config_variant_file(ctx.path) {
+        if crate::rules::path_utils::is_config_file(ctx.match_path())
+            || is_config_variant_file(ctx.path)
+        {
             return;
         }
         // React Router v7 route-configuration tooling. A file that imports from
@@ -397,7 +399,9 @@ mod tests {
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file_ctx);
 
         let mut diagnostics = Vec::new();
-        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
+        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(
+            &Check, &semantic, &ctx,
+        ));
         diagnostics
     }
 
@@ -1423,7 +1427,9 @@ import { ref } from 'vue';
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file_ctx);
 
         let mut diagnostics = Vec::new();
-        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
+        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(
+            &Check, &semantic, &ctx,
+        ));
         diagnostics
     }
 

@@ -143,9 +143,11 @@ impl AstCheck for Check {
     ) {
         let source_bytes = ctx.source.as_bytes();
         let kind = node.kind();
-        if ctx.match_path().components().any(|c| {
-            c.as_os_str() == "tests" || c.as_os_str() == "benches"
-        }) {
+        if ctx
+            .match_path()
+            .components()
+            .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "benches")
+        {
             return;
         }
         if is_test_code(node, source_bytes, ctx)

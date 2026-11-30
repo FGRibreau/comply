@@ -246,7 +246,10 @@ mod tests {
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);
         let canon = std::fs::canonicalize(&file_path).unwrap();
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_project(&canon, source, &project))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test_with_project(&canon, source, &project),
+        )
     }
 
     /// Positive cases run under a Next.js app, where `"use client"` and the

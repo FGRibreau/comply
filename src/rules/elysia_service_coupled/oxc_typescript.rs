@@ -25,7 +25,10 @@ impl OxcCheck for Check {
 
         const SERVICE: &[u8] = b"service";
         let path = ctx.match_path().as_os_str().as_encoded_bytes();
-        if !path.windows(SERVICE.len()).any(|w| w.eq_ignore_ascii_case(SERVICE)) {
+        if !path
+            .windows(SERVICE.len())
+            .any(|w| w.eq_ignore_ascii_case(SERVICE))
+        {
             return;
         }
 

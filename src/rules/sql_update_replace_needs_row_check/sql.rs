@@ -136,10 +136,10 @@ mod tests {
     use std::path::Path;
 
     fn run(src: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(
-            Path::new("/app/migrations/003.sql"),
-            src,
-        ))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("/app/migrations/003.sql"), src),
+        )
     }
 
     fn checked_update(check: &str) -> String {

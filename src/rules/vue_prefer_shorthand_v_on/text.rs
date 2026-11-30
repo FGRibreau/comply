@@ -52,7 +52,11 @@ mod tests {
             .set_language(&tree_sitter_vue_updated::language())
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parser");
-        crate::rules::test_helpers::run_ast_check_on(&Check, &CheckCtx::for_test(Path::new("t.vue"), source), &tree)
+        crate::rules::test_helpers::run_ast_check_on(
+            &Check,
+            &CheckCtx::for_test(Path::new("t.vue"), source),
+            &tree,
+        )
     }
 
     fn wrap(body: &str) -> String {

@@ -230,7 +230,10 @@ mod tests {
     use super::*;
     use std::path::Path;
     fn run(src: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("Comp.vue"), src))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("Comp.vue"), src),
+        )
     }
     #[test]
     fn anchors_on_the_add_event_listener_call() {

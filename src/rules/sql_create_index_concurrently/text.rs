@@ -37,14 +37,17 @@ mod tests {
     use std::path::Path;
 
     fn run(src: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(
-            Path::new("/app/migrations/001.sql"),
-            src,
-        ))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("/app/migrations/001.sql"), src),
+        )
     }
 
     fn run_non_migration(src: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("/app/src/schema.sql"), src))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("/app/src/schema.sql"), src),
+        )
     }
 
     #[test]

@@ -156,7 +156,9 @@ mod tests {
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test(&path, src);
         let mut diagnostics = Vec::new();
-        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
+        diagnostics.extend(crate::rules::test_helpers::run_oxc_nodes_on(
+            &Check, &semantic, &ctx,
+        ));
         diagnostics
     }
 

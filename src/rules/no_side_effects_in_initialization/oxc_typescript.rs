@@ -1557,7 +1557,10 @@ fn is_tanstack_start_entry(
     if !project.has_framework("tanstack-router") {
         return false;
     }
-    let name = match_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = match_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     let stem = if let Some(s) = name.strip_suffix(".tsx") {
         s
     } else if let Some(s) = name.strip_suffix(".ts") {

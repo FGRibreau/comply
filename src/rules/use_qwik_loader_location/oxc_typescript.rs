@@ -322,7 +322,10 @@ mod tests {
         let run = |root: &str, rel: &str| {
             crate::rules::test_helpers::run_oxc_rule_under_root(&Check, src, root, rel, "")
         };
-        assert_eq!(run("/w/src/routes/depot", "src/components/index.ts")?.len(), 1);
+        assert_eq!(
+            run("/w/src/routes/depot", "src/components/index.ts")?.len(),
+            1
+        );
         assert!(run("/w/depot", "src/routes/index.ts")?.is_empty());
         Ok(())
     }

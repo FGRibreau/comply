@@ -39,7 +39,10 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("c.vue"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("c.vue"), source),
+        )
     }
 
     #[test]
@@ -56,10 +59,10 @@ mod tests {
 
     #[test]
     fn skips_non_vue() {
-        let d = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(
-            Path::new("f.ts"),
-            "<div v-bind=\"a\" v-bind=\"b\"></div>",
-        ));
+        let d = crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("f.ts"), "<div v-bind=\"a\" v-bind=\"b\"></div>"),
+        );
         assert!(d.is_empty());
     }
 }

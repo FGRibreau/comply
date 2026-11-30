@@ -484,8 +484,14 @@ fn is_markdown_doc_file(path: &Path) -> bool {
 
 /// `match_path` is the file below the repo root, written `/a/b`.
 fn is_test_file(match_path: &Path) -> bool {
-    let name = match_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let stem = match_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let name = match_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let stem = match_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
     let path_str = match_path.to_string_lossy();
     name.contains(".test.")
         || name.contains(".spec.")

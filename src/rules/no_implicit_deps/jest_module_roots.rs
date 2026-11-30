@@ -290,8 +290,16 @@ mod tests {
         std::fs::create_dir_all(real.join("app/src")).unwrap();
         let importer = real.join("app/src/a.ts");
         let app = link.join("app");
-        assert!(!resolves_via_jest_module_roots(&importer, "core/x", Some(&app)));
-        assert!(resolves_via_jest_module_roots(&importer, "core/x", Some(&link)));
+        assert!(!resolves_via_jest_module_roots(
+            &importer,
+            "core/x",
+            Some(&app)
+        ));
+        assert!(resolves_via_jest_module_roots(
+            &importer,
+            "core/x",
+            Some(&link)
+        ));
     }
 
     #[test]

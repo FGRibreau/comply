@@ -97,8 +97,11 @@ fn has_bundler_config(ctx: &CheckCtx) -> bool {
     let Some(dir) = ctx.path.parent() else {
         return false;
     };
-    crate::rules::path_utils::ancestors_up_to(dir, ctx.project.match_root())
-        .any(|d| BUNDLER_CONFIG_FILES.iter().any(|name| d.join(name).is_file()))
+    crate::rules::path_utils::ancestors_up_to(dir, ctx.project.match_root()).any(|d| {
+        BUNDLER_CONFIG_FILES
+            .iter()
+            .any(|name| d.join(name).is_file())
+    })
 }
 
 fn tsconfig_uses_bundler_resolution(ctx: &CheckCtx) -> bool {

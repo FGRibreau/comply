@@ -8239,7 +8239,10 @@ mod tests {
         for level in 1..9 {
             member.push(format!("m{level}"));
             std::fs::create_dir_all(&member)?;
-            std::fs::write(member.join("package.json"), format!(r#"{{"name":"m{level}"}}"#))?;
+            std::fs::write(
+                member.join("package.json"),
+                format!(r#"{{"name":"m{level}"}}"#),
+            )?;
         }
         let found = ProjectCtx::empty().workspaces_root(&member);
         assert_eq!(found, Some(dir.path().to_path_buf()));

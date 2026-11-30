@@ -65,12 +65,16 @@ mod tests {
     // A `migrations/` dir at the repo root is tooling.
     #[test]
     fn root_migrations_dir_is_migration_tooling() {
-        assert!(is_config_or_migration_file(std::path::Path::new("/migrations/001.ts")));
+        assert!(is_config_or_migration_file(std::path::Path::new(
+            "/migrations/001.ts"
+        )));
     }
 
     // A partial `migrations` match stays runtime code.
     #[test]
     fn dir_near_a_migrations_substring_is_runtime_code() {
-        assert!(!is_config_or_migration_file(std::path::Path::new("/src/premigrations/001.ts")));
+        assert!(!is_config_or_migration_file(std::path::Path::new(
+            "/src/premigrations/001.ts"
+        )));
     }
 }

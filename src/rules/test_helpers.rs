@@ -87,7 +87,11 @@ fn derive_trap_roots() -> Result<Vec<String>, String> {
             .map(|part| scope.spawn(move || dir_names_read_in(part)))
             .collect();
         for worker in workers {
-            names.extend(worker.join().map_err(|_| "an extraction thread panicked")??);
+            names.extend(
+                worker
+                    .join()
+                    .map_err(|_| "an extraction thread panicked")??,
+            );
         }
         Ok(())
     })?;

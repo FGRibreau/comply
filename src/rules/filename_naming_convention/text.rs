@@ -408,7 +408,8 @@ impl TextCheck for Check {
         // as usual, and both are gated on the test-scaffolding path because a
         // lowercase base + `_test` (or a stray `@`) is otherwise
         // indistinguishable from a production filename.
-        let is_test_scaffolding = crate::rules::path_utils::is_test_scaffolding_path(ctx.match_path());
+        let is_test_scaffolding =
+            crate::rules::path_utils::is_test_scaffolding_path(ctx.match_path());
         if is_test_scaffolding {
             convention_stem = strip_version_discriminator(strip_test_suffix(convention_stem));
         }
@@ -493,7 +494,10 @@ mod tests {
         }
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let project = ProjectCtx::for_test_with_files(&refs);
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_project(Path::new(target), "", &project))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test_with_project(Path::new(target), "", &project),
+        )
     }
 
     #[test]

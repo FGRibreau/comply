@@ -135,7 +135,10 @@ mod tests {
     use tempfile::TempDir;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("c.vue"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("c.vue"), source),
+        )
     }
 
     /// Run the rule against a `.vue` file inside a tempdir whose `package.json`
@@ -145,7 +148,10 @@ mod tests {
         std::fs::write(dir.path().join("package.json"), pkg_json).unwrap();
         let vue_path = dir.path().join("c.vue");
         let project = ProjectCtx::empty();
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test_with_project(&vue_path, source, &project))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test_with_project(&vue_path, source, &project),
+        )
     }
 
     #[test]
@@ -162,7 +168,10 @@ mod tests {
 
     #[test]
     fn skips_non_vue() {
-        let d = crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("f.ts"), "<foo:bar />"));
+        let d = crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("f.ts"), "<foo:bar />"),
+        );
         assert!(d.is_empty());
     }
 

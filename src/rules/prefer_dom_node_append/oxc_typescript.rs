@@ -128,7 +128,9 @@ mod oxc_tests {
         // Per-node dispatch, mirroring `test_helpers::run_oxc_check` (this rule
         // implements `run`, not `run_on_semantic`).
         let mut diags = Vec::new();
-        diags.extend(crate::rules::test_helpers::run_oxc_nodes_on(&Check, &semantic, &ctx));
+        diags.extend(crate::rules::test_helpers::run_oxc_nodes_on(
+            &Check, &semantic, &ctx,
+        ));
         (dir, diags)
     }
 

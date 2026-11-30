@@ -1445,7 +1445,10 @@ mod tests {
             &file_ctx,
             crate::files::Language::TypeScript,
         );
-        (dir, crate::rules::test_helpers::run_text_check(&Check, &ctx))
+        (
+            dir,
+            crate::rules::test_helpers::run_text_check(&Check, &ctx),
+        )
     }
 
     #[test]

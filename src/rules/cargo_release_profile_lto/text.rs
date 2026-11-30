@@ -243,7 +243,10 @@ mod tests {
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("Cargo.toml"), source))
+        crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("Cargo.toml"), source),
+        )
     }
 
     #[test]
@@ -324,8 +327,10 @@ mod tests {
 
     #[test]
     fn allows_non_cargo_toml_file() {
-        let diagnostics =
-            crate::rules::test_helpers::run_text_check(&Check, &CheckCtx::for_test(Path::new("rustfmt.toml"), "[workspace]\n"));
+        let diagnostics = crate::rules::test_helpers::run_text_check(
+            &Check,
+            &CheckCtx::for_test(Path::new("rustfmt.toml"), "[workspace]\n"),
+        );
         assert!(diagnostics.is_empty());
     }
 
@@ -382,7 +387,11 @@ mod tests {
             let mut project = crate::project::ProjectCtx::default();
             project.project_root = Some(root.clone());
             let ctx = CheckCtx::for_test_with_project(&member_manifest, source, &project);
-            assert!(crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty(), "{}", root.display());
+            assert!(
+                crate::rules::test_helpers::run_text_check(&Check, &ctx).is_empty(),
+                "{}",
+                root.display()
+            );
         }
     }
 }
