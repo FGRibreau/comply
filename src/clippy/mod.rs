@@ -51,6 +51,7 @@ pub fn lint_files(
     if files.is_empty() {
         return Ok(vec![]);
     }
+    refuse_lint_level_rustflags()?;
     let bindings = crate::rules::collect_clippy_bindings();
     let remap = remap::build_table(&bindings);
     let lint_args = lint_args(&bindings, config);
@@ -320,6 +321,109 @@ pub(crate) fn use_sqlx_query_cache(cmd: &mut Command, workspace: &Path) {
     }
 }
 
+/// The variables through which cargo hands rustc extra flags.
+const RUSTFLAGS_VARS: [&str; 3] = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"];
+
+/// Drops the rustc flags the caller's environment sets.
+/// A `-Awarnings` there would hide every finding.
+pub(crate) fn drop_inherited_rustflags(cmd: &mut Command) {
+    let per_target = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
+    for key in RUSTFLAGS_VARS.map(str::to_owned).into_iter().chain(per_target) {
+        cmd.env_remove(key);
+    }
+}
+
+/// Refuses the cargo configs that set lint levels in rustflags.
+/// Cargo reads one in each directory above its cwd.
+/// It then reads the one in `CARGO_HOME`.
+pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
+    let cwd = std::env::current_dir().context("failed to read the current directory")?;
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
+    let dirs = cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home);
+    let mut found = Vec::new();
+    for path in dirs.flat_map(|dir| [dir.join("config"), dir.join("config.toml")]) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err).context(format!("failed to read {}", path.display())),
+        };
+        // Cargo itself refuses a config it cannot parse.
+        let flags = text
+            .parse::<toml::Table>()
+            .map(|config| lint_level_flags(&config))
+            .unwrap_or_default();
+        if !flags.is_empty() {
+            found.push(format!("{} ({})", printable_path(&path), flags.join(" ")));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "these cargo configs set a lint level in rustflags, so clippy would not report \
+             the levels the code sets: {}. Set lint levels in the [lints] table of Cargo.toml \
+             instead",
+            found.join(", ")
+        ),
+    }
+    .into())
+}
+
+/// The lint-level flags in a cargo config's rustflags.
+/// Both `build` and every `target` table carry them.
+fn lint_level_flags(config: &toml::Table) -> Vec<String> {
+    let build = config.get("build").and_then(|build| build.get("rustflags"));
+    let targets = config
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::values)
+        .filter_map(|target| target.get("rustflags"));
+    build
+        .into_iter()
+        .chain(targets)
+        .flat_map(rustflags_words)
+        .filter(|flag| is_lint_level_flag(flag))
+        .collect()
+}
+
+/// The words of a rustflags string or array.
+fn rustflags_words(value: &toml::Value) -> Vec<String> {
+    match value {
+        toml::Value::String(flags) => flags.split_whitespace().map(str::to_owned).collect(),
+        toml::Value::Array(flags) => flags
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `word` sets or caps a lint level.
+/// `-Awarnings` is one.
+fn is_lint_level_flag(word: &str) -> bool {
+    const SHORT: [&str; 4] = ["-A", "-W", "-D", "-F"];
+    const LONG: [&str; 6] = [
+        "--allow",
+        "--warn",
+        "--deny",
+        "--forbid",
+        "--force-warn",
+        "--cap-lints",
+    ];
+    SHORT.iter().any(|short| word.starts_with(short))
+        || LONG.iter().any(|long| {
+            word.strip_prefix(long)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+}
+
 /// One cargo run over a workspace.
 ///
 /// A lint the code denies fails its crate.
@@ -377,6 +481,7 @@ fn invoke_clippy(
     let (key, val) = config_writer::env_var_for_dir(clippy_conf_dir);
     cmd.env(key, val);
     use_sqlx_query_cache(&mut cmd, workspace);
+    drop_inherited_rustflags(&mut cmd);
 
     let tool = format!("`cargo clippy` for {}", manifest.display());
     let Some(output) = crate::runner_helpers::run_bounded(&mut cmd, CLIPPY_TIMEOUT, &tool)? else {
@@ -873,6 +978,23 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "").unwrap();
         }
+    }
+
+    // Only lint levels count, never codegen or cfg flags.
+    #[test]
+    fn lint_level_flags_skip_every_other_rustc_flag() {
+        let config: toml::Table = "[build]\n\
+             rustflags = [\"-C\", \"target-cpu=native\", \"--cfg\", \"tokio_unstable\", \"-Dwarnings\"]\n\
+             [target.x86_64-unknown-linux-gnu]\n\
+             rustflags = \"-W clippy::all --cap-lints=warn -L native=/opt --deny=unused\"\n"
+            .parse()
+            .unwrap();
+        let flags = lint_level_flags(&config);
+        assert_eq!(
+            flags,
+            ["-Dwarnings", "-W", "--cap-lints=warn", "--deny=unused"],
+            "{flags:?}"
+        );
     }
 
     #[test]

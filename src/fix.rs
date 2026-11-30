@@ -175,6 +175,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
 /// distinct workspace touched by the input files, on the packages that
 /// own them. Returns the successful invocation count.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
+    crate::clippy::refuse_lint_level_rustflags()?;
     let mut runs = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<&Path> = Vec::new();
@@ -235,6 +236,7 @@ fn invoke_clippy_fix(
     let (key, val) = crate::clippy::config_writer::env_var_for_dir(&clippy_conf.dir);
     cmd.env(key, val);
     crate::clippy::use_sqlx_query_cache(&mut cmd, workspace);
+    crate::clippy::drop_inherited_rustflags(&mut cmd);
     cmd.arg("--");
     let bindings = crate::rules::collect_clippy_bindings();
     cmd.args(crate::clippy::lint_args(&bindings, config));

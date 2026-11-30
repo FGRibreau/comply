@@ -4326,6 +4326,66 @@ fn cargo_build_warnings_setting_does_not_change_the_findings() {
     }
 }
 
+/// The target triple rustc builds for here.
+fn host_triple() -> String {
+    let output = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let host = text.lines().find_map(|line| line.strip_prefix("host: "));
+    host.unwrap().to_owned()
+}
+
+// The caller's rustc flags must not hide a finding.
+#[test]
+fn rustflags_from_the_environment_hide_no_finding() {
+    let per_target = format!(
+        "CARGO_TARGET_{}_RUSTFLAGS",
+        host_triple().to_uppercase().replace('-', "_")
+    );
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        per_target.as_str(),
+    ] {
+        let dir = rust_crate(&[("src/lib.rs", LEN_ZERO)]);
+        let output = common::comply()
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .env(var, "-Awarnings")
+            .arg(".")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{var}: {stdout}{stderr}");
+        assert!(stdout.contains("clippy::len_zero"), "{var}: {stdout}");
+    }
+}
+
+// A level in the repository's rustflags is refused by name.
+#[test]
+fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
+    for (config, flag) in [
+        ("[build]\nrustflags = [\"-Awarnings\"]\n", "(-Awarnings)"),
+        (
+            "[target.'cfg(all())']\nrustflags = \"--cap-lints allow\"\n",
+            "(--cap-lints)",
+        ),
+    ] {
+        let (code, findings, stderr) = clippy_findings(&[
+            (".cargo/config.toml", config),
+            ("src/lib.rs", LEN_ZERO),
+        ]);
+        assert_eq!(code, Some(2), "{config}: {stderr}");
+        assert!(findings.is_empty(), "{config}: {findings:?}");
+        assert!(stderr.contains(".cargo/config.toml"), "{config}: {stderr}");
+        assert!(stderr.contains(flag), "{config}: {stderr}");
+    }
+}
+
 /// A crate whose `sqlx::query!` asks a database at build time.
 /// `.env` names a dead one, but `.sqlx/` holds the query.
 fn sqlx_crate() -> TempDir {
