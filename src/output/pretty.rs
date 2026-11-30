@@ -46,9 +46,10 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
 
     for (path, diags) in by_file {
         let source_text = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(_) => {
-                // File unreadable — fall back to eslint line per diagnostic.
+            Ok(s) if !super::has_hidden(&s) => s,
+            _ => {
+                // Unreadable, or holding hidden characters: no frame.
+                // An eslint line per diagnostic shows them escaped.
                 for d in &diags {
                     super::write_eslint_line(&mut out, d);
                 }
@@ -66,7 +67,7 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
             // surrounding `[`, `]`, and leading `╭─` arc, so Smart
             // Selection in iTerm / wezterm / kitty extracts only the
             // path on cmd+click.
-            let name = format!(" {}:{}:{} ", path.display(), d.line, d.column);
+            let name = format!(" {}:{}:{} ", super::path_line(path), d.line, d.column);
             let md = MietteDiag {
                 diag: d,
                 meta: meta_registry::lookup(d.rule_id.as_ref()),
@@ -104,7 +105,7 @@ impl std::fmt::Debug for MietteDiag<'_> {
 
 impl std::fmt::Display for MietteDiag<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.diag.message)
+        f.write_str(&super::one_line(&self.diag.message))
     }
 }
 
@@ -227,5 +228,24 @@ mod tests {
         };
         let out = render_pretty(&[diag]);
         assert!(out.contains("second"), "second line not highlighted: {out}");
+    }
+
+    // A frame would print the source's hidden characters.
+    // The file gets an escaped eslint line instead.
+    #[test]
+    fn a_source_with_hidden_characters_gets_no_frame() {
+        let path = write_fixture("fixture_d.ts", "let a = \"\u{202e}x\";\n");
+        let diag = Diagnostic {
+            path: std::sync::Arc::from(path.as_path()),
+            line: 1,
+            column: 1,
+            rule_id: "no-var".into(),
+            message: "m".into(),
+            severity: Severity::Error,
+            span: None,
+        };
+        let out = render_pretty(&[diag]);
+        assert!(!out.contains('\u{202e}'), "{out}");
+        assert!(out.ends_with(":1:1: error [no-var] m\n"), "{out}");
     }
 }

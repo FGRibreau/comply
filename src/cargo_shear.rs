@@ -75,11 +75,11 @@ fn lint_workspace(workspace: &Path) -> Result<Vec<Diagnostic>> {
     crate::files::refuse_divergent_under(workspace, is_rust, "had cargo-shear read them")?;
     let mut cmd = Command::new("cargo");
     cmd.args(["shear", "--format=json"]).current_dir(workspace);
-    let tool = format!("`cargo shear` in {}", workspace.display());
+    let tool = format!("`cargo shear` in {}", crate::output::path_line(workspace));
     let unusable = |failure: String| crate::toolchain::ToolchainError::Unusable {
         what: format!(
             "cargo shear could not check {}; no dependency was checked.\n{failure}",
-            workspace.display()
+            crate::output::path_line(workspace)
         ),
     };
     let Some(output) = runner_helpers::run_bounded(&mut cmd, SHEAR_TIMEOUT, &tool)? else {
@@ -430,7 +430,11 @@ mod tests {
     #[test]
     fn leaves_out_every_tolerated_code() {
         let findings = TOLERATED_CODES.map(finding).into_iter().collect();
-        assert!(convert_findings(findings, Path::new(".")).unwrap().is_empty());
+        assert!(
+            convert_findings(findings, Path::new("."))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // Measured with cargo-shear 1.14 on a two-crate workspace.
@@ -445,7 +449,11 @@ mod tests {
         let diagnostics = convert_findings(report.findings, dir.path()).unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!((diagnostics[0].line, diagnostics[0].column), (7, 1));
-        assert!(diagnostics[0].message.starts_with("unused dependency `idle`"));
+        assert!(
+            diagnostics[0]
+                .message
+                .starts_with("unused dependency `idle`")
+        );
     }
 
     #[test]

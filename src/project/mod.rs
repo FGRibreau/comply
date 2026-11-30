@@ -6094,7 +6094,7 @@ impl ProjectCtx {
         let mut manifest = match CargoManifest::parse(&raw, manifest_dir.clone()) {
             Some(manifest) => manifest,
             None => {
-                eprintln!("comply: ignoring malformed {}", candidate.display());
+                crate::output::warn(&format!("ignoring malformed {}", candidate.display()));
                 return None;
             }
         };
@@ -7387,7 +7387,7 @@ fn nearest_parsed_at<T>(
     let parsed = match parse(&raw) {
         Some(parsed) => parsed,
         None => {
-            eprintln!("comply: ignoring malformed {}", candidate.display());
+            crate::output::warn(&format!("ignoring malformed {}", candidate.display()));
             return None;
         }
     };
@@ -8149,7 +8149,7 @@ fn load_manifest_at<T>(
     let raw = std::fs::read_to_string(&path).ok()?;
     let parsed = parse(&raw);
     if parsed.is_none() {
-        eprintln!("comply: ignoring malformed {}", path.display());
+        crate::output::warn(&format!("ignoring malformed {}", path.display()));
     }
     parsed
 }

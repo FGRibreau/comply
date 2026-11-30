@@ -433,8 +433,9 @@ fn run_sidecar_within(
 fn sidecar_error(err: &str) -> ToolchainError {
     ToolchainError::Unusable {
         what: format!(
-            "the type-aware sidecar failed to initialize the TypeScript program ({err}) — fix \
-             the TypeScript toolchain in this project"
+            "the type-aware sidecar failed to initialize the TypeScript program ({}) — fix \
+             the TypeScript toolchain in this project",
+            crate::output::one_line(err)
         ),
     }
 }
@@ -496,7 +497,11 @@ fn quoted_files(mut paths: Vec<String>) -> String {
     } else {
         String::new()
     };
-    format!("{}{tail}", paths.join(", "))
+    let named: Vec<String> = paths
+        .iter()
+        .map(|path| crate::output::one_line(path).into_owned())
+        .collect();
+    format!("{}{tail}", named.join(", "))
 }
 
 /// Map sidecar diagnostics into comply diagnostics at the rule's severity,

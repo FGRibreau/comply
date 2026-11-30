@@ -56,7 +56,7 @@ impl ClippyConf {
         match &self.copied {
             Some(copied) if line >= copied.first_line => format!(
                 "{}:{}:{column}",
-                copied.path.display(),
+                crate::output::path_line(&copied.path),
                 line.saturating_sub(copied.first_line).saturating_add(1)
             ),
             _ => "comply.toml".to_owned(),
@@ -249,7 +249,12 @@ fn render_clippy_toml(
             Ok((format!("{head}{text}"), None))
         }
         Base::File { path, text, .. } => {
-            let marker = format!("# keys below are copied from {}\n", path.display());
+            // One line, whatever the path holds.
+            // `first_line` counts on it.
+            let marker = format!(
+                "# keys below are copied from {}\n",
+                crate::output::path_line(&path)
+            );
             let first_line = head.matches('\n').count().saturating_add(2);
             Ok((
                 format!("{head}{marker}{text}"),
@@ -540,6 +545,25 @@ mod tests {
             conf.origin_of(line_of("too-many-lines-threshold"), 1),
             "comply.toml"
         );
+    }
+
+    // A newline in the path stays in the marker comment.
+    // No key leaks out, and copied lines still map back.
+    #[test]
+    fn a_newline_in_the_path_stays_in_the_marker() {
+        let cfg = config_with("");
+        let parent = TempDir::new().unwrap();
+        let root = parent.path().join("x\ntoo-many-lines-threshold = 1\n#");
+        fs::create_dir(&root).unwrap();
+        let project = root.join(".clippy.toml");
+        fs::write(&project, "msrv = \"1.70\"\n").unwrap();
+        let conf = materialize(&cfg, &root, &[]).unwrap();
+        let body = fs::read_to_string(conf.dir.join("clippy.toml")).unwrap();
+        let rendered: toml::Table = body.parse().unwrap();
+        assert!(!rendered.contains_key("too-many-lines-threshold"), "{body}");
+        let msrv = body.lines().position(|l| l.starts_with("msrv")).unwrap() + 1;
+        let origin = conf.origin_of(msrv, 1);
+        assert!(origin.ends_with(".clippy.toml:1:1"), "{origin}");
     }
 
     // Regression: a fresh temp dir per run re-linted the whole workspace on every run.

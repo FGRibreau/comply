@@ -34,20 +34,6 @@ pub enum Unanalyzed<'p> {
 /// How many files, or reasons, a message names.
 pub(crate) const NAMED_FILES: usize = 20;
 
-/// `path` as printed, each control character escaped.
-/// A file name cannot forge lines or terminal sequences.
-pub(crate) fn printable_path(path: &std::path::Path) -> String {
-    let mut out = String::new();
-    for c in path.display().to_string().chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// At most `budget` of `paths`, one per line.
 /// Then the count of the others.
 pub(crate) fn named_paths(paths: &[&std::path::Path], budget: usize) -> String {
@@ -56,7 +42,7 @@ pub(crate) fn named_paths(paths: &[&std::path::Path], budget: usize) -> String {
     paths
         .iter()
         .take(budget)
-        .map(|path| format!("\n  {}", printable_path(path)))
+        .map(|path| format!("\n  {}", crate::output::path_line(path)))
         .chain(more)
         .collect()
 }
@@ -250,14 +236,6 @@ mod tests {
             message.ends_with("\nand 5 more file(s), under 5 other reason(s)."),
             "{message}"
         );
-    }
-
-    // A control character cannot forge a line.
-    #[test]
-    fn a_printed_path_escapes_its_control_characters() {
-        let path = std::path::Path::new("src/a\nb\u{1b}[31m.rs");
-        assert_eq!(printable_path(path), "src/a\\nb\\u{1b}[31m.rs");
-        assert_eq!(printable_path(std::path::Path::new("café.ts")), "café.ts");
     }
 
     // A full scan lists its gaps; the run refuses later.

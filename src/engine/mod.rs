@@ -638,7 +638,7 @@ fn lint_one_file_with_dispatch(
             );
             project.note_unanalyzed(&file.path, why);
         } else {
-            let path = crate::toolchain::printable_path(&file.path);
+            let path = crate::output::path_line(&file.path);
             eprintln!("comply: skipping {path}: {failure}");
         }
         return Vec::new();

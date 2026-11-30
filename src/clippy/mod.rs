@@ -19,9 +19,10 @@ use std::sync::OnceLock;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
+use crate::output::path_line;
 use crate::project::import_index::{ImportIndex, is_conventional_rust_crate_root};
 use crate::rules::meta::RuleMeta;
-use crate::toolchain::{Unanalyzed, printable_path, report_gaps, report_unanalyzed};
+use crate::toolchain::{Unanalyzed, report_gaps, report_unanalyzed};
 use schema::{CargoMessage, RustcDiagnostic, RustcSpan};
 
 /// The manifest file of a cargo package.
@@ -325,7 +326,11 @@ pub(crate) fn use_sqlx_query_cache(cmd: &mut Command, workspace: &Path) {
 }
 
 /// The variables through which cargo hands rustc extra flags.
-const RUSTFLAGS_VARS: [&str; 3] = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"];
+const RUSTFLAGS_VARS: [&str; 3] = [
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+];
 
 /// Drops the rustc flags the caller's environment sets.
 /// A `-Awarnings` there would hide every finding.
@@ -333,7 +338,11 @@ pub(crate) fn drop_inherited_rustflags(cmd: &mut Command) {
     let per_target = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
         .filter(|key| key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
-    for key in RUSTFLAGS_VARS.map(str::to_owned).into_iter().chain(per_target) {
+    for key in RUSTFLAGS_VARS
+        .map(str::to_owned)
+        .into_iter()
+        .chain(per_target)
+    {
         cmd.env_remove(key);
     }
 }
@@ -360,7 +369,7 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
             .map(|config| lint_level_flags(&config))
             .unwrap_or_default();
         if !flags.is_empty() {
-            found.push(format!("{} ({})", printable_path(&path), flags.join(" ")));
+            found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
         }
     }
     if found.is_empty() {
@@ -573,7 +582,7 @@ fn ensure_compiled(workspace: &Path, output: &std::process::Output) -> Result<()
     Err(crate::toolchain::ToolchainError::Unusable {
         what: format!(
             "cargo clippy could not compile {}; no Rust file was linted.\n{detail}",
-            workspace.display()
+            path_line(workspace)
         ),
     }
     .into())
@@ -619,7 +628,7 @@ fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
     let unusable = |detail: String| crate::toolchain::ToolchainError::Unusable {
         what: format!(
             "cargo metadata could not read the workspace {}; no Rust file was linted.\n{detail}",
-            workspace.display()
+            path_line(workspace)
         ),
     };
     let Some(output) = output else {
@@ -673,7 +682,7 @@ fn outside_message(workspace: &Path, outside: &BTreeMap<Crate, Vec<&SourceFile>>
         .take(named)
         .map(|(package, manifest)| {
             let manifest = manifest.strip_prefix(workspace).unwrap_or(manifest);
-            format!("\n{package} ({})", printable_path(manifest))
+            format!("\n{package} ({})", path_line(manifest))
         })
         .chain(more)
         .collect();
@@ -681,7 +690,7 @@ fn outside_message(workspace: &Path, outside: &BTreeMap<Crate, Vec<&SourceFile>>
         "cargo clippy and cargo-shear did not analyze {} crate(s) outside the cargo \
          workspace {}:{crates}\nMake them members, or give them a [workspace] table",
         outside.len(),
-        printable_path(workspace),
+        path_line(workspace),
     )
 }
 
@@ -714,7 +723,7 @@ fn ensure_packages_linted(
         what: format!(
             "cargo clippy did not lint {} in {}, even with lints capped after this denied lint:\n{}",
             hidden.into_iter().collect::<Vec<_>>().join(", "),
-            workspace.display(),
+            path_line(workspace),
             quoted.join("\n")
         ),
     }
@@ -770,7 +779,7 @@ fn compiled_sources(
                     "the clippy pass in {} names more than {DEP_INFO_FILES} dep-info files, \
                      so comply could not tell which Rust files it compiled. \
                      Commit the packages in smaller sets, or exclude some from the cargo workspace",
-                    workspace.display()
+                    path_line(workspace)
                 ),
             }
             .into());

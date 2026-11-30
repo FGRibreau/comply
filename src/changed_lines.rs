@@ -302,7 +302,7 @@ fn parse_destination_path(rest: &[u8]) -> Option<PathBuf> {
         let shown = String::from_utf8_lossy(rest);
         eprintln!(
             "comply: --diff-only skipped a file whose diff path is not valid UTF-8: {}",
-            crate::toolchain::printable_path(Path::new(shown.trim()))
+            crate::output::path_line(Path::new(shown.trim()))
         );
         return None;
     };

@@ -333,10 +333,10 @@ pub fn apply_to_all(
                 Ok(src) if !has_suppression_marker(&src) => file_diags,
                 Ok(src) => apply_suppressions(file_diags, &file.path, &src),
                 Err(e) => {
-                    eprintln!(
-                        "comply: skipping ignore-scan for {}: {e}",
+                    crate::output::warn(&format!(
+                        "skipping ignore-scan for {}: {e}",
                         file.path.display()
-                    );
+                    ));
                     file_diags
                 }
             };

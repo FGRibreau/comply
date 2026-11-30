@@ -2471,6 +2471,34 @@ fn a_held_file_name_prints_its_control_characters_escaped() {
     );
 }
 
+// A hashbang finding echoes the source line into its message.
+// Neither that line nor the file name prints raw.
+#[test]
+fn a_finding_from_a_hostile_file_prints_escaped() {
+    let dir = TempDir::new().unwrap();
+    let source = "#!/bin/sh \u{1b}[2Jfake\n";
+    fs::write(dir.path().join("cli\u{202e}sj.js"), source).unwrap();
+    let run = |json: &[&str]| {
+        let output = common::comply()
+            .current_dir(dir.path())
+            .args(["rules", "node-hashbang"])
+            .args(json)
+            .arg(".")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let line = run(&[]);
+    assert!(line.contains("cli\\u{202e}sj.js:1:1"), "{line}");
+    assert!(line.contains("\\u{1b}[2Jfake"), "{line}");
+    assert!(!line.contains(['\u{202e}', '\u{1b}']), "{line}");
+    let json: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let path = json[0]["path"].as_str().unwrap();
+    assert!(path.ends_with("cli\\u{202e}sj.js"), "{json}");
+    let message = json[0]["message"].as_str().unwrap();
+    assert!(message.contains("\\u{1b}[2Jfake"), "{json}");
+}
+
 // Past twenty held files, the rest is counted.
 #[test]
 fn held_files_are_named_up_to_twenty() {
@@ -4914,6 +4942,19 @@ fn an_oxlint_child_holding_stdout_stops_the_run() {
     assert!(stderr.contains("held its stdout open"), "{stderr}");
     let elapsed = started.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+}
+
+// oxlint fails with terminal sequences on stderr.
+// The refusal quotes them escaped.
+#[cfg(unix)]
+#[test]
+fn a_tool_error_prints_its_hidden_characters_escaped() {
+    let crash = "printf '\\033[2Jboom\\342\\200\\256' >&2\nexit 3";
+    let output = run_stubbed_batch(crash, &["."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("\\u{1b}[2Jboom\\u{202e}"), "{stderr}");
+    assert!(!stderr.contains(['\u{1b}', '\u{202e}']), "{stderr}");
 }
 
 // oxlint's child holds stdout, and no `kill` is on PATH.

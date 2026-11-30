@@ -165,12 +165,14 @@ fn collect(
 }
 
 /// The start of `output`, for an error to quote.
+/// Its hidden characters are escaped; its lines stay.
 pub(crate) fn excerpt(output: &[u8]) -> String {
-    String::from_utf8_lossy(output)
+    let start: String = String::from_utf8_lossy(output)
         .trim()
         .chars()
         .take(OUTPUT_EXCERPT_CHARS)
-        .collect()
+        .collect();
+    crate::output::lines(&start).into_owned()
 }
 
 /// Walk parents of `path` to the root of the *cargo workspace* it

@@ -78,7 +78,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::from(1),  // violations found
         Ok(false) => ExitCode::from(0), // clean
         Err(e) => {
-            eprintln!("{}", failure_message(&e));
+            eprintln!("{}", output::lines(&failure_message(&e)));
             ExitCode::from(2)
         }
     }
