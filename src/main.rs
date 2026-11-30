@@ -830,7 +830,7 @@ fn lint_with_rules(
     let has_violations = !after_suppressions.is_empty();
 
     if should_emit_json {
-        report_diagnostics_json(&after_suppressions)?;
+        report_diagnostics_json(after_suppressions, &unanalyzed)?;
     } else {
         report_diagnostics(&after_suppressions, &unanalyzed);
     }
@@ -957,7 +957,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             report_diagnostics(&after_suppressions, &unanalyzed);
         }
     } else if cli.should_emit_json {
-        report_diagnostics_json(&after_suppressions)?;
+        report_diagnostics_json(after_suppressions, &unanalyzed)?;
     } else {
         report_diagnostics(&after_suppressions, &unanalyzed);
     }
@@ -1595,8 +1595,21 @@ fn report_diagnostics(diagnostics: &[Diagnostic], unanalyzed: &[(std::path::Path
 
 /// Print diagnostics as a JSON array — nothing else on stdout so editors
 /// and CI tools can pipe the output directly into a parser.
-fn report_diagnostics_json(diagnostics: &[Diagnostic]) -> Result<()> {
-    let json = output::format_json(diagnostics)?;
+/// Each unanalyzed file adds a `comply-unanalyzed` entry.
+fn report_diagnostics_json(
+    mut diagnostics: Vec<Diagnostic>,
+    unanalyzed: &[(std::path::PathBuf, String)],
+) -> Result<()> {
+    diagnostics.extend(unanalyzed.iter().map(|(path, why)| Diagnostic {
+        path: std::sync::Arc::from(path.as_path()),
+        line: 1,
+        column: 1,
+        rule_id: "comply-unanalyzed".into(),
+        message: why.clone(),
+        severity: diagnostic::Severity::Error,
+        span: None,
+    }));
+    let json = output::format_json(&diagnostics)?;
     println!("{json}");
     Ok(())
 }

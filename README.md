@@ -200,7 +200,7 @@ comply --working-tree --diff-only   # restrict findings to changed lines only
 | Flag | Description |
 | --- | --- |
 | `--fix` | Apply auto-fixes where supported |
-| `--json` | Emit diagnostics as JSON (for editors and CI) |
+| `--json` | Emit diagnostics as JSON (for editors and CI). Each unanalyzed file adds a `comply-unanalyzed` entry, and the exit code stays 2 |
 | `--tui` | Launch the interactive terminal UI |
 | `--timings` | Print a per-phase timing breakdown to stderr |
 

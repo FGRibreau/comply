@@ -4387,7 +4387,8 @@ fn assert_unanalyzed_batch(lint: &str, envs: &[(&str, &std::path::Path)], why: &
 #[cfg(unix)]
 #[test]
 fn a_batch_oxlint_ran_past_its_budget_on_is_unanalyzed() {
-    let hang = "case \"$*\" in\n*--type-aware*) echo '{\"diagnostics\": []}';;\n\
+    let hang = "case \"$*\" in\n\
+                *--type-aware*) echo '{\"diagnostics\": [], \"number_of_files\": 1}';;\n\
                 *) exec sleep 120;;\nesac";
     assert_unanalyzed_batch(
         hang,
@@ -4435,6 +4436,59 @@ fn a_batch_oxlint_left_out_is_unanalyzed() {
         ".complyignore",
     ];
     assert_unanalyzed_batch(none, &[], &why);
+}
+
+// oxlint answers without `number_of_files`.
+// Nothing proves it linted the batch.
+#[cfg(unix)]
+#[test]
+fn a_batch_oxlint_did_not_count_is_unanalyzed() {
+    let uncounted = "echo '{\"diagnostics\": []}'";
+    let why = [
+        "oxlint did not say how many of the 1 file(s)",
+        "number_of_files",
+    ];
+    assert_unanalyzed_batch(uncounted, &[], &why);
+}
+
+// A full scan leaves `src/a.ts` unanalyzed under `--json`.
+// The JSON names it, so it never reads clean.
+#[cfg(unix)]
+#[test]
+fn json_output_names_each_unanalyzed_file() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        "{\"name\":\"fx\",\"private\":true}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/a.ts"), "export const A = 1;\n").unwrap();
+    fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
+    common::without_type_aware_rules(root);
+    let bin = stub_oxlint("echo '{\"diagnostics\": [], \"number_of_files\": 0}'");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    let output = common::comply()
+        .current_dir(root)
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .args(["--json", "."])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    let refused: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|finding| finding["ruleId"] == "comply-unanalyzed")
+        .collect();
+    assert_eq!(refused.len(), 1, "{stdout}");
+    let path = refused[0]["path"].as_str().unwrap();
+    assert!(path.ends_with("src/a.ts"), "{stdout}");
+    let message = refused[0]["message"].as_str().unwrap();
+    assert!(message.contains("oxlint linted only 0"), "{stdout}");
 }
 
 // `.eslintignore` drops `gen.ts` and `out/` from a full scan.

@@ -454,7 +454,17 @@ fn lint_batch(
             report_unanalyzed(&why, named, unanalyzed)?;
             Ok(diagnostics)
         }
-        Parsed::Linted(diagnostics, _) => Ok(diagnostics),
+        Parsed::Linted(diagnostics, Some(_)) => Ok(diagnostics),
+        // Without its count, oxlint vouches for no file.
+        Parsed::Linted(diagnostics, None) => {
+            let why = format!(
+                "oxlint did not say how many of the {} file(s) of a batch it linted. \
+                 Pin an oxlint that reports `number_of_files`",
+                batch.len()
+            );
+            report_unanalyzed(&why, named, unanalyzed)?;
+            Ok(diagnostics)
+        }
     }
 }
 
