@@ -4370,19 +4370,42 @@ impl ProjectCtx {
         ctx
     }
 
-    /// This project moved under `root`, its manifests and probes kept.
-    /// The indexes stay behind: they hold paths below the old root.
+    /// `path` once this project moves under `root`.
+    /// A path outside the match root keeps its real segments.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn rerooted(&self, root: &Path) -> Self {
-        let below = |dir: &PathBuf| {
-            let rel = dir.strip_prefix(self.match_root()?).ok()?;
-            Some(root.join(rel))
-        };
-        ProjectCtx {
+    pub(crate) fn moved_under(&self, path: &Path, root: &Path) -> PathBuf {
+        let rel = crate::rules::path_utils::relative_to_root(path, self.match_root());
+        if !rel.is_absolute() {
+            return root.join(rel);
+        }
+        let real = crate::rules::path_utils::real_path(path);
+        root.join(real.strip_prefix("/").unwrap_or(&real))
+    }
+
+    /// This project moved under `root`, in the repo `repo`.
+    /// Its manifests and probes are kept.
+    /// Its indexes are built again from the moved files.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rerooted(&self, repo: &Path, root: &Path) -> Self {
+        let moved = |path: &Path| self.moved_under(path, root);
+        let files: Vec<SourceFile> = self
+            .import_index()
+            .indexed_paths()
+            .filter_map(|path| {
+                let language = crate::files::Language::from_path(path)?;
+                Some(SourceFile {
+                    path: moved(path),
+                    language,
+                })
+            })
+            .collect();
+        let files: Vec<&SourceFile> = files.iter().collect();
+        let ctx = ProjectCtx {
             project_root: Some(root.to_path_buf()),
-            repo_root: Some(root.to_path_buf()),
-            workspace_roots: self.workspace_roots.iter().filter_map(below).collect(),
+            repo_root: Some(repo.to_path_buf()),
+            workspace_roots: self.workspace_roots.iter().map(|dir| moved(dir)).collect(),
             package_json: self.package_json.clone(),
             tsconfig: self.tsconfig.clone(),
             framework: self.framework,
@@ -4392,7 +4415,13 @@ impl ProjectCtx {
             uses_tailwind: self.uses_tailwind.clone(),
             cloudflare_target: self.cloudflare_target.clone(),
             ..ProjectCtx::default()
+        };
+        let _ = ctx.import_index.set(ImportIndex::build(&files));
+        let _ = ctx.k8s_index.set(self.k8s_index().clone());
+        if let Some(linted) = self.linted_paths.get() {
+            ctx.set_linted_paths(linted.iter().map(|path| moved(path)).collect());
         }
+        ctx
     }
 
     /// Walk up from `path` to the nearest *substantive* `package.json` and

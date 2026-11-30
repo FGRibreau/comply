@@ -44,42 +44,65 @@ const TRAP_ROOT: &str = concat!(
     "/locales/i18n/docs/dist/build/public/testing/node_modules/.storybook/depot",
 );
 
+/// The dir of a project nested in its repo.
+const NESTED_PROJECT: &str = "nested";
+
 /// Asserts `run` finds the same under both roots.
-/// Each root has its own project and file context.
-/// A temp-dir project is copied there, for disk reads.
+/// The project and its indexed files are copied there.
+/// The project sits at each root, then one dir below.
 fn assert_same_findings_under_a_trap_root(
     path: &Path,
     src: &str,
     project: &ProjectCtx,
     run: &dyn Fn(&Path, &ProjectCtx, &FileCtx) -> Vec<Diagnostic>,
-) {
-    let rel = crate::rules::path_utils::relative_to_root(path, project.match_root());
-    let rel = rel.strip_prefix("/").unwrap_or(&rel);
+) -> std::io::Result<()> {
     let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
     let on_disk = project.match_root().filter(|root| is_in_temp_dir(root));
-    let findings = |root: &str| -> Vec<(String, usize, usize)> {
-        let stage = on_disk.map(|_| tempfile::TempDir::new().expect("stage dir"));
-        let root = match &stage {
-            Some(stage) => stage.path().join(root.trim_start_matches('/')),
-            None => PathBuf::from(root),
+    let indexed: Vec<&Path> = project
+        .import_index()
+        .indexed_paths()
+        .filter(|file| file.is_file())
+        .collect();
+    assert!(
+        indexed.len() <= STAGED_FILES_MAX,
+        "too many indexed files to stage"
+    );
+    let staged = on_disk.is_some() || !indexed.is_empty();
+    let findings = |repo: &str, nested: Option<&str>| -> std::io::Result<Vec<_>> {
+        let stage = staged.then(tempfile::TempDir::new).transpose()?;
+        let repo = match &stage {
+            Some(stage) => stage.path().join(repo.trim_start_matches('/')),
+            None => PathBuf::from(repo),
         };
+        let root = nested.map_or_else(|| repo.clone(), |dir| repo.join(dir));
         if let Some(from) = on_disk {
             copy_tree(from, &root);
         }
-        let project = project.rerooted(&root);
-        let path = root.join(rel);
-        let file = FileCtx::build(&path, src, lang, &project);
-        run(&path, &project, &file)
+        for file in &indexed {
+            let target = project.moved_under(file, &root);
+            if !target.exists() {
+                std::fs::create_dir_all(target.parent().unwrap_or(&root))?;
+                std::fs::copy(file, &target)?;
+            }
+        }
+        let moved = project.rerooted(&repo, &root);
+        let path = project.moved_under(path, &root);
+        let file = FileCtx::build(&path, src, lang, &moved);
+        Ok(run(&path, &moved, &file)
             .iter()
             .map(|d| (d.rule_id.to_string(), d.line, d.column))
-            .collect()
+            .collect())
     };
-    assert_eq!(
-        findings(NEUTRAL_ROOT),
-        findings(TRAP_ROOT),
-        "{} under a root below dirs that predicates name",
-        rel.display()
-    );
+    for nested in [None, Some(NESTED_PROJECT)] {
+        let neutral = findings(NEUTRAL_ROOT, nested)?;
+        assert_eq!(
+            neutral,
+            findings(TRAP_ROOT, nested)?,
+            "{} under a root below dirs that predicates name, project in {nested:?}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// The most files a staged project may hold.
@@ -171,9 +194,11 @@ fn guarded(ctx: &CheckCtx, run: &dyn Fn(&CheckCtx) -> Vec<Diagnostic>) -> Vec<Di
         crate::oxc_helpers::reset_file_caches();
         run(c)
     };
-    assert_same_findings_under_a_trap_root(ctx.path, ctx.source, ctx.project, &|p, pr, f| {
-        fresh(&CheckCtx::new(p, ctx.source, ctx.config, pr, f, ctx.lang))
-    });
+    let replay =
+        assert_same_findings_under_a_trap_root(ctx.path, ctx.source, ctx.project, &|p, pr, f| {
+            fresh(&CheckCtx::new(p, ctx.source, ctx.config, pr, f, ctx.lang))
+        });
+    assert!(replay.is_ok(), "staging the trap-root replay: {replay:?}");
     fresh(ctx)
 }
 

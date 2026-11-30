@@ -36,7 +36,7 @@ const DEFAULT_NAMESPACE: &str = "default";
 
 /// Snapshot of Kubernetes resources parsed across the input set. Frozen
 /// after `build` — all accessors are read-only.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct K8sIndex {
     /// `(kind, namespace) → set of resource names`. Used by
     /// `has_resource` to answer "does this Service exist?".
