@@ -497,10 +497,13 @@ fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> 
 fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
     let text = std::str::from_utf8(stdout)
         .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
+    // `git diff --relative` lists paths below the working dir.
+    // Their dirs then read below the root above it.
+    let root = crate::project::match_root_above(Path::new("."));
     Ok(text
         .lines()
         .filter(|l| !l.is_empty())
-        .filter_map(|l| classify(Path::new(l), None))
+        .filter_map(|l| classify(Path::new(l), Some(&root)))
         .collect())
 }
 

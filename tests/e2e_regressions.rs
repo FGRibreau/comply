@@ -1072,6 +1072,27 @@ fn a_sibling_scope_never_roots_at_the_working_dir() {
     );
 }
 
+#[test]
+fn a_staged_scan_from_an_nginx_dir_reads_its_configs() {
+    // From `nginx/`, git lists `site.conf` with no dir.
+    // Below the repo, its dir is still `nginx/`.
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let config = "add_header X-Frame-Options DENY;\n";
+    write_files(repo, [("nginx/site.conf".to_string(), config)]);
+    git(repo, &["init", "-q"]);
+    git(repo, &["add", "-A"]);
+    let nginx = &repo.join("nginx");
+    let full = findings_below_repo(repo, nginx, ".");
+    let finding = "nginx/site.conf:1 nginx-add-header-always";
+    assert!(full.contains(finding), "cd nginx && comply .: {full:#?}");
+    assert_eq!(
+        findings_below_repo(repo, nginx, "--staged"),
+        full,
+        "cd nginx && comply --staged"
+    );
+}
+
 /// Findings of `rule` for `comply <args> --json` run in `cwd`.
 fn rule_findings(cwd: &std::path::Path, args: &[&str], rule: &str) -> usize {
     rule_findings_with(cwd, args, rule, &[])
