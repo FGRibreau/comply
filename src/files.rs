@@ -667,6 +667,71 @@ mod tests {
         assert_eq!(lang_for("toml"), Language::Toml);
     }
 
+    // The answers of `classify` on the base, name by name.
+    #[test]
+    fn classify_keeps_the_base_answer_for_every_name() {
+        let cases = [
+            ("a.ts", Some(Language::TypeScript)),
+            ("a.mts", Some(Language::TypeScript)),
+            ("src/a.test.ts", Some(Language::TypeScript)),
+            ("nginx/a.ts", Some(Language::TypeScript)),
+            ("a.tsx", Some(Language::Tsx)),
+            ("a.jsx", Some(Language::Tsx)),
+            ("a.js", Some(Language::JavaScript)),
+            ("a.mjs", Some(Language::JavaScript)),
+            ("vite.config.mjs", Some(Language::JavaScript)),
+            ("a.d.js", Some(Language::JavaScript)),
+            ("a.rs", Some(Language::Rust)),
+            ("a.vue", Some(Language::Vue)),
+            ("Cargo.toml", Some(Language::Toml)),
+            ("package.json", Some(Language::Json)),
+            ("nginx/app.json", Some(Language::Json)),
+            ("conf/nginx.json", Some(Language::Json)),
+            ("a.css", Some(Language::Css)),
+            ("a.yml", Some(Language::Yaml)),
+            ("a.yaml", Some(Language::Yaml)),
+            ("a.sql", Some(Language::Sql)),
+            ("a.md", Some(Language::Markdown)),
+            ("a.mdx", Some(Language::Markdown)),
+            ("a.html", Some(Language::Html)),
+            ("a.htm", Some(Language::Html)),
+            ("a.dockerfile", Some(Language::Dockerfile)),
+            ("Dockerfile", Some(Language::Dockerfile)),
+            ("Dockerfile.dockerfile", Some(Language::Dockerfile)),
+            ("Dockerfile.prod", None),
+            ("Dockerfile.", None),
+            ("dockerfile", None),
+            (".dockerfile", None),
+            ("DOCKERFILE", None),
+            ("a.DOCKERFILE", None),
+            ("a.TS", None),
+            ("a.Json", None),
+            ("a.MD", None),
+            ("a.d.ts", None),
+            ("a.d.mts", None),
+            ("a.d.cts", None),
+            ("a.d.tsx", None),
+            ("a.d.TS", None),
+            ("a.cts", None),
+            ("a.cjs", None),
+            ("a.py", None),
+            ("a.ts.map", None),
+            ("a.", None),
+            ("Makefile", None),
+            ("nginx.conf", Some(Language::Nginx)),
+            ("site.nginx", Some(Language::Nginx)),
+            ("nginx/site.conf", Some(Language::Nginx)),
+            ("deploy/nginx/a.conf.template", Some(Language::Nginx)),
+            ("site.conf", None),
+            ("a.nginx.conf", None),
+            ("nginx", None),
+        ];
+        for (name, language) in cases {
+            let got = classify(Path::new(name), None).map(|file| file.language);
+            assert_eq!(got, language, "{name}");
+        }
+    }
+
     #[test]
     fn is_typescript_family_groups_correctly() {
         assert!(Language::TypeScript.is_typescript_family());
