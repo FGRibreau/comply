@@ -32,18 +32,7 @@ pub fn run_oxc_check_on_vue_block(
     let parse_ret = Parser::new(&allocator, block.text, source_type).parse();
     let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
 
-    let mut inner_diags = Vec::new();
-    let kinds = check.interested_kinds();
-    if kinds.is_empty() {
-        inner_diags = check.run_on_semantic(&semantic, ctx);
-    } else {
-        for node in semantic.nodes().iter() {
-            let ty = node.kind().ty();
-            if kinds.contains(&ty) {
-                check.run(node, ctx, &semantic, &mut inner_diags);
-            }
-        }
-    }
+    let mut inner_diags = crate::rules::backend::oxc_findings(check, &semantic, ctx);
 
     // Translate coordinates from inner block back to Vue file.
     for d in &mut inner_diags {
@@ -178,5 +167,50 @@ mod tests {
         assert!(diags[0].message.contains("2 declarations"));
         // Line 1 + start_row 5 = 6.
         assert_eq!(diags[0].line, 6);
+    }
+
+    /// Dummy rule with both passes.
+    /// `run` flags catch clauses, `run_on_semantic` counts declarations.
+    struct CatchAndDeclarations;
+
+    impl OxcCheck for CatchAndDeclarations {
+        fn interested_kinds(&self) -> &'static [AstType] {
+            FlagCatch.interested_kinds()
+        }
+
+        fn run<'a>(
+            &self,
+            node: &AstNode<'a>,
+            ctx: &CheckCtx,
+            semantic: &'a oxc_semantic::Semantic<'a>,
+            diagnostics: &mut Vec<Diagnostic>,
+        ) {
+            FlagCatch.run(node, ctx, semantic, diagnostics);
+        }
+
+        fn run_on_semantic<'a>(
+            &self,
+            semantic: &'a oxc_semantic::Semantic<'a>,
+            ctx: &CheckCtx,
+        ) -> Vec<Diagnostic> {
+            CountDeclarations.run_on_semantic(semantic, ctx)
+        }
+    }
+
+    #[test]
+    fn a_rule_with_both_passes_gets_both() {
+        let block = ScriptBlock {
+            text: "const a = 1;\ntry { } catch (e) { }",
+            start_row: 0,
+            start_column: 0,
+            is_setup: false,
+            lang: None,
+        };
+        let ctx = CheckCtx::for_test(Path::new("app.vue"), block.text);
+        let mut diags = Vec::new();
+        run_oxc_check_on_vue_block(&block, &CatchAndDeclarations, &ctx, &mut diags);
+        let mut ids: Vec<&str> = diags.iter().map(|d| d.rule_id.as_ref()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["test-count-decls", "test-flag-catch"]);
     }
 }

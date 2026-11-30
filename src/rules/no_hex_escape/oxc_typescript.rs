@@ -61,21 +61,24 @@ impl OxcCheck for Check {
         let AstKind::TemplateLiteral(tpl) = node.kind() else {
             return;
         };
-        let raw = &ctx.source[tpl.span.start as usize..tpl.span.end as usize];
-        for (offset, hex) in find_hex_escapes(raw) {
-            let (line, column) =
-                byte_offset_to_line_col(ctx.source, tpl.span.start as usize + offset);
-            diagnostics.push(Diagnostic {
-                path: Arc::clone(&ctx.path_arc),
-                line,
-                column,
-                rule_id: super::META.id.into(),
-                message: format!(
-                    "Use Unicode escape `\\u00{hex}` instead of hex escape `\\x{hex}`."
-                ),
-                severity: Severity::Error,
-                span: None,
-            });
+        // Quasis only: a literal inside `${}` is its own node.
+        for quasi in &tpl.quasis {
+            let start = quasi.span.start as usize;
+            for (offset, hex) in find_hex_escapes(quasi.value.raw.as_str()) {
+                let (line, column) =
+                    byte_offset_to_line_col(ctx.source, start.saturating_add(offset));
+                diagnostics.push(Diagnostic {
+                    path: Arc::clone(&ctx.path_arc),
+                    line,
+                    column,
+                    rule_id: super::META.id.into(),
+                    message: format!(
+                        "Use Unicode escape `\\u00{hex}` instead of hex escape `\\x{hex}`."
+                    ),
+                    severity: Severity::Error,
+                    span: None,
+                });
+            }
         }
     }
 
@@ -182,5 +185,16 @@ mod tests {
     #[test]
     fn no_escape_no_diagnostic() {
         assert!(run("const s = `plain`;").is_empty());
+    }
+
+    // `${}` holds its own nodes. Each escape is reported once, at its column.
+    #[test]
+    fn escapes_around_substitutions_report_once_at_their_column() {
+        let diags = run("const s = `${a}\\x41${'\\x42'}${`\\x43`}`;");
+        let cols: Vec<usize> = diags.iter().map(|d| d.column).collect();
+        assert_eq!(cols.len(), 3, "{cols:?}");
+        for col in [16, 23, 32] {
+            assert!(cols.contains(&col), "{cols:?}");
+        }
     }
 }

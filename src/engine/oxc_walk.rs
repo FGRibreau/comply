@@ -38,11 +38,11 @@ pub(super) fn oxc_pre_enabled(ld: &LangDispatch, ctx: &CheckCtx) -> Vec<bool> {
 
 /// Run all `OxcCheck` rules against a parsed file's `Semantic`.
 ///
-/// Two dispatch modes:
+/// Each rule gets both passes:
 /// 1. Per-node dispatch via `interested_kinds` -- iterated linearly over
 ///    `semantic.nodes()`, dispatched by `AstKind` discriminant.
 /// 2. Full-semantic dispatch via `run_on_semantic` -- called once per
-///    rule (for scope-analysis rules like ts-no-shadow).
+///    rule, whatever its `interested_kinds`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_oxc_checks(
     ld: &LangDispatch,
@@ -100,14 +100,12 @@ pub(super) fn run_oxc_checks(
         slot.clear();
     }
     let mut has_dispatch_rules = false;
-    let mut has_semantic_rules = false;
     for (i, (_, check)) in ld.oxc_rules.iter().enumerate() {
         if !enabled[i] {
             continue;
         }
         let kinds = check.interested_kinds();
         if kinds.is_empty() {
-            has_semantic_rules = true;
             continue;
         }
         has_dispatch_rules = true;
@@ -137,22 +135,19 @@ pub(super) fn run_oxc_checks(
         }
     }
 
-    // Phase 2: full-semantic dispatch.
-    if has_semantic_rules {
-        for (i, (_, check)) in ld.oxc_rules.iter().enumerate() {
-            if !enabled[i] || !check.interested_kinds().is_empty() {
-                continue;
-            }
-            per_rule_diags[i] = check.run_on_semantic(semantic, ctx);
+    // Phase 2: full-semantic dispatch, for every rule the pre-parse gate kept.
+    // The AST-type bitset gates per-node dispatch only.
+    for (i, (_, check)) in ld.oxc_rules.iter().enumerate() {
+        if pre_enabled[i] {
+            per_rule_diags[i].extend(check.run_on_semantic(semantic, ctx));
         }
     }
 
-    // Collect enabled rules' diagnostics.
+    // Collect the diagnostics of every rule the pre-parse gate kept.
     for (i, _) in ld.oxc_rules.iter().enumerate() {
-        if !enabled[i] {
-            continue;
+        if pre_enabled[i] {
+            diagnostics.append(&mut per_rule_diags[i]);
         }
-        diagnostics.append(&mut per_rule_diags[i]);
     }
 
     // Hand the scratch buffers back to the worker for the next file.

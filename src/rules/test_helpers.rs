@@ -100,17 +100,7 @@ fn run_oxc_check_in(check: &dyn OxcCheck, ctx: &CheckCtx) -> Vec<Diagnostic> {
     let allocator = Allocator::default();
     let parse_ret = OxcParser::new(&allocator, ctx.source, source_type).parse();
     let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
-    let kinds = check.interested_kinds();
-    if kinds.is_empty() {
-        return check.run_on_semantic(&semantic, ctx);
-    }
-    let mut diagnostics = Vec::new();
-    for node in semantic.nodes().iter() {
-        if kinds.contains(&node.kind().ty()) {
-            check.run(node, ctx, &semantic, &mut diagnostics);
-        }
-    }
-    diagnostics
+    crate::rules::backend::oxc_findings(check, &semantic, ctx)
 }
 
 /// Run an OxcCheck on TypeScript `src` under a project `comply.toml`.

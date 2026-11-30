@@ -151,8 +151,10 @@ impl OxcCheck for Check {
                 && member.property.span == ident.span {
                     continue;
                 }
-            // Skip if it's the callee of a call expression (handled by `run`).
-            if matches!(parent.kind(), AstKind::CallExpression(_)) {
+            // Skip a `NaN()` callee. A `NaN` argument is a value use.
+            if let AstKind::CallExpression(call) = parent.kind()
+                && matches!(&call.callee, Expression::Identifier(callee) if callee.span == ident.span)
+            {
                 continue;
             }
             // Verify it's a global reference.
@@ -248,9 +250,7 @@ mod tests {
 
     // The coercion guard gates only the coercing globals; `parseInt`/`parseFloat`
     // keep coercion-free semantics, so a non-numeric argument does not exempt
-    // them. (Bare `NaN` is detected in `run_on_semantic`, which the per-node test
-    // harness does not drive; it stays covered by the tree-sitter backend's
-    // `flags_global_nan`.)
+    // them.
 
     #[test]
     fn flags_parse_int_on_cast() {
@@ -307,5 +307,18 @@ mod tests {
     #[test]
     fn ignores_member_access() {
         assert!(run("foo.isNaN(value);").is_empty());
+    }
+
+    #[test]
+    fn flags_global_nan_as_a_value_and_as_an_argument() {
+        let d = run("const a = NaN;\nconst b = Math.max(NaN, 1);\nf(NaN);");
+        let lines: Vec<usize> = d.iter().map(|x| x.line).collect();
+        assert_eq!(lines, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn allows_number_nan_and_a_local_nan() {
+        assert!(run("const a = Number.NaN;").is_empty());
+        assert!(run("const NaN = 0;\nconst b = NaN;").is_empty());
     }
 }

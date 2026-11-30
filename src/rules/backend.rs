@@ -230,8 +230,7 @@ pub trait AstCheck: Send + Sync {
 pub use oxc_ast::AstKind;
 pub use oxc_ast::AstType;
 
-/// oxc-based AST check. Rules implement either `run` (per-node dispatch
-/// via `interested_kinds`) or `run_on_semantic` (full-program analysis).
+/// oxc-based AST check: `run`, `run_on_semantic`, or both.
 ///
 /// Unlike `AstCheck`, there is no `create_state`/`finish` lifecycle.
 /// `AstNodes` iteration is linear — stateful rules use `run_on_semantic`.
@@ -261,8 +260,9 @@ pub trait OxcCheck: Send + Sync {
     ) {
     }
 
-    /// Called once per file with the full `Semantic`. Use for rules that
-    /// need cross-node analysis (scope walking, symbol enumeration).
+    /// Called once per file with the full `Semantic`.
+    /// The engine calls it whatever `interested_kinds` returns.
+    /// Use it for cross-node analysis (scope walking, symbol enumeration).
     /// Default: no-op.
     fn run_on_semantic<'a>(
         &self,
@@ -271,6 +271,25 @@ pub trait OxcCheck: Send + Sync {
     ) -> Vec<Diagnostic> {
         Vec::new()
     }
+}
+
+/// Runs `check` on one parsed file like the engine.
+/// First `run` on each node of its `interested_kinds`.
+/// Then `run_on_semantic`, once.
+pub(crate) fn oxc_findings<'a>(
+    check: &dyn OxcCheck,
+    semantic: &'a oxc_semantic::Semantic<'a>,
+    ctx: &CheckCtx,
+) -> Vec<Diagnostic> {
+    let kinds = check.interested_kinds();
+    let mut diagnostics = Vec::new();
+    for node in semantic.nodes().iter() {
+        if kinds.contains(&node.kind().ty()) {
+            check.run(node, ctx, semantic, &mut diagnostics);
+        }
+    }
+    diagnostics.extend(check.run_on_semantic(semantic, ctx));
+    diagnostics
 }
 
 /// A text-only check — no AST needed.

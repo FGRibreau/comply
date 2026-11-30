@@ -240,3 +240,124 @@ fn runtime_idiom_rules_are_opt_in_and_configurable() {
         "{configured}"
     );
 }
+
+/// A file one rule lints, and its expected finding count.
+struct SemanticCase {
+    name: &'static str,
+    rule: &'static str,
+    file: &'static str,
+    source: &'static str,
+    findings: usize,
+}
+
+const SEMANTIC_CASES: &[SemanticCase] = &[
+    SemanticCase {
+        name: "hardcoded JSX text under react-i18next",
+        rule: "i18n-no-hardcoded-string-in-jsx",
+        file: "src/App.tsx",
+        source: "export const App = () => <div>Hello World</div>;\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "explicit any annotation",
+        rule: "no-inferred-any",
+        file: "src/value.ts",
+        source: "export const value: any = 1;\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "line comment as JSX text",
+        rule: "react-jsx-no-comment-textnodes",
+        file: "src/Note.tsx",
+        source: "export const Note = () => <div>// note</div>;\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "hex escape in a string literal",
+        rule: "no-hex-escape",
+        file: "src/hex.ts",
+        source: "export const s = '\\x41';\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "hex escapes in a string and a template",
+        rule: "no-hex-escape",
+        file: "src/hex.ts",
+        source: "export const s = '\\x41';\nexport const t = `\\x42`;\n",
+        findings: 2,
+    },
+    SemanticCase {
+        name: "hex escapes inside template substitutions",
+        rule: "no-hex-escape",
+        file: "src/hex.ts",
+        source: "export const t = `${'\\x41'}${`\\x42`}`;\n",
+        findings: 2,
+    },
+    SemanticCase {
+        name: "dynamic import of a dist path",
+        rule: "no-import-dist",
+        file: "src/lazy.ts",
+        source: "export const m = import('pkg/dist/x');\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "static and dynamic imports of dist paths",
+        rule: "no-import-dist",
+        file: "src/lazy.ts",
+        source: "import a from 'pkg/dist/a';\nexport const m = import('pkg/dist/x');\nexport { a };\n",
+        findings: 2,
+    },
+    SemanticCase {
+        name: "bare global NaN",
+        rule: "prefer-number-properties",
+        file: "src/num.ts",
+        source: "export const n = NaN;\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "global NaN as an argument",
+        rule: "prefer-number-properties",
+        file: "src/num.ts",
+        source: "export const n = Math.max(NaN, 1);\n",
+        findings: 1,
+    },
+    SemanticCase {
+        name: "global parseInt call and bare NaN",
+        rule: "prefer-number-properties",
+        file: "src/num.ts",
+        source: "export const p = parseInt('1', 10);\nexport const n = NaN;\n",
+        findings: 2,
+    },
+];
+
+// A rule lints some nodes by kind.
+// It lints others in its semantic pass.
+// The engine runs both, and neither doubles the other.
+#[test]
+fn oxc_rules_run_their_semantic_pass_beside_their_node_kinds() {
+    let mut mismatches = Vec::new();
+    for case in SEMANTIC_CASES {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","version":"0.0.0","dependencies":{"react-i18next":"^14.0.0"}}"#,
+        )
+        .expect("write package.json");
+        let path = dir.path().join(case.file);
+        std::fs::create_dir_all(path.parent().expect("file dir")).expect("create dir");
+        std::fs::write(&path, case.source).expect("write source");
+        let output = common::comply().arg(&path).output().expect("run comply");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let found = stdout
+            .lines()
+            .filter(|line| line.contains(case.rule))
+            .count();
+        if found != case.findings {
+            mismatches.push(format!(
+                "{}: {found} findings, expected {}",
+                case.name, case.findings
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
