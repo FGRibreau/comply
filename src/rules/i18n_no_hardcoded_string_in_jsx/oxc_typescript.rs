@@ -135,6 +135,36 @@ mod tests {
         Check.run_on_semantic(&semantic, &ctx)
     }
 
+    /// Gate, then run the rule, as the engine does.
+    fn run_gated(pkg_json: &str, rel_path: &str, source: &str) -> Vec<Diagnostic> {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("package.json"), pkg_json).unwrap();
+        let file_path = dir.path().join(rel_path);
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        fs::write(&file_path, source).unwrap();
+        let canon = fs::canonicalize(&file_path).unwrap();
+        let lang = Language::from_path(&canon).unwrap();
+        let source_file = SourceFile {
+            path: canon.clone(),
+            language: lang,
+        };
+        let project = ProjectCtx::load(&[&source_file], &Config::default());
+        let file = crate::rules::file_ctx::FileCtx::build(&canon, source, lang, &project);
+        if !super::super::META.applies_to_file(&file) {
+            return Vec::new();
+        }
+        crate::rules::test_helpers::run_oxc_check(&Check, source, &canon, &project, &file)
+    }
+
+    // No user reads a test fixture's text.
+    #[test]
+    fn skips_test_files_but_not_components() {
+        let pkg = r#"{"dependencies":{"react-i18next":"^14"}}"#;
+        let src = "export const Page = () => <div>Hello World</div>;";
+        assert!(run_gated(pkg, "src/Page.spec.tsx", src).is_empty());
+        assert_eq!(run_gated(pkg, "src/Page.tsx", src).len(), 1);
+    }
+
     #[test]
     fn skips_without_project_ctx() {
         assert!(
