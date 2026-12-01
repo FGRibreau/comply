@@ -18,9 +18,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 
 use crate::files::SourceFile;
+use crate::toolchain::ToolchainError;
 
 /// How long a version probe may run.
 /// A rustup proxy may first install a pinned toolchain.
@@ -80,7 +81,7 @@ pub(crate) fn run_capped(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )
-    .with_context(|| format!("failed to invoke {tool}"))?;
+    .map_err(|error| launch_failure(tool, &error))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // A tool that never reads must not block comply.
         std::thread::spawn(move || pipe.write_all(&bytes));
@@ -90,8 +91,8 @@ pub(crate) fn run_capped(
         spawn_reader(child.stderr.take(), cap),
     ];
     let streams = drain(&mut child, &readers, timeout, tool, cap);
-    let status = crate::process_group::reap(&mut child)
-        .with_context(|| format!("failed to wait for {tool}"))?;
+    let status =
+        crate::process_group::reap(&mut child).map_err(|error| wait_failure(tool, &error))?;
     let Some([stdout, stderr]) = streams? else {
         return Ok(None);
     };
@@ -113,11 +114,11 @@ fn drain(
     cap: u64,
 ) -> Result<Option<[Vec<u8>; 2]>> {
     let did_exit = crate::process_group::wait_exit(child, timeout)
-        .with_context(|| format!("failed to wait for {tool}"));
+        .map_err(|error| wait_failure(tool, &error));
     if !matches!(did_exit, Ok(true)) {
         crate::process_group::kill(child);
         child.kill().ok();
-        return did_exit.map(|_| None);
+        return did_exit.map(|_| None).map_err(Into::into);
     }
     let [stdout, stderr] = readers;
     let stdout = collect(stdout, tool, "stdout", cap, child)?;
@@ -156,12 +157,31 @@ fn collect(
 ) -> Result<Vec<u8>> {
     let Ok((kept, did_overflow)) = reader.recv_timeout(DRAIN_GRACE) else {
         crate::process_group::kill(child);
-        bail!("{tool} exited, but a process it started held its {stream} open");
+        let what = format!("{tool} exited, but a process it started held its {stream} open");
+        return Err(ToolchainError::Unusable { what }.into());
     };
     if did_overflow {
-        bail!("{tool} wrote more than {cap} bytes to {stream}");
+        let what = format!("{tool} wrote more than {cap} bytes to {stream}");
+        return Err(ToolchainError::Unusable { what }.into());
     }
     Ok(kept)
+}
+
+/// Why comply could not start `tool`.
+/// Only a missing program gets the install hint.
+fn launch_failure(tool: &str, error: &std::io::Error) -> ToolchainError {
+    let what = if error.kind() == std::io::ErrorKind::NotFound {
+        format!("{tool} could not start: it is not installed, or not on PATH")
+    } else {
+        format!("{tool} could not start: {error}")
+    };
+    ToolchainError::Unusable { what }
+}
+
+/// Why comply could not wait for `tool`.
+fn wait_failure(tool: &str, error: &std::io::Error) -> ToolchainError {
+    let what = format!("comply could not wait for {tool}: {error}");
+    ToolchainError::Unusable { what }
 }
 
 /// The start of `output`, for an error to quote.
@@ -318,6 +338,18 @@ mod tests {
             message.contains("more than 1000 bytes to stdout"),
             "{message}"
         );
+        assert!(error.downcast_ref::<ToolchainError>().is_some(), "{message}");
+    }
+
+    // Only a missing program gets the install hint.
+    #[test]
+    fn a_missing_program_is_a_toolchain_gap() {
+        let mut cmd = Command::new("definitely-not-a-real-binary-xyz");
+        let error = run_bounded(&mut cmd, Duration::from_secs(5), "xyz").unwrap_err();
+        let message = error.to_string();
+        assert!(error.downcast_ref::<ToolchainError>().is_some(), "{message}");
+        assert!(message.contains("xyz could not start"), "{message}");
+        assert!(message.contains("not on PATH"), "{message}");
     }
 
     #[test]
@@ -340,6 +372,7 @@ mod tests {
         let error = run_bounded(&mut cmd, Duration::from_secs(20), "sh").unwrap_err();
         let message = error.to_string();
         assert!(message.contains("held its stdout open"), "{message}");
+        assert!(error.downcast_ref::<ToolchainError>().is_some(), "{message}");
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 

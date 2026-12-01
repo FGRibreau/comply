@@ -5706,3 +5706,31 @@ fn a_file_under_another_comply_toml_is_refused() {
     let applied = "this run applied comply's defaults";
     assert!(stderr.contains(applied), "{stderr}");
 }
+
+// The git child holds stdout open after git exits.
+// comply names a toolchain gap, not a crash.
+// git is there, so no install hint shows.
+#[cfg(unix)]
+#[test]
+fn a_git_whose_child_holds_stdout_is_a_toolchain_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap();
+    let git_script = bin.path().join("git");
+    fs::write(&git_script, "#!/bin/sh\nsleep 30 &\nexit 0\n").unwrap();
+    fs::set_permissions(&git_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    let output = common::comply()
+        .current_dir(dir.path())
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .arg("--staged")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("held its stdout open"), "{stderr}");
+    assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
+    assert!(!stderr.contains("is git installed"), "{stderr}");
+}

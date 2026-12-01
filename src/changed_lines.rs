@@ -9,7 +9,7 @@
 //! Rules still run on the full file so context-dependent checks work;
 //! only the reporting step is filtered.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -178,11 +178,7 @@ fn run_git_diff(cmd: &mut Command) -> Result<Vec<u8>> {
     let out = crate::files::run_git(cmd, "git for --diff-only")?;
     if !out.status.success() {
         let args: Vec<_> = cmd.get_args().collect();
-        bail!(
-            "git {args:?} failed (exit {}): {}",
-            out.status.code().unwrap_or(-1),
-            crate::runner_helpers::excerpt(&out.stderr)
-        );
+        return Err(crate::files::git_failure(&format!("git {args:?}"), &out).into());
     }
     Ok(out.stdout)
 }

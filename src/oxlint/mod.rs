@@ -19,7 +19,7 @@ mod schema;
 
 pub use options::for_rule as options_for;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write as _;
 use std::io::Read;
@@ -579,22 +579,20 @@ fn invoke_oxlint(
         cmd.arg(&f.path);
     }
 
-    let Some(output) = crate::runner_helpers::run_bounded(
-        &mut cmd,
-        OXLINT_BATCH_TIMEOUT,
-        "oxlint — install it with: npm install -g oxlint",
-    )?
+    let Some(output) =
+        crate::runner_helpers::run_bounded(&mut cmd, OXLINT_BATCH_TIMEOUT, "oxlint")?
     else {
         return Ok(None);
     };
 
     // oxlint exits 1 when violations are found — that is normal, not an error.
     if !output.status.success() && output.status.code() != Some(1) {
-        bail!(
+        let what = format!(
             "oxlint crashed (exit {}): {}",
             output.status.code().unwrap_or(-1),
             crate::runner_helpers::excerpt(&output.stderr)
         );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
     }
     Ok(Some(output))
 }
@@ -789,7 +787,7 @@ mod tests {
     ) -> Result<Vec<Diagnostic>> {
         match parse_oxlint_output(stdout, stderr, remap)? {
             Parsed::Linted(diagnostics, _) => Ok(diagnostics),
-            Parsed::Panicked(panic) => bail!("tsgolint panicked: {panic}"),
+            Parsed::Panicked(panic) => anyhow::bail!("tsgolint panicked: {panic}"),
         }
     }
 

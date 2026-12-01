@@ -13,7 +13,7 @@
 //! - Each file is classified by extension into a Language; unknown
 //!   extensions are silently skipped.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -771,11 +771,7 @@ fn git_toplevel(dir: &Path) -> Result<PathBuf> {
         .args(["rev-parse", "--show-toplevel"]);
     let output = run_git(&mut cmd, "git rev-parse --show-toplevel")?;
     if !output.status.success() {
-        bail!(
-            "git rev-parse --show-toplevel failed (exit {}): {}",
-            output.status.code().unwrap_or(-1),
-            crate::runner_helpers::excerpt(&output.stderr)
-        );
+        return Err(git_failure("git rev-parse --show-toplevel", &output).into());
     }
     let top = std::str::from_utf8(&output.stdout)
         .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
@@ -981,23 +977,33 @@ fn capture_git_output(cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
 fn git_stdout(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
     let output = run_git(&mut cmd, label)?;
     if !output.status.success() {
-        bail!(
-            "{label} failed (exit {}): {}",
-            output.status.code().unwrap_or(-1),
-            crate::runner_helpers::excerpt(&output.stderr)
-        );
+        return Err(git_failure(label, &output).into());
     }
     Ok(output.stdout)
+}
+
+/// The gap of the git command `label` that failed.
+/// Its `output` says how.
+pub(crate) fn git_failure(
+    label: &str,
+    output: &std::process::Output,
+) -> crate::toolchain::ToolchainError {
+    let what = format!(
+        "{label} failed (exit {}): {}",
+        output.status.code().unwrap_or(-1),
+        crate::runner_helpers::excerpt(&output.stderr)
+    );
+    crate::toolchain::ToolchainError::Unusable { what }
 }
 
 /// Runs the git `cmd` named `label`, within `GIT_TIMEOUT`.
 pub(crate) fn run_git(cmd: &mut Command, label: &str) -> Result<std::process::Output> {
     let timeout = crate::runner_helpers::GIT_TIMEOUT;
-    let tool = format!("{label} — is git installed and on PATH?");
-    match crate::runner_helpers::run_bounded(cmd, timeout, &tool)? {
-        Some(output) => Ok(output),
-        None => bail!("{label} ran past {}s", timeout.as_secs()),
-    }
+    let Some(output) = crate::runner_helpers::run_bounded(cmd, timeout, label)? else {
+        let what = format!("{label} ran past {}s", timeout.as_secs());
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    };
+    Ok(output)
 }
 
 /// The files comply lints among `-z` git output.
