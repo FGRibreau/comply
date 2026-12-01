@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -269,7 +269,7 @@ fn commit_of(rev: &str) -> Result<String> {
 pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
     let files = match mode {
         ScanMode::All(path) => {
-            let files = walk_directory(path)?;
+            let (files, entered) = walk_directory(path)?;
             // The walk reads the `.complyignore` files at and below `path`; a
             // scan of a subdirectory also answers to the ones above it, up to
             // the repository root. Outside a repository there are none.
@@ -286,6 +286,7 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
             // What it reads must match the judged revision.
             let read = files.iter().map(|file| file.path.as_path());
             refuse_divergent(read, "reads them for its cross-file rules")?;
+            refuse_divergent_configs(&entered)?;
             return Ok(files);
         }
         ScanMode::WorkingTree => git_diff_files(&[])?,
@@ -304,11 +305,13 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
     } else {
         working_directory()?
     };
+    // comply reads the configs of an ignored file too.
+    let listed: Vec<PathBuf> = files.iter().map(|file| absolute(&base, &file.path)).collect();
     let files = drop_complyignored(files, &base, &top);
     let files = drop_eslint_ignored(files, &working_directory()?, &base);
     if let Some(divergence) = Divergence::of(mode, &top)? {
         divergence.refuse_stale(&base, &files)?;
-        divergence.refuse_decisive(&base, &files)?;
+        divergence.refuse_decisive(&listed)?;
         DIVERGENCE.get_or_init(|| divergence);
     }
     Ok(files)
@@ -410,30 +413,47 @@ impl Divergence {
         crate::toolchain::refuse_unanalyzed(&gaps)
     }
 
-    /// Refuses the differing files comply reads to decide.
-    /// Config, exclusion and manifest files count anywhere.
-    /// So do files beside a judged one, with its extension.
-    fn refuse_decisive(&self, base: &Path, files: &[SourceFile]) -> Result<()> {
-        let beside: FxHashSet<(PathBuf, OsString)> = files
+    /// Refuses the differing files comply reads to decide on `listed`.
+    /// Configs count in a listed file's directory and above.
+    /// So do the locale files beside a listed one.
+    fn refuse_decisive(&self, listed: &[PathBuf]) -> Result<()> {
+        let mut dirs: FxHashSet<PathBuf> = FxHashSet::default();
+        for dir in listed.iter().filter_map(|path| path.parent()) {
+            for up in ancestors_in_repo(dir) {
+                // A known directory brought its ancestors already.
+                if !dirs.insert(up.to_path_buf()) {
+                    break;
+                }
+            }
+        }
+        let locale_dirs: FxHashSet<&Path> = listed
             .iter()
-            .filter_map(|file| {
-                let path = absolute(base, &file.path);
-                Some((path.parent()?.to_path_buf(), path.extension()?.to_owned()))
-            })
+            .filter(|path| is_read_beside(path))
+            .filter_map(|path| path.parent())
             .collect();
         let is_beside = |path: &Path| {
-            path.parent()
-                .zip(path.extension())
-                .is_some_and(|(dir, ext)| beside.contains(&(dir.to_path_buf(), ext.to_owned())))
+            is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir))
         };
         let mut found: Vec<&Path> = self
             .paths
             .iter()
             .map(PathBuf::as_path)
-            .filter(|path| is_decision_file(path) || is_beside(path))
+            .filter(|path| is_config_in(path, &dirs) || is_beside(path))
             .collect();
         found.sort_unstable();
-        self.refuse(&found, "reads them to decide what it lints and how")
+        self.refuse(&found, TO_DECIDE)
+    }
+
+    /// Refuses the differing configs of `dirs`.
+    fn refuse_configs_in(&self, dirs: &FxHashSet<PathBuf>) -> Result<()> {
+        let mut found: Vec<&Path> = self
+            .paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| is_config_in(path, dirs))
+            .collect();
+        found.sort_unstable();
+        self.refuse(&found, TO_DECIDE)
     }
 
     /// Refuses `read`, differing files comply read as `how` says.
@@ -489,6 +509,17 @@ pub fn refuse_divergent_under(dir: &Path, reads: impl Fn(&Path) -> bool, how: &s
         .collect();
     found.sort_unstable();
     divergence.refuse(&found, how)
+}
+
+/// Refuses the differing configs of the directories a walk `entered`.
+/// A run that judges the disk refuses none.
+fn refuse_divergent_configs(entered: &FxHashSet<PathBuf>) -> Result<()> {
+    let Some(divergence) = DIVERGENCE.get() else {
+        return Ok(());
+    };
+    let cwd = working_directory()?;
+    let dirs: FxHashSet<PathBuf> = entered.iter().map(|dir| absolute(&cwd, dir)).collect();
+    divergence.refuse_configs_in(&dirs)
 }
 
 /// The files comply reads to decide, by name.
@@ -552,7 +583,32 @@ const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".d.tsx"];
 /// The cargo configs comply reads, inside a `.cargo` directory.
 const CARGO_CONFIG_NAMES: &[&str] = &["config", "config.toml"];
 
-/// Whether comply reads `path` to decide, wherever it sits.
+/// Why comply reads a config or exclusion file.
+const TO_DECIDE: &str = "reads them to decide what it lints and how";
+
+/// Whether comply reads the config `path` in `dirs`.
+fn is_config_in(path: &Path, dirs: &FxHashSet<PathBuf>) -> bool {
+    is_decision_file(path) && config_home(path).is_some_and(|dir| dirs.contains(dir))
+}
+
+/// The directory a config at `path` applies from.
+/// A cargo config applies from above its `.cargo` directory.
+fn config_home(path: &Path) -> Option<&Path> {
+    let dir = path.parent()?;
+    if dir.ends_with(".cargo") {
+        dir.parent()
+    } else {
+        Some(dir)
+    }
+}
+
+/// Whether a rule reads `path` beside a judged file.
+/// The i18n rules read every locale file of its directory.
+fn is_read_beside(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+}
+
+/// Whether `path` names a file comply reads to decide.
 fn is_decision_file(path: &Path) -> bool {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
     let is_cargo_config = path
@@ -770,15 +826,22 @@ fn project_walker(path: &Path) -> ignore::Walk {
         .build()
 }
 
-fn walk_directory(path: &Path) -> Result<Vec<SourceFile>> {
+/// The files a walk of `path` classifies.
+/// Also every directory it enters.
+fn walk_directory(path: &Path) -> Result<(Vec<SourceFile>, FxHashSet<PathBuf>)> {
     // ESLint's file-based ignores (`.eslintignore` / `.eslint-ignore`, commonly
     // a `.prettierignore` symlink) list non-JS globs like `*.rs` that ESLint
     // never lints, so they only exclude files in the TypeScript family — never
     // Rust or any other language. Built once, matched per file below.
     let eslint_ignore_files = crate::project::eslint_ignore::load_ignore_files(path);
     let mut files = Vec::new();
+    let mut entered = FxHashSet::default();
     for entry in project_walker(path) {
         let entry = entry.context("failed to read directory entry")?;
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            entered.insert(entry.path().to_path_buf());
+            continue;
+        }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
@@ -792,7 +855,7 @@ fn walk_directory(path: &Path) -> Result<Vec<SourceFile>> {
             files.push(sf);
         }
     }
-    Ok(files)
+    Ok((files, entered))
 }
 
 /// TypeScript declaration files (`.d.ts`, `.d.mts`, `.d.cts`, `.d.tsx`) under
@@ -1120,6 +1183,7 @@ mod tests {
     fn walked_names(root: &Path) -> Vec<String> {
         walk_directory(root)
             .expect("walk")
+            .0
             .into_iter()
             .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect()

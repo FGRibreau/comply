@@ -5545,6 +5545,9 @@ const NESTED_TERNARY: &str = "export const two = a ? b ? 1 : 2 : 3;\n";
 /// Why comply reads a config or exclusion file.
 const TO_DECIDE: &str = "to decide what it lints";
 
+/// Why comply reads a file its cross-file rules walk.
+const ACROSS_FILES: &str = "for its cross-file rules";
+
 // An untracked `.complyignore` drops the staged ternary.
 // Once staged, it decides, and the run goes on.
 #[test]
@@ -5605,7 +5608,7 @@ fn an_untracked_cargo_config_is_refused() {
 }
 
 // The staged `src/lib.rs` declares the untracked `src/m.rs`.
-// The index and the commit scopes both refuse it.
+// The walk of the crate reads it, in either scope.
 #[test]
 fn an_untracked_module_beside_a_judged_file_is_refused() {
     let dir = crate_with_a_staged_change();
@@ -5615,9 +5618,9 @@ fn an_untracked_module_beside_a_judged_file_is_refused() {
     fs::write(root.join("src/lib.rs"), lib).unwrap();
     git(root, &["add", "src/lib.rs"]);
     fs::write(root.join("src/m.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
-    refuses_the_divergent(root, &["--staged"], "src/m.rs", TO_DECIDE);
+    refuses_the_divergent(root, &["--staged"], "src/m.rs", ACROSS_FILES);
     git(root, &["commit", "-qm", "m"]);
-    refuses_the_divergent(root, &["--last-commit"], "src/m.rs", TO_DECIDE);
+    refuses_the_divergent(root, &["--last-commit"], "src/m.rs", ACROSS_FILES);
 }
 
 // The walk skips `build/`; only cargo's dep-info names the module.
@@ -5645,4 +5648,31 @@ fn an_untracked_module_only_cargo_reads_is_refused() {
     let (code, stdout, stderr) = comply_in(root, &["--last-commit"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(!stderr.contains("differ from"), "{stderr}");
+}
+
+// comply never enters `.tool/`, nor reads `scratch/` for a query.
+// Their untracked configs leave the staged query judged.
+#[test]
+fn a_decision_file_comply_never_reads_does_not_refuse_staged() {
+    let dir = committed(TempDir::new().unwrap());
+    let root = dir.path();
+    fs::create_dir(root.join(".tool")).unwrap();
+    fs::write(root.join(".tool/.gitignore"), "cache\n").unwrap();
+    fs::create_dir(root.join("scratch")).unwrap();
+    fs::write(root.join("scratch/package.json"), "{}\n").unwrap();
+    fs::write(root.join("q.sql"), SELECT_STAR).unwrap();
+    git(root, &["add", "q.sql"]);
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
+}
+
+// The crate's walk enters `examples/` and reads its `.gitignore`.
+#[test]
+fn an_untracked_gitignore_the_walk_reads_is_refused() {
+    let dir = crate_with_a_staged_change();
+    let root = dir.path();
+    fs::create_dir(root.join("examples")).unwrap();
+    fs::write(root.join("examples/.gitignore"), "*.rs\n").unwrap();
+    refuses_the_divergent(root, &["--staged"], "examples/.gitignore", TO_DECIDE);
 }

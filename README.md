@@ -195,6 +195,15 @@ comply --range <from> <to>    # files changed between two commits
 comply --working-tree --diff-only   # restrict findings to changed lines only
 ```
 
+`--staged`, `--last-commit`, `--commit` and `--range` judge a revision: the index, or a commit. comply reads the working tree, so it refuses the run, naming each file, when a file it reads differs from that revision:
+- a judged file;
+- a config or exclusion file (`comply.toml`, `.complyignore`, `.gitignore`, `Cargo.toml`, `package.json`, `tsconfig.json`…) in a judged file's directory or above it, up to the repository root;
+- a config file, or a source file, in a directory the cross-file rules walk;
+- a locale `.json` file beside a judged one;
+- a file cargo compiles, or a Rust file cargo-shear reads.
+
+A file comply never reads, such as one in a hidden directory or in another package, does not count. The message says how to set the rest aside.
+
 ### Common flags
 
 | Flag | Description |
