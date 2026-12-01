@@ -2497,6 +2497,7 @@ fn a_held_file_name_prints_its_control_characters_escaped() {
 
 // A hashbang finding echoes the source line into its message.
 // Neither that line nor the file name prints raw.
+// JSON keeps them, escaping the control character itself.
 #[test]
 fn a_finding_from_a_hostile_file_prints_escaped() {
     let dir = TempDir::new().unwrap();
@@ -2516,11 +2517,13 @@ fn a_finding_from_a_hostile_file_prints_escaped() {
     assert!(line.contains("cli\\u{202e}sj.js:1:1"), "{line}");
     assert!(line.contains("\\u{1b}[2Jfake"), "{line}");
     assert!(!line.contains(['\u{202e}', '\u{1b}']), "{line}");
-    let json: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let raw = run(&["--json"]);
+    assert!(!raw.contains('\u{1b}'), "{raw}");
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let path = json[0]["path"].as_str().unwrap();
-    assert!(path.ends_with("cli\\u{202e}sj.js"), "{json}");
+    assert!(path.ends_with("cli\u{202e}sj.js"), "{json}");
     let message = json[0]["message"].as_str().unwrap();
-    assert!(message.contains("\\u{1b}[2Jfake"), "{json}");
+    assert!(message.contains("\u{1b}[2Jfake"), "{json}");
 }
 
 // Past twenty held files, the rest is counted.

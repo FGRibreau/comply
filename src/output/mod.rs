@@ -118,7 +118,7 @@ pub fn format_json(diagnostics: &[Diagnostic]) -> Result<String> {
         path: &std::path::Path,
         s: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&path_line(path))
+        s.collect_str(&path.display())
     }
 
     #[derive(Serialize)]
@@ -129,7 +129,7 @@ pub fn format_json(diagnostics: &[Diagnostic]) -> Result<String> {
         column: usize,
         #[serde(rename = "ruleId")]
         rule_id: &'a str,
-        message: Cow<'a, str>,
+        message: &'a str,
         severity: &'static str,
     }
 
@@ -140,7 +140,7 @@ pub fn format_json(diagnostics: &[Diagnostic]) -> Result<String> {
             line: d.line,
             column: d.column,
             rule_id: d.rule_id.as_ref(),
-            message: one_line(&d.message),
+            message: d.message.as_ref(),
             severity: match d.severity {
                 Severity::Error => "error",
             },
@@ -217,20 +217,28 @@ mod tests {
         assert!(matches!(one_line("plain é"), Cow::Borrowed("plain é")));
     }
 
-    // A finding keeps its line in each format.
+    // A finding keeps its line.
     #[test]
     fn a_finding_prints_its_hidden_characters_escaped() {
         let mut flawed = diag(Severity::Error);
         flawed.path = std::sync::Arc::from(Path::new("a\u{202e}b.ts"));
         flawed.message = "x\u{1b}[2J\nfake".into();
-        let line = format_eslint(std::slice::from_ref(&flawed));
+        let line = format_eslint(&[flawed]);
         assert_eq!(
             line,
             "a\\u{202e}b.ts:10:5: error [no-throw] x\\u{1b}[2J\\nfake\n"
         );
+    }
+
+    // JSON escapes on its own. A consumer finds the file.
+    #[test]
+    fn json_keeps_paths_and_messages_verbatim() {
+        let mut finding = diag(Severity::Error);
+        finding.path = std::sync::Arc::from(Path::new("src/a\u{200d}b.ts"));
+        finding.message = "first\nsecond".into();
         let json: serde_json::Value =
-            serde_json::from_str(&format_json(&[flawed]).unwrap()).unwrap();
-        assert_eq!(json[0]["path"], "a\\u{202e}b.ts");
-        assert_eq!(json[0]["message"], "x\\u{1b}[2J\\nfake");
+            serde_json::from_str(&format_json(&[finding]).unwrap()).unwrap();
+        assert_eq!(json[0]["path"], "src/a\u{200d}b.ts");
+        assert_eq!(json[0]["message"], "first\nsecond");
     }
 }
