@@ -873,6 +873,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let config = Config::load_from(&config_anchor)?;
+    files::refuse_foreign_configs(&mode, &discovered, config.dir())?;
     timings.config = t_config.elapsed();
 
     // --fix runs the upstream fixers (oxlint --fix, cargo clippy

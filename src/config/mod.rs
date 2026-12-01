@@ -446,7 +446,7 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
 
 /// Walk up from `start` looking for `comply.toml`.
 /// The walk stops at the repository root.
-fn find_comply_toml(start: &Path) -> Option<PathBuf> {
+pub(crate) fn find_comply_toml(start: &Path) -> Option<PathBuf> {
     crate::files::ancestors_in_repo(start)
         .map(|dir| dir.join(CONFIG_FILE_NAME))
         .find(|candidate| candidate.is_file())

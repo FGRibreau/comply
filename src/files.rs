@@ -522,6 +522,65 @@ fn refuse_divergent_configs(entered: &FxHashSet<PathBuf>) -> Result<()> {
     divergence.refuse_configs_in(&dirs)
 }
 
+/// Refuses the judged `files` another comply.toml than `applied` governs.
+/// A run applies one comply.toml, found from its first file.
+/// Only a git scope refuses: a path scan is exempt.
+pub fn refuse_foreign_configs(
+    mode: &ScanMode,
+    files: &[SourceFile],
+    applied: Option<&Path>,
+) -> Result<()> {
+    if matches!(mode, ScanMode::All(_)) {
+        return Ok(());
+    }
+    let cwd = working_directory()?;
+    let top = git_toplevel(&cwd)?;
+    // `git show` lists paths from the repository root.
+    let base = if matches!(mode, ScanMode::Commit(_)) {
+        &top
+    } else {
+        &cwd
+    };
+    let applied = applied.map(|dir| absolute(&cwd, &dir.join(crate::config::CONFIG_FILE_NAME)));
+    let shown = |path: &Path| crate::output::path_line(path.strip_prefix(&top).unwrap_or(path));
+    let applied_name = applied
+        .as_deref()
+        .map_or_else(|| "comply's defaults".to_owned(), shown);
+    let shown_home = |home: &Path| {
+        let name = shown(home);
+        if name.is_empty() {
+            "the repository root".to_owned()
+        } else {
+            name
+        }
+    };
+    let why = |own: Option<&Path>| match own {
+        Some(config) => format!(
+            "they fall under {}, but this run applied {applied_name}, and a run \
+             applies one comply.toml. Run comply from {} for them, apart from the others",
+            shown(config),
+            config.parent().map_or_else(String::new, shown_home)
+        ),
+        None => format!(
+            "they fall under no comply.toml, but this run applied {applied_name}, and a \
+             run applies one comply.toml. Judge them apart from the others"
+        ),
+    };
+    let mut governing: FxHashMap<PathBuf, Option<PathBuf>> = FxHashMap::default();
+    let gaps: Vec<(PathBuf, String)> = files
+        .iter()
+        .filter_map(|file| {
+            let path = absolute(base, &file.path);
+            let dir = path.parent()?;
+            let own = governing
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| crate::config::find_comply_toml(dir));
+            (*own != applied).then(|| (file.path.clone(), why(own.as_deref())))
+        })
+        .collect();
+    crate::toolchain::refuse_unanalyzed(&gaps)
+}
+
 /// The files comply reads to decide, by name.
 /// Their directory does not matter.
 /// Each list comes from the code that opens files.

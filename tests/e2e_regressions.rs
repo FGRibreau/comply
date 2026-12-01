@@ -5676,3 +5676,33 @@ fn an_untracked_gitignore_the_walk_reads_is_refused() {
     fs::write(root.join("examples/.gitignore"), "*.rs\n").unwrap();
     refuses_the_divergent(root, &["--staged"], "examples/.gitignore", TO_DECIDE);
 }
+
+// `pkg/comply.toml` mutes the rule for `pkg/` only.
+// A run applies one comply.toml: a mixed scope is refused.
+#[test]
+fn a_file_under_another_comply_toml_is_refused() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+    let muted = "[rules.sql-no-select-star]\ndisabled = true\n";
+    fs::write(dir.path().join("pkg/comply.toml"), muted).unwrap();
+    let dir = committed(dir);
+    let root = dir.path();
+    for query in ["a.sql", "pkg/q.sql", "pkg/sub/r.sql"] {
+        fs::write(root.join(query), SELECT_STAR).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    let named = "\n  pkg/q.sql\n  pkg/sub/r.sql\nthey fall under pkg/comply.toml";
+    assert!(stderr.contains(named), "{stderr}");
+    assert!(stderr.contains("Run comply from pkg for them"), "{stderr}");
+    assert!(!stderr.contains("\n  a.sql"), "{stderr}");
+    // From its directory, the run applies it.
+    let (code, stdout, stderr) = comply_in(&root.join("pkg"), &["--staged"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    // From below it, the run misses it, and refuses.
+    let (code, stdout, stderr) = comply_in(&root.join("pkg/sub"), &["--staged"]);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    let applied = "this run applied comply's defaults";
+    assert!(stderr.contains(applied), "{stderr}");
+}
