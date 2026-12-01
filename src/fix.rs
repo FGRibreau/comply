@@ -5,8 +5,9 @@ use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
@@ -15,6 +16,11 @@ use crate::output::warn;
 use crate::rules::{
     copy_apostrophe_style, french_nbsp_before_punctuation, no_raw_invisible_character,
 };
+use crate::toolchain::ToolchainError;
+
+/// How long one fixer may run.
+/// A cold build of a large workspace is slow.
+const FIX_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Run every available auto-fixer on the discovered files. Returns
 /// the number of fixer invocations that exited successfully — useful
@@ -158,13 +164,12 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
     for f in files {
         cmd.arg(&f.path);
     }
-    let status = cmd
-        .status()
-        .context("failed to invoke `oxlint --fix` — is it installed?")?;
-    if !status.success() && status.code() != Some(1) {
+    let output = crate::runner_helpers::run_bounded(&mut cmd, FIX_TIMEOUT, "oxlint")?
+        .ok_or_else(|| ran_past("oxlint --fix"))?;
+    if !output.status.success() && output.status.code() != Some(1) {
         // oxlint exits 1 when there are still violations after fixing,
         // which is the normal case — don't treat it as an error.
-        anyhow::bail!("oxlint --fix exited with status {status}");
+        return Err(failed("oxlint --fix", &output).into());
     }
     // `config_file` keeps the temp file alive until here so oxlint
     // could read it; dropping it now removes the file from disk.
@@ -245,11 +250,31 @@ fn invoke_clippy_fix(
     let bindings = crate::rules::collect_clippy_bindings();
     cmd.args(crate::clippy::lint_args(&bindings, config));
 
-    let status = cmd
-        .status()
-        .context("failed to invoke `cargo clippy --fix`")?;
-    if !status.success() && status.code() != Some(0) && status.code() != Some(101) {
-        anyhow::bail!("cargo clippy --fix exited with status {status}");
+    let output = crate::runner_helpers::run_bounded(&mut cmd, FIX_TIMEOUT, "cargo")?
+        .ok_or_else(|| ran_past("cargo clippy --fix"))?;
+    if !output.status.success() && output.status.code() != Some(101) {
+        return Err(failed("cargo clippy --fix", &output).into());
     }
     Ok(())
+}
+
+/// A fixer stopped at `FIX_TIMEOUT`.
+fn ran_past(fixer: &str) -> ToolchainError {
+    ToolchainError::Unusable {
+        what: format!(
+            "{fixer} ran past {} s and was stopped",
+            FIX_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// A fixer that failed, with an excerpt of its stderr.
+fn failed(fixer: &str, output: &Output) -> ToolchainError {
+    ToolchainError::Unusable {
+        what: format!(
+            "{fixer} exited with {}: {}",
+            output.status,
+            crate::runner_helpers::excerpt(&output.stderr)
+        ),
+    }
 }

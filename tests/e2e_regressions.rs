@@ -3624,6 +3624,63 @@ fn a_signal_to_comply_stops_the_tools_it_started() {
     }
 }
 
+/// An oxlint that records its pid, then sleeps.
+/// It answers the version probe at once.
+const SLEEPING_OXLINT: &str = "#!/bin/sh\n\
+    if [ \"$1\" = --version ]; then echo 'Version: 1.90.0'; exit 0; fi\n\
+    echo $$ > \"$SLEEPER_PID_FILE\"\n\
+    exec sleep 60\n";
+
+// A signal stops the `--fix` passes too.
+// A fixer left running would edit files after comply ends.
+#[cfg(unix)]
+#[test]
+fn a_signal_to_comply_stops_its_fixers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use wait_timeout::ChildExt as _;
+    let rust = rust_crate(&[
+        ("build.rs", SLEEPING_BUILD),
+        ("src/lib.rs", "pub fn one() -> u8 {\n    1\n}\n"),
+    ]);
+    // Outside a repository, `cargo clippy --fix` stops before building.
+    git(rust.path(), &["init", "-q"]);
+    let (typescript, _) = common::write_ts_file("a.ts", "export const a = 1;\n");
+    let tools = TempDir::new().unwrap();
+    let oxlint = tools.path().join("oxlint");
+    fs::write(&oxlint, SLEEPING_OXLINT).unwrap();
+    fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    for (fixer, dir) in [("cargo", rust.path()), ("oxlint", typescript.path())] {
+        let marks = TempDir::new().unwrap();
+        let pid_file = marks.path().join("fixer.pid");
+        let mut comply = std::process::Command::new(assert_cmd::cargo::cargo_bin("comply"))
+            .current_dir(dir)
+            .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+            .env("PATH", &path)
+            .env("SLEEPER_PID_FILE", &pid_file)
+            .args(["--fix", "."])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = written(&pid_file, std::time::Duration::from_secs(300));
+        assert!(!pid.is_empty(), "{fixer}: the fixer never ran");
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &comply.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{fixer}: kill failed");
+        let ended = comply.wait_timeout(std::time::Duration::from_secs(30));
+        assert!(matches!(ended, Ok(Some(_))), "{fixer}: comply kept running");
+        let wait = std::time::Duration::from_secs(10);
+        assert!(!outlives(&pid, wait), "{fixer}: the fixer outlived comply");
+    }
+}
+
 const LEN_ZERO_IN_TEST: &str =
     "#[test]\nfn empty() {\n    let v: Vec<u8> = Vec::new();\n    assert!(v.len() == 0);\n}\n";
 
