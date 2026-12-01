@@ -177,19 +177,9 @@ pub fn lint_files(
     // banner (e.g. ANTLR's `// Generated from … by …`) or minified/compiled
     // content (e.g. suffix-less Emscripten output whose lines run thousands of
     // characters), so the delegated rules drop them exactly as the engine does.
-    all.retain(|d| {
-        if crate::rules::file_ctx::is_generated_path(d.path.as_ref()) {
-            return false;
-        }
-        let source = source_cache
-            .entry(d.path.to_path_buf())
-            .or_insert_with(|| std::fs::read_to_string(d.path.as_ref()).ok())
-            .as_deref();
-        let Some(source) = source else {
-            return true;
-        };
-        !crate::rules::file_ctx::is_generated_content(source)
-            && !crate::rules::file_ctx::scan_minified(d.path.as_ref(), source)
+    drop_exempt_files(&mut all, &mut source_cache, |path, source| {
+        crate::rules::file_ctx::is_generated_content(source)
+            || crate::rules::file_ctx::scan_minified(path, source)
     });
 
     let filters = crate::rules::collect_delegated_post_filters();
@@ -213,6 +203,32 @@ pub fn lint_files(
     all.retain(|d| keep_jest_no_export(d, project));
 
     Ok(all)
+}
+
+/// Drops the diagnostics of files `is_exempt` rejects.
+/// Its verdict is cached per file, not computed per finding.
+/// A minified bundle can carry thousands of findings.
+fn drop_exempt_files(
+    all: &mut Vec<Diagnostic>,
+    source_cache: &mut FxHashMap<PathBuf, Option<String>>,
+    mut is_exempt: impl FnMut(&Path, &str) -> bool,
+) {
+    let mut verdicts: FxHashMap<std::sync::Arc<Path>, bool> = FxHashMap::default();
+    all.retain(|d| {
+        if crate::rules::file_ctx::is_generated_path(d.path.as_ref()) {
+            return false;
+        }
+        let is_dropped = *verdicts
+            .entry(std::sync::Arc::clone(&d.path))
+            .or_insert_with(|| {
+                source_cache
+                    .entry(d.path.to_path_buf())
+                    .or_insert_with(|| std::fs::read_to_string(d.path.as_ref()).ok())
+                    .as_deref()
+                    .is_some_and(|source| is_exempt(d.path.as_ref(), source))
+            });
+        !is_dropped
+    });
 }
 
 /// `jest-no-export` flags every `export` from a `.spec.`/`.test.` file because a
@@ -608,6 +624,39 @@ fn into_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn diagnostic_at(path: &Path) -> Diagnostic {
+        Diagnostic {
+            path: std::sync::Arc::from(path),
+            line: 1,
+            column: 1,
+            rule_id: "no-unused-vars".into(),
+            message: String::new(),
+            severity: Severity::Error,
+            span: None,
+        }
+    }
+
+    #[test]
+    fn exemption_verdict_runs_once_per_file_not_per_finding() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bundle = dir.path().join("bundle.js");
+        let app = dir.path().join("app.ts");
+        std::fs::write(&bundle, "minified").unwrap();
+        std::fs::write(&app, "plain").unwrap();
+        let mut all: Vec<Diagnostic> = [&bundle, &bundle, &bundle, &app, &app]
+            .into_iter()
+            .map(|path| diagnostic_at(path))
+            .collect();
+        let mut verdict_calls = 0;
+        drop_exempt_files(&mut all, &mut FxHashMap::default(), |_, source| {
+            verdict_calls += 1;
+            source == "minified"
+        });
+        assert_eq!(verdict_calls, 2);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|d| d.path.as_ref() == app.as_path()));
+    }
 
     // Manual integration test for issue #755:
     // 1. Create project with A.ts (unchanged, exports typed hook) and B.tsx (changed, imports A)
