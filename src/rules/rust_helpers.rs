@@ -5,6 +5,7 @@
 //! `block-on-in-async`, `sync-io-in-async`). Rule of three: extract.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use rustc_hash::FxHashMap;
@@ -11301,6 +11302,35 @@ pub fn last_type_argument(type_text: &str) -> Option<&str> {
         }
     }
     Some(inner[last_split..].trim())
+}
+
+/// Read cap for each `Cargo.toml` above a judged one.
+const ANCESTOR_MANIFEST_CAP: u64 = 1 << 20;
+
+/// Whether a manifest's text opens a `[workspace]` table.
+pub fn is_workspace_manifest(source: &str) -> bool {
+    source
+        .lines()
+        .any(|l| l.trim_start().starts_with("[workspace]"))
+}
+
+/// Whether a `Cargo.toml` above `manifest` declares a workspace.
+/// Cargo searches for the workspace root the same way.
+pub fn has_workspace_above(manifest: &Path) -> bool {
+    let Ok(manifest) = std::path::absolute(manifest) else {
+        return false;
+    };
+    manifest.ancestors().skip(2).any(|dir| {
+        let Ok(file) = std::fs::File::open(dir.join("Cargo.toml")) else {
+            return false;
+        };
+        let mut source = String::new();
+        let is_read = file
+            .take(ANCESTOR_MANIFEST_CAP)
+            .read_to_string(&mut source)
+            .is_ok();
+        is_read && is_workspace_manifest(&source)
+    })
 }
 
 #[cfg(test)]

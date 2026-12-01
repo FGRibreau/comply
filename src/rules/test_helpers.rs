@@ -224,6 +224,23 @@ pub fn run_rule_in_crate(check: &dyn RunRule, cargo_toml: &str, source: &str) ->
     run_rule(check, source, &src_path)
 }
 
+/// Runs a manifest check on `foo/Cargo.toml` of a scratch directory.
+/// `is_member` writes a workspace root above it.
+#[must_use]
+pub fn run_manifest_check(
+    check: &dyn crate::rules::backend::TextCheck,
+    source: &str,
+    is_member: bool,
+) -> Vec<Diagnostic> {
+    let dir = tempfile::TempDir::new().unwrap();
+    if is_member {
+        let root = "[workspace]\nmembers = [\"foo\"]\n";
+        std::fs::write(dir.path().join("Cargo.toml"), root).unwrap();
+    }
+    let manifest = dir.path().join("foo").join("Cargo.toml");
+    check.check(&CheckCtx::for_test(&manifest, source))
+}
+
 /// Run a rule with explicit project and file context.
 #[must_use]
 pub fn run_rule_with_ctx(
