@@ -682,6 +682,7 @@ mod tests {
     #[test]
     fn copied_project_line_maps_back_to_its_own_line() {
         let cfg = config_with("[rules.\"clippy::too_many_lines\"]\nthreshold = 50\n");
+        let cache = TempDir::new().unwrap();
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join(".clippy.toml");
         fs::write(
@@ -689,7 +690,7 @@ mod tests {
             "msrv = \"1.70\"\ntoo-many-arguments-treshold = 2\n",
         )
         .unwrap();
-        let conf = materialize(&cfg, tmp.path(), &[]).unwrap();
+        let conf = materialize_in(cache.path(), &cfg, tmp.path(), &[]).unwrap();
         let body = fs::read_to_string(conf.dir.join("clippy.toml")).unwrap();
         let line_of = |prefix: &str| body.lines().position(|l| l.starts_with(prefix)).unwrap() + 1;
 
@@ -708,12 +709,13 @@ mod tests {
     #[test]
     fn a_newline_in_the_path_stays_in_the_marker() {
         let cfg = config_with("");
+        let cache = TempDir::new().unwrap();
         let parent = TempDir::new().unwrap();
         let root = parent.path().join("x\ntoo-many-lines-threshold = 1\n#");
         fs::create_dir(&root).unwrap();
         let project = root.join(".clippy.toml");
         fs::write(&project, "msrv = \"1.70\"\n").unwrap();
-        let conf = materialize(&cfg, &root, &[]).unwrap();
+        let conf = materialize_in(cache.path(), &cfg, &root, &[]).unwrap();
         let body = fs::read_to_string(conf.dir.join("clippy.toml")).unwrap();
         let rendered: toml::Table = body.parse().unwrap();
         assert!(!rendered.contains_key("too-many-lines-threshold"), "{body}");
@@ -726,12 +728,17 @@ mod tests {
     #[test]
     fn same_config_keeps_the_same_dir_and_mtime() {
         let cfg = config_with("[clippy]\nmsrv = \"1.70\"\n");
-        let first = materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap().dir;
+        let cache = TempDir::new().unwrap();
+        let first = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[])
+            .unwrap()
+            .dir;
         let mtime = fs::metadata(first.join("clippy.toml"))
             .unwrap()
             .modified()
             .unwrap();
-        let second = materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap().dir;
+        let second = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[])
+            .unwrap()
+            .dir;
         assert_eq!(first, second);
         assert_eq!(
             fs::metadata(second.join("clippy.toml"))
@@ -742,7 +749,7 @@ mod tests {
         );
 
         let other_cfg = config_with("[clippy]\nmsrv = \"1.71\"\n");
-        let other = materialize(&other_cfg, other_cfg.dir().unwrap(), &[])
+        let other = materialize_in(cache.path(), &other_cfg, other_cfg.dir().unwrap(), &[])
             .unwrap()
             .dir;
         assert_ne!(first, other);
@@ -757,12 +764,13 @@ mod tests {
     #[test]
     fn a_clippy_file_above_the_repository_is_ignored() {
         let cfg = config_with("");
+        let cache = TempDir::new().unwrap();
         let outer = TempDir::new().unwrap();
         let loose = "too-many-arguments-threshold = 99\n";
         fs::write(outer.path().join("clippy.toml"), loose).unwrap();
         let root = outer.path().join("repo");
         fs::create_dir_all(root.join(".git")).unwrap();
-        let conf = materialize(&cfg, &root, &[]).unwrap();
+        let conf = materialize_in(cache.path(), &cfg, &root, &[]).unwrap();
         let body = fs::read_to_string(conf.dir.join("clippy.toml")).unwrap();
         assert!(!body.contains(loose), "{body}");
     }
@@ -771,11 +779,14 @@ mod tests {
     #[test]
     fn a_changed_cached_clippy_toml_is_rewritten() {
         let cfg = config_with("[clippy]\nmsrv = \"1.43.1\"\n");
-        let dir = materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap().dir;
+        let cache = TempDir::new().unwrap();
+        let dir = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[])
+            .unwrap()
+            .dir;
         let path = dir.join("clippy.toml");
         let rendered = fs::read_to_string(&path).unwrap();
         fs::write(&path, "too-many-lines-threshold = 1\n").unwrap();
-        materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap();
+        materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
     }
 
@@ -819,6 +830,24 @@ mod tests {
         let other = config_with("[clippy]\nmsrv = \"1.43.4\"\n");
         materialize_in(cache.path(), &other, other.dir().unwrap(), &[]).unwrap();
         assert!(running.dir.join("clippy.toml").is_file());
+    }
+
+    // The purge spares the config of its own run.
+    // Clippy stays incremental only while its mtime holds.
+    #[test]
+    fn a_purge_keeps_the_clippy_toml_of_its_own_run() {
+        let cache = TempDir::new().unwrap();
+        let cfg = config_with("[clippy]\nmsrv = \"1.43.5\"\n");
+        let dir = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[])
+            .unwrap()
+            .dir;
+        let toml = dir.join("clippy.toml");
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let file = fs::File::options().write(true).open(&toml).unwrap();
+        file.set_modified(old).unwrap();
+        set_month_old(&dir);
+        materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]).unwrap();
+        assert_eq!(fs::metadata(&toml).unwrap().modified().unwrap(), old);
     }
 
     // A cache another run holds is a gap.

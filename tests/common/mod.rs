@@ -47,10 +47,15 @@ pub fn write_ts_file(name: &str, content: &str) -> (TempDir, PathBuf) {
 }
 
 /// A `comply` command whose `$HOME` is the target dir.
+/// Its cache lies there too.
 /// Its telemetry lands there, not in `~/.comply`.
-/// E2E fixtures must never pollute real stats.
+/// E2E fixtures must never pollute real stats or caches.
 pub fn comply() -> assert_cmd::Command {
     let mut command = assert_cmd::Command::cargo_bin("comply").expect("comply binary");
     command.env("HOME", env!("CARGO_TARGET_TMPDIR"));
+    command.env(
+        "XDG_CACHE_HOME",
+        concat!(env!("CARGO_TARGET_TMPDIR"), "/cache"),
+    );
     command
 }
