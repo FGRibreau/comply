@@ -116,7 +116,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn run_in_project(dir: &std::path::Path, file_rel: &str, source: &str) -> Vec<Diagnostic> {
-        let file_path = dir.join(file_rel);
+        // One path spelling for the project and the file.
+        let file_path = fs::canonicalize(dir).unwrap().join(file_rel);
         fs::create_dir_all(file_path.parent().unwrap()).unwrap();
         fs::write(&file_path, source).unwrap();
         let lang = Language::from_path(&file_path).unwrap();
@@ -127,12 +128,11 @@ mod tests {
         let refs = vec![&source_file];
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);
-        let canon = fs::canonicalize(&file_path).unwrap();
 
         let allocator = Allocator::default();
         let parse_ret = OxcParser::new(&allocator, source, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
-        let ctx = CheckCtx::for_test_with_project(&canon, source, &project);
+        let ctx = CheckCtx::for_test_with_project(&file_path, source, &project);
 
         let kinds = Check.interested_kinds();
         let mut diagnostics = Vec::new();
@@ -185,6 +185,12 @@ mod tests {
     #[test]
     fn skips_when_vite_config_references_react_compiler() {
         let dir = TempDir::new().unwrap();
+        // A real project has a manifest. It bounds the config walk.
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies":{"react":"^19.0.0"}}"#,
+        )
+        .unwrap();
         fs::write(
             dir.path().join("vite.config.ts"),
             "import react from '@vitejs/plugin-react';\nexport default { plugins: [react({ babel: { plugins: ['babel-plugin-react-compiler'] } })] };",
@@ -204,6 +210,12 @@ mod tests {
     #[test]
     fn skips_when_next_config_references_react_compiler() {
         let dir = TempDir::new().unwrap();
+        // A real project has a manifest. It bounds the config walk.
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies":{"react":"^19.0.0"}}"#,
+        )
+        .unwrap();
         fs::write(
             dir.path().join("next.config.js"),
             "module.exports = { experimental: { reactCompiler: true }, babel: { plugins: ['babel-plugin-react-compiler'] } };",
