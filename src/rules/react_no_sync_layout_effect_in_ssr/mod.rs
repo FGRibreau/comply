@@ -56,7 +56,7 @@ mod tests {
 
     fn applies(path: &str) -> bool {
         let project = default_static_project_ctx();
-        let file = FileCtx::build(Path::new(path), "", Language::Tsx, project);
+        let file = FileCtx::build(Path::new(path), "", project);
         META.applies_to_file(&file)
     }
 

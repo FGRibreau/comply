@@ -97,7 +97,7 @@ mod tests {
         }
         fs::write(path, source).unwrap();
         let project = ProjectCtx::empty();
-        let file = FileCtx::build(path, source, Language::Tsx, &project);
+        let file = FileCtx::build(path, source, &project);
         run_oxc_check(&Check, source, path, &project, &file)
     }
 

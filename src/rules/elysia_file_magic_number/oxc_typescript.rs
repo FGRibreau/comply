@@ -190,7 +190,6 @@ mod tests {
         let normal_file = FileCtx::build(
             Path::new("src/shared/schemas/import-batches.ts"),
             src,
-            Language::TypeScript,
             &project,
         );
         assert!(super::super::META.applies_to_file(&normal_file));

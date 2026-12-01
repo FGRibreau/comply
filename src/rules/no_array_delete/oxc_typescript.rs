@@ -222,13 +222,7 @@ export function arrayParam(arr: string[], i: number): void {
   delete arr[i];
 }
 "#;
-        let diagnostics = crate::engine::lint_in_memory(
-            std::path::Path::new("a.ts"),
-            crate::files::Language::TypeScript,
-            source,
-            crate::config::default_static_config(),
-            None,
-        );
+        let diagnostics = crate::engine::lint_in_memory_with_dispatch(std::path::Path::new("a.ts"), crate::files::Language::TypeScript, source, crate::config::default_static_config(), &crate::engine::build_dispatch_for_lsp(crate::files::Language::TypeScript, crate::config::default_static_config()), None);
         // Only the two delete rules are under test: `cache[0]` also draws
         // `boundary-condition`, which reads the index for a different reason.
         let on_line = |line: usize| {

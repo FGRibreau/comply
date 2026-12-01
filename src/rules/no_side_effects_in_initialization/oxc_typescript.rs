@@ -5801,7 +5801,7 @@ export {};
             mergeConfig({}, {});\n";
         let path = std::path::Path::new("packages/vite/src/node/__tests_dts__/config.ts");
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(path, src, Language::TypeScript, project);
+        let file = FileCtx::build(path, src, project);
         let diags = crate::rules::test_helpers::run_rule_with_ctx(&Check, src, path, project, &file);
         assert!(
             diags.is_empty(),
@@ -5823,7 +5823,7 @@ export {};
             mergeConfig({}, {});\n";
         let path = std::path::Path::new("packages/vite/src/node/plugin.ts");
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(path, src, Language::TypeScript, project);
+        let file = FileCtx::build(path, src, project);
         let diags = crate::rules::test_helpers::run_rule_with_ctx(&Check, src, path, project, &file);
         assert_eq!(
             diags.len(),

@@ -51,7 +51,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             path,
             "TRUNCATE TABLE users;",
-            crate::files::Language::Sql,
             crate::project::default_static_project_ctx(),
         );
         let ctx = CheckCtx::for_test_with_file(path, "TRUNCATE TABLE users;", &file);

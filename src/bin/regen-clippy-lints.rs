@@ -192,7 +192,6 @@ const ALL_LINTS_PROLOGUE: &str = "\
 
 /// Default level a clippy lint fires at when no `-W` / `-A` / `-D` flag
 /// modifies it. Mirrors clippy's `Allow` / `Warn` / `Deny` / `Forbid`.
-#[allow(dead_code)] // Forbid currently unused; keep the variant for future-proofing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClippyDefaultLevel {
     Allow,
@@ -221,7 +220,6 @@ const ALL_ARGS_PROLOGUE: &str = "\
 //! list-shaped values (`disallowed_names`, etc.) use the comply key
 //! `values`. The `kind` field tells the writer which TOML shape to emit.
 
-#[allow(dead_code)] // String is unused today; keep it for future schemas.
 #[derive(Debug, Clone, Copy)]
 pub enum ArgKind {
     Int,

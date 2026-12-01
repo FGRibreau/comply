@@ -290,7 +290,7 @@ export interface components {
 
         let path = dir.path().join(rel);
         let language = Language::from_path(&path).unwrap_or(Language::TypeScript);
-        let file = FileCtx::build(&path, source, language, &project);
+        let file = FileCtx::build(&path, source, &project);
         if !super::super::META.applies_to_file(&file) {
             return Vec::new();
         }

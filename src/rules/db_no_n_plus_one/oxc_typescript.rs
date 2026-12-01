@@ -201,7 +201,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             path,
             s,
-            crate::files::Language::TypeScript,
             project,
         );
         crate::rules::test_helpers::run_rule_with_ctx(&Check, s, path, project, &file)

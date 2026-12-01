@@ -410,7 +410,7 @@ tokio = { version = "1", features = ["full"] }
     fn applies_to(relative_path: &str) -> bool {
         let path = Path::new("/crate").join(relative_path);
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(&path, "", Language::Rust, project);
+        let file = FileCtx::build(&path, "", project);
         super::super::META.applies_to_file(&file)
     }
 

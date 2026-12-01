@@ -782,7 +782,7 @@ export const helper = () => {};
         let project = ProjectCtx::load(&refs, &config);
         let canon = std::fs::canonicalize(&file_path).unwrap();
         let lang = Language::Tsx;
-        let file = crate::rules::file_ctx::FileCtx::build(&canon, source, lang, &project);
+        let file = crate::rules::file_ctx::FileCtx::build(&canon, source, &project);
 
         let allocator = Allocator::default();
         let source_type = crate::oxc_helpers::source_type_for_path(&canon);

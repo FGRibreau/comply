@@ -183,7 +183,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, &entry_source, source_type).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let file_ctx =
-            crate::rules::file_ctx::FileCtx::build(&entry_path, &entry_source, lang, &project);
+            crate::rules::file_ctx::FileCtx::build(&entry_path, &entry_source, &project);
         let ctx = CheckCtx::for_test_full(&entry_path, &entry_source, &project, &file_ctx);
         Check.run_on_semantic(&semantic, &ctx)
     }

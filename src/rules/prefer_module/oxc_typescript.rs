@@ -258,7 +258,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             &src_path,
             source,
-            Language::TypeScript,
             &project,
         );
 

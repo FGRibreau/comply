@@ -300,7 +300,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             &file_path,
             source,
-            Language::TypeScript,
             &project,
         );
         let diags = crate::rules::test_helpers::run_oxc_check(

@@ -1,7 +1,6 @@
 //! for-loop-increment-sign
 
 mod oxc_typescript;
-mod rust;
 
 use crate::diagnostic::Severity;
 use crate::files::Language;

@@ -582,7 +582,7 @@ mod tests {
         let target_path: PathBuf = project.anchor_path().expect("at least one anchorable file");
         let source = fs::read_to_string(&target_path).unwrap();
         let language = Language::from_path(&target_path).unwrap();
-        let file_ctx = FileCtx::build(&target_path, &source, language, &project);
+        let file_ctx = FileCtx::build(&target_path, &source, &project);
         let ctx = CheckCtx {
             path: &target_path,
             path_arc: Arc::from(target_path.as_path()),
@@ -627,7 +627,7 @@ mod tests {
         for path in &ts_paths {
             let source = fs::read_to_string(path).unwrap();
             let language = Language::from_path(path).unwrap();
-            let file_ctx = FileCtx::build(path, &source, language, &project);
+            let file_ctx = FileCtx::build(path, &source, &project);
             let ctx = CheckCtx {
                 path,
                 path_arc: Arc::from(path.as_path()),
@@ -888,7 +888,7 @@ mod tests {
 
         let target_path: PathBuf = project.anchor_path().expect("at least one anchorable file");
         let source = fs::read_to_string(&target_path).unwrap();
-        let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
+        let file_ctx = FileCtx::build(&target_path, &source, &project);
         let ctx = CheckCtx {
             path: &target_path,
             path_arc: Arc::from(target_path.as_path()),

@@ -9,7 +9,7 @@
 //! 4. If any TreeSitter backend is applicable, parse with the right grammar
 //!    once (LANGUAGE_TYPESCRIPT for .ts/.js, LANGUAGE_TSX for .tsx/.jsx).
 //! 5. Dispatch per backend variant: TreeSitter/Text run in-process;
-//!    Oxlint/Clippy/Tsc contribute their rule-id to external tools and
+//!    Oxlint/Clippy contribute their rule-id to external tools and
 //!    their diagnostics are remapped post-hoc.
 
 mod oxc_walk;
@@ -194,21 +194,8 @@ impl WorkerState {
 }
 
 /// Apply every registered rule to the given files.
-///
-/// `config` is the resolved per-project configuration. We use it to:
-///   - skip rules that are globally `disabled = true`
-///   - skip rules that match a per-glob `[overrides."..."]` block
-///   - thread thresholds through to rules via `CheckCtx`
-///   - rewrite each diagnostic's severity if the user set one
-#[must_use = "diagnostics from custom rules must be reported"]
-#[allow(dead_code)] // Tests use simple entry point.
-pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnostic>> {
-    let project = Arc::new(ProjectCtx::load(files, config));
-    lint_files_with_project(files, config, &project, None)
-}
-
-/// Same as `lint_files` but with a pre-built `ProjectCtx` so the import
-/// index covers all languages, not just the slice being linted.
+/// `project` is pre-built, so the import index covers every language.
+/// `config` disables rules, applies overrides, sets thresholds and severities.
 #[must_use = "diagnostics from custom rules must be reported"]
 pub fn lint_files_with_project(
     files: &[&SourceFile],
@@ -271,48 +258,6 @@ pub fn lint_files_with_project(
     dedup_mutation_family(&mut diagnostics);
 
     Ok(diagnostics)
-}
-
-/// Lint in-memory text against every registered rule for `language`.
-///
-/// Used by the LSP server, where the editor sends us the current
-/// document text on every keystroke and we don't want to read from
-/// disk (the disk version is stale relative to the editor's buffer).
-/// Same dispatch logic as `lint_one_file`, minus the disk read.
-///
-/// Oxlint/Clippy/Tsc backends don't produce diagnostics in-process, so the
-/// LSP path inherits "tree-sitter and text rules only" for free, which is
-/// exactly what we want for per-keystroke editor feedback.
-#[must_use = "diagnostics from in-memory lint must be reported"]
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn lint_in_memory(
-    path: &std::path::Path,
-    language: Language,
-    source: &str,
-    config: &Config,
-    project: Option<&ProjectCtx>,
-) -> Vec<Diagnostic> {
-    // LSP callers that haven't built a ProjectCtx yet get the empty default:
-    // `nearest_*` still walks disk, only eager root fields are absent.
-    let empty;
-    let project = match project {
-        Some(p) => p,
-        None => {
-            empty = ProjectCtx::empty();
-            &empty
-        }
-    };
-    let rule_defs = rules::all_rule_defs();
-    let ld = LangDispatch::build(&rule_defs, language, project, config);
-    if ld.applicable.is_empty() {
-        return Vec::new();
-    }
-    let file = SourceFile {
-        path: path.to_path_buf(),
-        language,
-    };
-    let mut worker = WorkerState::new();
-    dispatch_with_lang(&file, source, &ld, &mut worker, config, project)
 }
 
 /// Lint in-memory text using a pre-built `LangDispatch`.
@@ -403,7 +348,7 @@ fn dispatch_with_lang(
         return Vec::new();
     }
 
-    let file_ctx = FileCtx::build(path, source, file.language, project);
+    let file_ctx = FileCtx::build(path, source, project);
     if file_ctx.is_generated
         || file_ctx.is_minified
         || file_ctx.path_segments.is_vendored
@@ -464,7 +409,6 @@ fn dispatch_with_lang(
             }
             Backend::Oxlint { .. }
             | Backend::Clippy { .. }
-            | Backend::Tsc { .. }
             | Backend::Tsgolint { .. }
             | Backend::TypeAware => Vec::new(),
             Backend::TreeSitter(_) | Backend::Oxc(_) => continue,
@@ -639,7 +583,9 @@ mod tests {
 
     use crate::config::default_static_config;
     use crate::diagnostic::{Diagnostic, Severity};
-    use crate::engine::{dedup_mutation_family, lint_in_memory};
+    use crate::engine::{
+        build_dispatch_for_lsp, dedup_mutation_family, lint_in_memory_with_dispatch,
+    };
     use crate::files::Language;
     use crate::project::ProjectCtx;
 
@@ -759,11 +705,12 @@ export function Fixture() {
   return <button className="z-[9999]" onClick={() => {}}>click</button>;
 }
 "#;
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("test/use-swr-key.test.tsx"),
             Language::Tsx,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::Tsx, default_static_config()),
             None,
         );
         let skipped_rule_ids = [
@@ -790,11 +737,12 @@ export function Fixture() {
         // or bundled. Every rule must skip them; here ts-no-unused-vars and
         // ts-no-empty-function both fire on the same content in a normal file.
         let source = "const unused = 1;\nfunction empty() {}\n";
-        let fixture = lint_in_memory(
+        let fixture = lint_in_memory_with_dispatch(
             Path::new("crates/rome_js_analyze/tests/specs/a11y/noAccessKey/invalid.jsx"),
             Language::JavaScript,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::JavaScript, default_static_config()),
             None,
         );
         assert!(
@@ -804,11 +752,12 @@ export function Fixture() {
 
         // Negative space: the SAME content in a normal source file is still
         // flagged — the exemption is scoped to the tests/specs/ fixture path.
-        let normal = lint_in_memory(
+        let normal = lint_in_memory_with_dispatch(
             Path::new("src/feature.js"),
             Language::JavaScript,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::JavaScript, default_static_config()),
             None,
         );
         assert!(
@@ -820,11 +769,12 @@ export function Fixture() {
 
         // Negative space: a `src/valid.ts` (no tests/specs/ ancestor) with an
         // unused var must still be checked — the stem alone must not exempt.
-        let plain_valid = lint_in_memory(
+        let plain_valid = lint_in_memory_with_dispatch(
             Path::new("src/valid.js"),
             Language::JavaScript,
             "const unused = 1;\n",
             default_static_config(),
+            &build_dispatch_for_lsp(Language::JavaScript, default_static_config()),
             None,
         );
         assert!(
@@ -840,11 +790,12 @@ export function Fixture() {
         // wrapper. Every rule must skip it; here `no-magic-numbers` would
         // otherwise fire dozens of times on a generated bundle.
         let bundle = "(function webpackUniversalModuleDefinition(root, factory) {\n  if (typeof exports === \"object\" && typeof module === \"object\")\n    module.exports = factory();\n  else if (typeof define === \"function\" && define.amd) define([], factory);\n  else root[\"cheetahCapture\"] = factory();\n})(self, function () {\n  return { a: 42, b: 1337, c: 255, run() { return 42 + 1337 + 255; } };\n});\n";
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("public/wasm/index.js"),
             Language::JavaScript,
             bundle,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::JavaScript, default_static_config()),
             None,
         );
         assert!(
@@ -855,11 +806,12 @@ export function Fixture() {
         // Negative space: a hand-authored static asset in the SAME `public/` dir
         // with magic numbers is still linted — the exemption is content-scoped to
         // the bundle wrapper, not the `public/` path.
-        let hand = lint_in_memory(
+        let hand = lint_in_memory_with_dispatch(
             Path::new("public/config.js"),
             Language::JavaScript,
             "export function score() { return 42 + 1337 + 255; }\n",
             default_static_config(),
+            &build_dispatch_for_lsp(Language::JavaScript, default_static_config()),
             None,
         );
         assert!(
@@ -874,11 +826,12 @@ export function Fixture() {
     let s = std::fs::read_to_string("x")?;
     Ok(s)
 }"#;
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("examples/jwt/src/main.rs"),
             Language::Rust,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::Rust, default_static_config()),
             None,
         );
 
@@ -896,11 +849,12 @@ export function Fixture() {
 fn handler() {
     panic!("bench setup failed");
 }"#;
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("benches/benches.rs"),
             Language::Rust,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::Rust, default_static_config()),
             None,
         );
 
@@ -1074,11 +1028,17 @@ key = "válue é 💡"
         ];
 
         for (language, path, source) in cases {
-            let _ = lint_in_memory(
+            let _ = lint_in_memory_with_dispatch(
                 Path::new(path),
                 *language,
                 source,
                 default_static_config(),
+                &crate::engine::LangDispatch::build(
+                    &crate::rules::all_rule_defs(),
+                    *language,
+                    &project,
+                    default_static_config(),
+                ),
                 Some(&project),
             );
         }
@@ -1095,11 +1055,12 @@ key = "válue é 💡"
         // source now has 10 001 lines (1 header + 9 999 values + 1 closing)
 
         let project = ProjectCtx::empty();
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("src/generated.ts"),
             Language::TypeScript,
             &source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::TypeScript, default_static_config()),
             Some(&project),
         );
         assert!(

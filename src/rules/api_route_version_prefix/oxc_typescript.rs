@@ -289,7 +289,7 @@ mod tests {
         let path_ref = std::path::Path::new(path);
         let lang = Language::from_path(path_ref).unwrap_or(Language::TypeScript);
         let project = crate::project::default_static_project_ctx();
-        let file = crate::rules::file_ctx::FileCtx::build(path_ref, source, lang, project);
+        let file = crate::rules::file_ctx::FileCtx::build(path_ref, source, project);
         crate::rules::test_helpers::run_rule_with_ctx(&Check, source, path_ref, project, &file)
     }
 

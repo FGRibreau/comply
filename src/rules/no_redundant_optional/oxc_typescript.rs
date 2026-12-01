@@ -273,7 +273,7 @@ mod tests {
         std::fs::write(&file_path, source).unwrap();
 
         let project = ProjectCtx::empty();
-        let file = FileCtx::build(&file_path, source, Language::TypeScript, &project);
+        let file = FileCtx::build(&file_path, source, &project);
         crate::rules::test_helpers::run_rule_with_ctx(&Check, source, &file_path, &project, &file)
     }
 

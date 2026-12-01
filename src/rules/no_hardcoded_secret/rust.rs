@@ -136,13 +136,7 @@ mod tests {
     /// before calling the rule — `run_on` calls the check directly and cannot
     /// see that gate.
     fn engine_findings(source: &str) -> usize {
-        crate::engine::lint_in_memory(
-            std::path::Path::new("src/db.rs"),
-            crate::files::Language::Rust,
-            source,
-            crate::config::default_static_config(),
-            None,
-        )
+        crate::engine::lint_in_memory_with_dispatch(std::path::Path::new("src/db.rs"), crate::files::Language::Rust, source, crate::config::default_static_config(), &crate::engine::build_dispatch_for_lsp(crate::files::Language::Rust, crate::config::default_static_config()), None)
         .iter()
         .filter(|d| d.rule_id.as_ref() == "no-hardcoded-secret")
         .count()

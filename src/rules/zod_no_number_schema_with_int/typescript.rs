@@ -89,7 +89,7 @@ mod tests {
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);
         let file =
-            crate::rules::file_ctx::FileCtx::build(&src_path, source, Language::TypeScript, &project);
+            crate::rules::file_ctx::FileCtx::build(&src_path, source, &project);
 
         crate::rules::test_helpers::run_rule_with_ctx(&Check, source, &src_path, &project, &file)
     }

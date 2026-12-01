@@ -241,8 +241,8 @@ mod oxc_tests {
         // Regression for rbaumier/comply#8356: the immutable `omit` draws none,
         // and the control draws exactly one, from `no-delete` alone. A
         // rule-scoped test cannot see a second rule growing a `delete` arm.
-        // `lint_in_memory` runs no `dedup_mutation_family` pass, so this asserts
-        // one step before the CLI collapses anything.
+        // The LSP path runs no `dedup_mutation_family` pass.
+        // So this asserts one step before the CLI collapses anything.
         let source = r#"
 export function omitA(o: Record<string, unknown>, k: string): Record<string, unknown> {
   const copy = { ...o };
@@ -254,13 +254,7 @@ export function wipe(o: Record<string, unknown>, k: string): void {
   delete o[k];
 }
 "#;
-        let diagnostics = crate::engine::lint_in_memory(
-            std::path::Path::new("omit.ts"),
-            crate::files::Language::TypeScript,
-            source,
-            crate::config::default_static_config(),
-            None,
-        );
+        let diagnostics = crate::engine::lint_in_memory_with_dispatch(std::path::Path::new("omit.ts"), crate::files::Language::TypeScript, source, crate::config::default_static_config(), &crate::engine::build_dispatch_for_lsp(crate::files::Language::TypeScript, crate::config::default_static_config()), None);
         let on_line = |line: usize| {
             let mut ids: Vec<&str> = diagnostics
                 .iter()

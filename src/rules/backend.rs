@@ -11,12 +11,10 @@
 //!   diagnostic's rule-id + message back to our RuleMeta. From the user's
 //!   perspective the rule belongs to comply.
 //! - **Clippy** (v2): delegation to a clippy lint, same remap pattern.
-//! - **Tsc** (v1.2): shell out to `tsc --noEmit`, filter diagnostics by error
-//!   code. Used for type-aware rules.
 //!
 //! The engine picks the backend for `(rule, language)` and invokes it once
 //! per file. TreeSitter and Text backends produce diagnostics directly;
-//! Oxlint/Clippy/Tsc backends don't produce anything at check-time — instead
+//! Oxlint/Clippy backends don't produce anything at check-time — instead
 //! they contribute their rule-id to the generated config for the external
 //! tool, and their diagnostics are remapped post-hoc.
 
@@ -115,7 +113,6 @@ impl<'a> CheckCtx<'a> {
     /// test needs to exercise framework-aware code paths (RSC detection,
     /// framework-scoped rules).
     #[cfg(test)]
-    #[allow(dead_code)] // Chantier #2+ rules adopt this as they migrate.
     pub fn for_test_with_project(path: &'a Path, source: &'a str, project: &'a ProjectCtx) -> Self {
         let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
         Self {
@@ -296,7 +293,6 @@ pub trait TextCheck: Send + Sync {
 /// the trait surface. The manual impl labels the variant and elides the
 /// inner check, which is enough for diagnostics + assert messages.
 #[non_exhaustive]
-#[allow(dead_code)] // Oxlint/Clippy/Tsc variants land in later steps.
 pub enum Backend {
     /// In-process tree-sitter AST walk.
     TreeSitter(Box<dyn AstCheck>),
@@ -310,8 +306,6 @@ pub enum Backend {
     },
     /// (v2) Delegate to a clippy lint — same remap pattern as Oxlint.
     Clippy { lint: &'static str },
-    /// (v1.2) Shell out to `tsc --noEmit` and filter by diagnostic code.
-    Tsc { codes: &'static [u32] },
     /// Delegate to a tsgolint rule (type-aware linting via typescript-go).
     /// Runs only while the rule is enabled for the project.
     Tsgolint {
@@ -334,7 +328,6 @@ impl std::fmt::Debug for Backend {
             Self::Text(_) => f.write_str("Backend::Text(<dyn TextCheck>)"),
             Self::Oxlint { rule, .. } => write!(f, "Backend::Oxlint {{ rule: {rule:?} }}"),
             Self::Clippy { lint } => write!(f, "Backend::Clippy {{ lint: {lint:?} }}"),
-            Self::Tsc { codes } => write!(f, "Backend::Tsc {{ codes: {codes:?} }}"),
             Self::Tsgolint { rule, .. } => write!(f, "Backend::Tsgolint {{ rule: {rule:?} }}"),
             Self::TypeAware => f.write_str("Backend::TypeAware"),
             Self::Oxc(_) => f.write_str("Backend::Oxc(<dyn OxcCheck>)"),

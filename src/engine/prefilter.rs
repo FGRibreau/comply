@@ -71,7 +71,7 @@ mod tests {
 #[cfg(test)]
 mod prefilter_is_file_scoped_tests {
     use crate::config::default_static_config;
-    use crate::engine::lint_in_memory;
+    use crate::engine::{build_dispatch_for_lsp, lint_in_memory_with_dispatch};
     use crate::files::Language;
     use std::path::Path;
 
@@ -99,11 +99,12 @@ jobs:
           path: ~/.cargo
           key: cargo-static
 ";
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new(".github/workflows/ci.yml"),
             Language::Yaml,
             workflow,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::Yaml, default_static_config()),
             None,
         );
         assert!(
@@ -118,7 +119,7 @@ jobs:
 #[cfg(test)]
 mod lint_in_memory_prefilter_tests {
     use crate::config::default_static_config;
-    use crate::engine::lint_in_memory;
+    use crate::engine::{build_dispatch_for_lsp, lint_in_memory_with_dispatch};
     use crate::files::Language;
     use std::path::Path;
 
@@ -128,11 +129,12 @@ mod lint_in_memory_prefilter_tests {
     #[test]
     fn lint_in_memory_skips_rule_when_prefilter_literal_absent() {
         let source = "const x = 1;\nconst y = x + 2;\n";
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("scratch.ts"),
             Language::TypeScript,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::TypeScript, default_static_config()),
             None,
         );
         assert!(
@@ -142,16 +144,17 @@ mod lint_in_memory_prefilter_tests {
     }
 
     /// Sanity check: when the literal IS present and the call is real,
-    /// the rule still fires through `lint_in_memory`. Guards against the
-    /// prefilter accidentally short-circuiting valid hits.
+    /// the rule still fires through the LSP path.
+    /// This guards against the prefilter short-circuiting valid hits.
     #[test]
     fn lint_in_memory_runs_rule_when_prefilter_literal_present() {
         let source = "const r = eval(\"1 + 2\");\n";
-        let diagnostics = lint_in_memory(
+        let diagnostics = lint_in_memory_with_dispatch(
             Path::new("scratch.ts"),
             Language::TypeScript,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::TypeScript, default_static_config()),
             None,
         );
         assert!(
@@ -161,11 +164,12 @@ mod lint_in_memory_prefilter_tests {
     }
 
     fn fires_no_type_assertion(path: &str, source: &str) -> bool {
-        lint_in_memory(
+        lint_in_memory_with_dispatch(
             Path::new(path),
             Language::TypeScript,
             source,
             default_static_config(),
+            &build_dispatch_for_lsp(Language::TypeScript, default_static_config()),
             None,
         )
         .iter()

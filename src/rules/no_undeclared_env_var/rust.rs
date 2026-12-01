@@ -181,7 +181,6 @@ mod tests {
             let file = FileCtx::build(
                 std::path::Path::new(path),
                 "",
-                Language::Rust,
                 crate::project::default_static_project_ctx(),
             );
             super::super::META.applies_to_file(&file)

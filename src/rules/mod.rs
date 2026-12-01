@@ -10,7 +10,6 @@
 //! - `Text` — plain-text / regex / filesystem check (line count, TODO scan) // comply-ignore: todo-needs-issue-link — mention, not marker.
 //! - `Oxlint` — delegation to an oxlint rule, with rule-id + message remap
 //! - `Clippy` — (v2) delegation to a clippy lint
-//! - `Tsc` — (v1.2) shell out to `tsc --noEmit`
 //!
 //! See TODO.md "Architecture" for the full rationale. // comply-ignore: todo-needs-issue-link — file reference, not marker.
 

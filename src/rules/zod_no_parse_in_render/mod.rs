@@ -44,7 +44,7 @@ mod tests {
 function Page() { return <div /> }"#;
         let project = default_static_project_ctx();
         let test_file =
-            FileCtx::build(Path::new("products-columns.test.tsx"), src, Language::Tsx, project);
+            FileCtx::build(Path::new("products-columns.test.tsx"), src, project);
         assert!(!META.applies_to_file(&test_file));
     }
 }

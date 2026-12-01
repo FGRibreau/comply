@@ -165,7 +165,7 @@ mod tests {
     /// path (the type-test exemption keys off it).
     fn run_at(src: &str, path: &str) -> Vec<Diagnostic> {
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(Path::new(path), src, Language::Tsx, project);
+        let file = FileCtx::build(Path::new(path), src, project);
         crate::rules::test_helpers::run_rule_with_ctx(&Check, src, path, project, &file)
     }
 

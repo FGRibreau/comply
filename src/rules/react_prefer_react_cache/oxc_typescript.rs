@@ -298,7 +298,7 @@ mod tests {
         let project = ProjectCtx::load(&[&source_file], &Config::default());
         let canon = fs::canonicalize(&file_path).unwrap();
         let canon_path = canon.as_path();
-        let file_ctx = FileCtx::build(canon_path, source, Language::Tsx, &project);
+        let file_ctx = FileCtx::build(canon_path, source, &project);
 
         let allocator = Allocator::default();
         let parse_ret = OxcParser::new(&allocator, source, SourceType::tsx()).parse();

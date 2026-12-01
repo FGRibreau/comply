@@ -538,13 +538,7 @@ mod tests {
     /// before calling the rule. Every other test here calls `check` directly
     /// and therefore cannot see that gate at all.
     fn engine_findings_at(path: &str, source: &str) -> usize {
-        crate::engine::lint_in_memory(
-            Path::new(path),
-            crate::files::Language::TypeScript,
-            source,
-            crate::config::default_static_config(),
-            None,
-        )
+        crate::engine::lint_in_memory_with_dispatch(Path::new(path), crate::files::Language::TypeScript, source, crate::config::default_static_config(), &crate::engine::build_dispatch_for_lsp(crate::files::Language::TypeScript, crate::config::default_static_config()), None)
         .iter()
         .filter(|d| d.rule_id.as_ref() == "no-hardcoded-secret")
         .count()

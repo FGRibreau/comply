@@ -7,9 +7,8 @@
 //!
 //! A single scan per file produces a `Vec<JsDocBlock>`. Each block
 //! exposes:
-//! - its 1-based start line in the source file,
 //! - the parsed cleaned lines (without the leading `*`),
-//! - the raw block text (for rules that need byte offsets).
+//! - the 1-based source line of each cleaned line.
 //!
 //! Callers usually iterate `block.tags()` which yields logical
 //! `@tag` entries. Multi-line tag bodies (e.g. a `@param` whose
@@ -67,15 +66,7 @@ pub fn canonical_tag(name: &str) -> &str {
 
 /// A single `/** ... */` block extracted from a source file.
 #[derive(Debug)]
-pub struct JsDocBlock<'a> {
-    /// 1-based line number where the `/**` opener sits. Kept for
-    /// rules that want to report a block-level diagnostic without
-    /// anchoring on a specific tag line.
-    #[allow(dead_code)]
-    pub start_line: usize,
-    /// Raw block text including `/**` and `*/`.
-    #[allow(dead_code)]
-    pub raw: &'a str,
+pub struct JsDocBlock {
     /// Cleaned body lines, with the leading `*` stripped. One entry
     /// per physical line between `/**` and `*/` (inclusive of the
     /// first-line content after `/**` if any).
@@ -97,7 +88,7 @@ pub struct JsDocTag {
     pub line: usize,
 }
 
-impl<'a> JsDocBlock<'a> {
+impl JsDocBlock {
     /// Return the logical tag entries in the block. Continuation lines
     /// (lines that don't start with `@`) are merged into the previous
     /// tag's body.
@@ -123,23 +114,6 @@ impl<'a> JsDocBlock<'a> {
             }
         }
         out
-    }
-
-    /// Return the block description (non-tag prose) as a single
-    /// space-joined string. Empty if the block only contains tags.
-    #[allow(dead_code)]
-    pub fn description(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        for line in &self.clean_lines {
-            let trimmed = line.trim();
-            if trimmed.starts_with('@') {
-                break;
-            }
-            if !trimmed.is_empty() {
-                parts.push(trimmed);
-            }
-        }
-        parts.join(" ")
     }
 }
 
@@ -358,8 +332,8 @@ fn strip_leading_star(line: &str) -> &str {
 /// Single-line blocks (`/** foo */`) are supported. Multi-line blocks
 /// are captured line-by-line; each line's `*` prefix is stripped and
 /// trailing `*/` is removed.
-pub fn scan_blocks(source: &str) -> Vec<JsDocBlock<'_>> {
-    let mut out: Vec<JsDocBlock<'_>> = Vec::new();
+pub fn scan_blocks(source: &str) -> Vec<JsDocBlock> {
+    let mut out: Vec<JsDocBlock> = Vec::new();
     let bytes = source.as_bytes();
     let mut i = 0usize;
     // Line of the byte at `i`, tracked incrementally so the whole scan is O(n)
@@ -395,7 +369,7 @@ pub fn scan_blocks(source: &str) -> Vec<JsDocBlock<'_>> {
     out
 }
 
-fn build_block(raw: &str, start_line: usize) -> JsDocBlock<'_> {
+fn build_block(raw: &str, start_line: usize) -> JsDocBlock {
     // Remove leading "/**" and trailing "*/" before splitting on lines.
     let inner = raw
         .strip_prefix("/**")
@@ -416,8 +390,6 @@ fn build_block(raw: &str, start_line: usize) -> JsDocBlock<'_> {
     }
 
     JsDocBlock {
-        start_line,
-        raw,
         clean_lines,
         clean_line_numbers,
     }
@@ -523,14 +495,8 @@ mod tests {
     fn tracks_starting_line() {
         let src = "line1\nline2\n/**\n * foo\n */\n";
         let blocks = scan_blocks(src);
-        assert_eq!(blocks[0].start_line, 3);
-    }
-
-    #[test]
-    fn description_stops_at_first_tag() {
-        let src = "/**\n * one.\n * two.\n * @tag body\n */\n";
-        let blocks = scan_blocks(src);
-        assert_eq!(blocks[0].description(), "one. two.");
+        // The opener's line is the first cleaned line's.
+        assert_eq!(blocks[0].clean_line_numbers[0], 3);
     }
 
     #[test]

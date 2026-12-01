@@ -150,7 +150,7 @@ mod tests {
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);
         let canon = fs::canonicalize(&file_path).unwrap();
-        let file_ctx = FileCtx::build(&canon, source, lang, &project);
+        let file_ctx = FileCtx::build(&canon, source, &project);
         if !super::super::META.applies_to_file(&file_ctx) {
             return vec![];
         }

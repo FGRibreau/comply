@@ -182,7 +182,7 @@ export default function Page() {
         let target = dir.path().join(target_rel);
         let source = std::fs::read_to_string(&target).unwrap();
         let language = Language::from_path(&target).unwrap();
-        let file_ctx = FileCtx::build(&target, &source, language, &project);
+        let file_ctx = FileCtx::build(&target, &source, &project);
         crate::rules::test_helpers::run_ast_check(&Check, &source, &target, &project, &file_ctx)
     }
 

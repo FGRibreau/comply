@@ -741,7 +741,7 @@ mod fixture_dir_tests {
         let language = Language::from_path(&canon).unwrap();
         let source_file = SourceFile { path: canon.clone(), language };
         let project = ProjectCtx::load(&[&source_file], &Config::default());
-        let file = FileCtx::build(&canon, source, language, &project);
+        let file = FileCtx::build(&canon, source, &project);
         if !super::super::META.applies_to_file(&file) {
             return vec![];
         }

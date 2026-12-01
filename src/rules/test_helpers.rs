@@ -296,9 +296,8 @@ pub fn run_rule_in_indexed_files(check: &dyn RunRule, files: &[(&str, &str)]) ->
 #[must_use]
 pub fn run_rule_gated(check: &dyn RunRule, src: &str, path: impl AsRef<Path>) -> Vec<Diagnostic> {
     let path = path.as_ref();
-    let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
     let project = crate::project::default_static_project_ctx();
-    let file = FileCtx::build(path, src, lang, project);
+    let file = FileCtx::build(path, src, project);
     if !check.meta().applies_to_file(&file) {
         return vec![];
     }
@@ -307,7 +306,7 @@ pub fn run_rule_gated(check: &dyn RunRule, src: &str, path: impl AsRef<Path>) ->
 
 /// Run a rule looked up by its string ID. Uses default project + file context.
 /// Returns `[]` for backends that don't support in-process dispatch (Oxlint,
-/// Clippy, Tsc, Tsgolint, TypeAware).
+/// Clippy, Tsgolint, TypeAware).
 #[must_use]
 pub fn run_rule_by_id(id: &str, src: &str, path: impl AsRef<Path>) -> Vec<Diagnostic> {
     let path = path.as_ref();
@@ -388,15 +387,9 @@ mod tests {
             .find(|r| r.meta.id == "tailwind-no-arbitrary-z-index")
             .expect("rule should exist");
         // Verify the gate: applies_to_file must be false for __tests__/ paths.
-        let lang = Language::Tsx;
         let project = crate::project::default_static_project_ctx();
-        let test_file = FileCtx::build(
-            std::path::Path::new("__tests__/page.tsx"),
-            src,
-            lang,
-            project,
-        );
-        let normal_file = FileCtx::build(std::path::Path::new("app/page.tsx"), src, lang, project);
+        let test_file = FileCtx::build(std::path::Path::new("__tests__/page.tsx"), src, project);
+        let normal_file = FileCtx::build(std::path::Path::new("app/page.tsx"), src, project);
         assert!(
             rule.meta.applies_to_file(&normal_file),
             "rule must apply on a normal path"

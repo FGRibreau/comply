@@ -618,13 +618,7 @@ impl std::fmt::Debug for ApiKey {
     /// above still passed. This one runs the real dispatch.
     #[test]
     fn fires_through_the_engine_dispatch() {
-        let diagnostics = crate::engine::lint_in_memory(
-            std::path::Path::new("src/creds.rs"),
-            crate::files::Language::Rust,
-            "#[derive(Debug)]\npub struct ApiKey(String);\n",
-            crate::config::default_static_config(),
-            None,
-        );
+        let diagnostics = crate::engine::lint_in_memory_with_dispatch(std::path::Path::new("src/creds.rs"), crate::files::Language::Rust, "#[derive(Debug)]\npub struct ApiKey(String);\n", crate::config::default_static_config(), &crate::engine::build_dispatch_for_lsp(crate::files::Language::Rust, crate::config::default_static_config()), None);
         assert!(
             diagnostics
                 .iter()

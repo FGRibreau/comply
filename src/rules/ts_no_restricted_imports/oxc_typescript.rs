@@ -270,7 +270,7 @@ mod tests {
         let (rel, source) = *files.last().unwrap();
         let path = root.join(rel);
         let lang = Language::from_path(&path).unwrap();
-        let file = FileCtx::build(&path, source, lang, &project);
+        let file = FileCtx::build(&path, source, &project);
         let ctx = CheckCtx {
             path: &path,
             path_arc: Arc::from(path.as_path()),

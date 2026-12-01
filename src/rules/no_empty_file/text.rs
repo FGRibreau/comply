@@ -243,7 +243,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             path,
             "",
-            Language::TypeScript,
             crate::project::default_static_project_ctx(),
         );
         assert!(file.path_segments.in_test_dir);
@@ -331,7 +330,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             path,
             "",
-            Language::TypeScript,
             crate::project::default_static_project_ctx(),
         );
         assert!(!file.path_segments.in_test_dir);

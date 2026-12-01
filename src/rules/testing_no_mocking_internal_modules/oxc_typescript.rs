@@ -268,7 +268,7 @@ mod tests {
     fn run(s: &str, path: &str) -> Vec<Diagnostic> {
         let lang = Language::from_path(std::path::Path::new(path)).unwrap_or(Language::TypeScript);
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(std::path::Path::new(path), s, lang, project);
+        let file = FileCtx::build(std::path::Path::new(path), s, project);
         crate::rules::test_helpers::run_rule_with_ctx(&Check, s, path, project, &file)
     }
 
@@ -305,7 +305,7 @@ mod tests {
     fn run_on_disk(test_path: &std::path::Path) -> Vec<Diagnostic> {
         let src = std::fs::read_to_string(test_path).unwrap();
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(test_path, &src, Language::TypeScript, project);
+        let file = FileCtx::build(test_path, &src, project);
         crate::rules::test_helpers::run_oxc_check(&Check, &src, test_path, project, &file)
     }
 

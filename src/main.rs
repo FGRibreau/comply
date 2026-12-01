@@ -110,6 +110,82 @@ mod tests {
         const { assert!(RAYON_WORKER_STACK_SIZE_BYTES >= 32 * 1024 * 1024) };
     }
 
+    /// The only files whose attributes may name `dead_code`.
+    /// `regen-clippy-lints` writes the two clippy tables.
+    const DEAD_CODE_ALLOWED_IN: &[&str] = &[
+        "src/clippy/all_args.rs",
+        "src/clippy/all_lints.rs",
+        // Provisional: branch `chore/locale-index-mort` removes this allow.
+        "src/project/mod.rs",
+    ];
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for path in std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+        {
+            if path.is_dir() {
+                files.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// True when an attribute under `node` names `dead_code`.
+    /// Strings and comments are not attributes, so fixtures pass.
+    fn names_dead_code(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+        if matches!(node.kind(), "attribute_item" | "inner_attribute_item") {
+            return node
+                .utf8_text(source)
+                .is_ok_and(|attribute| attribute.contains("dead_code"));
+        }
+        let mut cursor = node.walk();
+        let mut children = node.children(&mut cursor);
+        children.any(|child| names_dead_code(child, source))
+    }
+
+    #[test]
+    fn only_listed_files_allow_dead_code() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let grammar = crate::parsing::ts_language_for(Language::Rust).unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).unwrap();
+        let mut found = std::collections::BTreeSet::new();
+        for path in rust_files(&root.join("src")) {
+            let source = std::fs::read_to_string(&path).unwrap();
+            // Parsing only the files that mention it keeps this fast.
+            let mentions = source.contains("dead_code");
+            if mentions
+                && names_dead_code(
+                    parser.parse(&source, None).unwrap().root_node(),
+                    source.as_bytes(),
+                )
+            {
+                let relative = path.strip_prefix(root).unwrap();
+                found.insert(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        let listed: std::collections::BTreeSet<String> = DEAD_CODE_ALLOWED_IN
+            .iter()
+            .map(|file| (*file).to_owned())
+            .collect();
+        let unlisted: Vec<_> = found.difference(&listed).collect();
+        assert!(
+            unlisted.is_empty(),
+            "dead code allowed outside the list: {unlisted:?}"
+        );
+        // An entry that allows nothing anymore must leave the list.
+        let stale: Vec<_> = listed.difference(&found).collect();
+        assert!(
+            stale.is_empty(),
+            "stale entries in DEAD_CODE_ALLOWED_IN: {stale:?}"
+        );
+    }
+
     fn write_ts(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
@@ -532,7 +608,6 @@ fn rule_requires_subprocess(id: &str) -> bool {
                         b,
                         Backend::Oxlint { .. }
                             | Backend::Clippy { .. }
-                            | Backend::Tsc { .. }
                             | Backend::Tsgolint { .. }
                             | Backend::TypeAware
                     )

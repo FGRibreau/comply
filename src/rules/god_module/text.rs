@@ -478,7 +478,7 @@ mod tests {
 
         let target_path: PathBuf = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
-        let file_ctx = FileCtx::empty();
+        let file_ctx = FileCtx::default();
         let ctx = CheckCtx {
             path: &target_path,
             path_arc: std::sync::Arc::from(target_path.as_path()),

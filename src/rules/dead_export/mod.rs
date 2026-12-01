@@ -65,7 +65,7 @@ mod tests {
 
         let target_path = dir.path().join(target_rel);
         let source = fs::read_to_string(&target_path).unwrap();
-        let file_ctx = FileCtx::build(&target_path, &source, Language::TypeScript, &project);
+        let file_ctx = FileCtx::build(&target_path, &source, &project);
         let ctx = CheckCtx {
             path: &target_path,
             path_arc: std::sync::Arc::from(target_path.as_path()),

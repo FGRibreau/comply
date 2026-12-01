@@ -1,7 +1,3 @@
-// Infrastructure landing ahead of consumers: chantier #1 ships the
-// ProjectCtx/FileCtx scaffolding, chantiers #2+ migrate rules onto it.
-#![allow(dead_code)]
-
 //! Per-file context built once per file in `dispatch_backends`.
 //!
 //! Operator consequence: rules that want "is this a server component?", "am
@@ -17,9 +13,7 @@
 //! - `classify_rsc` combines directives + framework + path segments.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
-use crate::files::Language;
 use crate::project::{Framework, ProjectCtx};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -104,7 +98,6 @@ pub struct PathSegments {
 
 #[derive(Debug, Clone, Default)]
 pub struct FileCtx {
-    pub language: Option<Language>,
     pub directives: FileDirectives,
     pub rsc_context: RscContext,
     pub path_segments: PathSegments,
@@ -114,10 +107,6 @@ pub struct FileCtx {
 }
 
 impl FileCtx {
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
     /// True when this file is benchmark code (a `benches/` directory or a
     /// `_bench`/`-bench`/`.bench.` file marker). Opt-in: consulted only by rules
     /// that target production application code and must not fire on benchmark
@@ -145,7 +134,7 @@ impl FileCtx {
         self.is_migration
     }
 
-    pub fn build(path: &Path, source: &str, language: Language, project: &ProjectCtx) -> Self {
+    pub fn build(path: &Path, source: &str, project: &ProjectCtx) -> Self {
         let directives = scan_directives(source);
         let mut path_segments = scan_path(path);
         // `scan_path` is pure path manipulation, and a `story/` segment on its
@@ -162,7 +151,6 @@ impl FileCtx {
         let is_minified = scan_minified(path, source);
         let is_migration = path_segments.in_migration_dir || implements_migration_interface(source);
         FileCtx {
-            language: Some(language),
             directives,
             rsc_context,
             path_segments,
@@ -801,21 +789,14 @@ fn classify_rsc(
 
 #[cfg(test)]
 pub(crate) fn default_static_file_ctx() -> &'static FileCtx {
-    static DEFAULT: OnceLock<FileCtx> = OnceLock::new();
-    DEFAULT.get_or_init(FileCtx::empty)
-}
-
-// Keep the `OnceLock` import live outside of cfg(test) without warnings;
-// a future non-test consumer of the static default will drop this.
-#[cfg(not(test))]
-#[allow(dead_code)]
-fn _keep_once_lock_in_scope() -> OnceLock<()> {
-    OnceLock::new()
+    static DEFAULT: std::sync::OnceLock<FileCtx> = std::sync::OnceLock::new();
+    DEFAULT.get_or_init(FileCtx::default)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::Language;
     use std::path::PathBuf;
 
     #[test]
@@ -1217,7 +1198,6 @@ mod tests {
         let in_dir = FileCtx::build(
             Path::new("src/migrations/20240909A-seed.ts"),
             "export async function run() {}",
-            Language::TypeScript,
             &project,
         );
         assert!(in_dir.is_migration_file());
@@ -1225,7 +1205,6 @@ mod tests {
         let typeorm = FileCtx::build(
             Path::new("src/db/Seed.ts"),
             "export class Seed implements MigrationInterface { async up() {} async down() {} }",
-            Language::TypeScript,
             &project,
         );
         assert!(typeorm.is_migration_file());
@@ -1233,23 +1212,16 @@ mod tests {
         let knex = FileCtx::build(
             Path::new("db/0001-init.ts"),
             "export async function up() {}\nexport async function down() {}",
-            Language::TypeScript,
             &project,
         );
         assert!(knex.is_migration_file());
         // A module exporting only `up` (no `down`) is not a migration.
-        let only_up = FileCtx::build(
-            Path::new("src/lib.ts"),
-            "export function up() {}",
-            Language::TypeScript,
-            &project,
-        );
+        let only_up = FileCtx::build(Path::new("src/lib.ts"), "export function up() {}", &project);
         assert!(!only_up.is_migration_file());
         // An ordinary source file is not a migration.
         let plain = FileCtx::build(
             Path::new("src/services/comments.ts"),
             "export function process() {}",
-            Language::TypeScript,
             &project,
         );
         assert!(!plain.is_migration_file());
@@ -1258,7 +1230,6 @@ mod tests {
         let storage = FileCtx::build(
             Path::new("src/services/storage.ts"),
             "export async function uploadFile() {}\nexport async function downloadFile() {}",
-            Language::TypeScript,
             &project,
         );
         assert!(!storage.is_migration_file());
@@ -1266,7 +1237,6 @@ mod tests {
         let crud = FileCtx::build(
             Path::new("src/services/admin.ts"),
             "export const update = 1;\nexport const download = 2;",
-            Language::TypeScript,
             &project,
         );
         assert!(!crud.is_migration_file());
@@ -1327,16 +1297,10 @@ mod tests {
         let bench = FileCtx::build(
             Path::new("diesel_bench/benches/consts.rs"),
             "const X: &str = \"x\";",
-            Language::Rust,
             &project,
         );
         assert!(bench.in_benchmark_dir());
-        let prod = FileCtx::build(
-            Path::new("src/foo.rs"),
-            "const X: &str = \"x\";",
-            Language::Rust,
-            &project,
-        );
+        let prod = FileCtx::build(Path::new("src/foo.rs"), "const X: &str = \"x\";", &project);
         assert!(!prod.in_benchmark_dir());
     }
 
@@ -1519,7 +1483,7 @@ mod tests {
 
         assert!(!scan_path(&helper).in_storybook);
         assert!(
-            FileCtx::build(&helper, "", Language::Vue, &project)
+            FileCtx::build(&helper, "", &project)
                 .path_segments
                 .in_storybook
         );
@@ -1633,7 +1597,6 @@ mod tests {
         let generated = FileCtx::build(
             Path::new("p521/src/arithmetic/field/p521_64.rs"),
             "//! Autogenerated: fiat-crypto unsaturated-solinas --lang Rust\n\npub fn cast(x: u64) -> u32 { x as u32 }\n",
-            Language::Rust,
             &project,
         );
         assert!(generated.is_generated);
@@ -1642,7 +1605,6 @@ mod tests {
         let hand = FileCtx::build(
             Path::new("p521/src/arithmetic/field/helpers.rs"),
             "pub fn cast(x: u64) -> u32 { x as u32 }\n",
-            Language::Rust,
             &project,
         );
         assert!(!hand.is_generated);
@@ -1658,7 +1620,6 @@ mod tests {
         let bindings = FileCtx::build(
             Path::new("zstd-sys/src/bindings_zstd_seekable.rs"),
             "/* automatically generated by rust-bindgen 0.71.1 */\n\npub const ZSTD_seekTableFooterSize: u32 = 9;\n",
-            Language::Rust,
             &project,
         );
         assert!(bindings.is_generated);
@@ -1673,7 +1634,6 @@ mod tests {
         let generated = FileCtx::build(
             Path::new("zstd-safe/src/constants_seekable.rs"),
             "// This file has been generated by ./update_consts.sh\npub const seekTableFooterSize: u32 = zstd_sys::ZSTD_seekTableFooterSize;\n",
-            Language::Rust,
             &project,
         );
         assert!(generated.is_generated);
@@ -1682,7 +1642,6 @@ mod tests {
         let hand = FileCtx::build(
             Path::new("zstd-safe/src/constants_seekable.rs"),
             "pub const seekTableFooterSize: u32 = 9;\n",
-            Language::Rust,
             &project,
         );
         assert!(!hand.is_generated);
@@ -1845,7 +1804,6 @@ mod tests {
         let bundle = FileCtx::build(
             Path::new("public/wasm/index.js"),
             "(function webpackUniversalModuleDefinition(root, factory) {\n  module.exports = factory();\n})(self, function () { return 1; });\n",
-            Language::JavaScript,
             &project,
         );
         assert!(bundle.is_generated);
@@ -1853,7 +1811,6 @@ mod tests {
         let hand = FileCtx::build(
             Path::new("public/config.js"),
             "export const apiBase = '/api';\nexport function init() { return apiBase; }\n",
-            Language::JavaScript,
             &project,
         );
         assert!(!hand.is_generated);
@@ -1865,7 +1822,6 @@ mod tests {
         let bundle = FileCtx::build(
             Path::new("site/public/docsearch.min_2.6.3.js"),
             "!function(t,e){\"object\"==typeof exports&&(module.exports=e())}();\n",
-            Language::JavaScript,
             &project,
         );
         assert!(bundle.is_minified);
@@ -1873,7 +1829,6 @@ mod tests {
         let hand = FileCtx::build(
             Path::new("site/public/admin.js"),
             "export const apiBase = '/api';\nexport function init() { return apiBase; }\n",
-            Language::JavaScript,
             &project,
         );
         assert!(!hand.is_minified);
@@ -1891,12 +1846,7 @@ mod tests {
         assert!(bundle_src.len() > 4096);
         assert!(bundle_src.split('\n').all(|l| l.len() <= 4096));
         assert!(bundle_src.bytes().filter(|&b| b == b'\n').count() + 1 > 3);
-        let bundle = FileCtx::build(
-            Path::new("docs/assets/main.js"),
-            &bundle_src,
-            Language::JavaScript,
-            &project,
-        );
+        let bundle = FileCtx::build(Path::new("docs/assets/main.js"), &bundle_src, &project);
         assert!(bundle.is_minified);
         // A normally-formatted hand-written file in the same dir is still linted:
         // its average line length stays well under `MINIFIED_AVG_LINE`.
@@ -1904,12 +1854,7 @@ mod tests {
         assert!(hand_src.len() > 4096);
         let hand_lines = hand_src.bytes().filter(|&b| b == b'\n').count() + 1;
         assert!(hand_src.len() / hand_lines < 200);
-        let hand = FileCtx::build(
-            Path::new("docs/assets/helper.js"),
-            &hand_src,
-            Language::JavaScript,
-            &project,
-        );
+        let hand = FileCtx::build(Path::new("docs/assets/helper.js"), &hand_src, &project);
         assert!(!hand.is_minified);
     }
 
@@ -1923,7 +1868,6 @@ mod tests {
         let bundle = FileCtx::build(
             Path::new("website/public/demos/territory-wars/assets/index-CJXmzTYg.js"),
             "const x = (a, b) => (a, b);\n",
-            Language::JavaScript,
             &project,
         );
         assert!(bundle.is_generated);
@@ -1932,7 +1876,6 @@ mod tests {
         let hand = FileCtx::build(
             Path::new("website/public/widget.js"),
             "const x = (a, b) => (a, b);\n",
-            Language::JavaScript,
             &project,
         );
         assert!(!hand.is_generated);
@@ -1941,7 +1884,6 @@ mod tests {
         let src = FileCtx::build(
             Path::new("src/index.js"),
             "const x = (a, b) => (a, b);\n",
-            Language::JavaScript,
             &project,
         );
         assert!(!src.is_generated);
@@ -1954,7 +1896,6 @@ mod tests {
         let ctx = FileCtx::build(
             Path::new("/proj/app/page.tsx"),
             "export default function Page() {}",
-            Language::Tsx,
             &project,
         );
         assert_eq!(ctx.rsc_context, RscContext::ServerComponent);
@@ -1966,7 +1907,6 @@ mod tests {
         let ctx = FileCtx::build(
             Path::new("/proj/src/page.tsx"),
             "\"use client\";\nexport default function X() {}",
-            Language::Tsx,
             &project,
         );
         assert_eq!(ctx.rsc_context, RscContext::ClientComponent);
@@ -2004,8 +1944,7 @@ mod tests {
         );
         let target = dir.path().join(target_rel);
         let source = std::fs::read_to_string(&target).unwrap();
-        let language = Language::from_path(&target).unwrap();
-        FileCtx::build(&target, &source, language, &project).rsc_context
+        FileCtx::build(&target, &source, &project).rsc_context
     }
 
     #[test]

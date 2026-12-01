@@ -229,7 +229,6 @@ fn backend_label(rule: &rules::RuleDef) -> String {
             Backend::Text(_) => "Text",
             Backend::Oxlint { .. } => "Oxlint",
             Backend::Clippy { .. } => "Clippy",
-            Backend::Tsc { .. } => "Tsc",
             Backend::Tsgolint { .. } => "Tsgolint",
             Backend::TypeAware => "TypeAware",
             Backend::Oxc(_) => "Oxc",

@@ -154,7 +154,7 @@ mod tests {
         let project = ProjectCtx::load(&refs, &config);
 
         if gated {
-            let file = crate::rules::file_ctx::FileCtx::build(&full, source, lang, &project);
+            let file = crate::rules::file_ctx::FileCtx::build(&full, source, &project);
             if !super::super::META.applies_to_file(&file) {
                 return vec![];
             }

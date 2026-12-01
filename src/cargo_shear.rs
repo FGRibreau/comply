@@ -199,8 +199,6 @@ struct Finding {
 #[derive(Debug, Deserialize)]
 struct Location {
     offset: usize,
-    #[allow(dead_code)]
-    length: usize,
 }
 
 #[cfg(test)]

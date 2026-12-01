@@ -295,7 +295,7 @@ function foo(): any { return x; }";
         let path = std::path::Path::new(path);
         let lang = Language::from_path(path).unwrap_or(Language::TypeScript);
         let project = crate::project::default_static_project_ctx();
-        let file = FileCtx::build(path, source, lang, project);
+        let file = FileCtx::build(path, source, project);
         crate::rules::test_helpers::run_rule_with_ctx(&Check, source, path, project, &file)
     }
 

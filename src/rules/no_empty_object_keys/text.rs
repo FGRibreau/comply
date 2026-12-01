@@ -332,7 +332,6 @@ mod tests {
         let file = crate::rules::file_ctx::FileCtx::build(
             Path::new(path),
             "",
-            crate::files::Language::Json,
             crate::project::default_static_project_ctx(),
         );
         crate::rules::no_empty_object_keys::META.applies_to_file(&file)

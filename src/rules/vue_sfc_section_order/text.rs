@@ -68,11 +68,10 @@ mod tests {
         let fixture = FileCtx::build(
             Path::new("tests/components/EmitsEvent.vue"),
             src,
-            Language::Vue,
             project,
         );
         let component =
-            FileCtx::build(Path::new("src/components/Emits.vue"), src, Language::Vue, project);
+            FileCtx::build(Path::new("src/components/Emits.vue"), src, project);
         assert!(
             !super::super::META.applies_to_file(&fixture),
             "test-fixture SFC must be skipped"

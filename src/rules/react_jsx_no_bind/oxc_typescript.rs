@@ -257,7 +257,7 @@ mod tests {
         let allocator = Allocator::default();
         let parse_ret = OxcParser::new(&allocator, source, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
-        let file_ctx = crate::rules::file_ctx::FileCtx::build(&canon, source, Language::Tsx, &project);
+        let file_ctx = crate::rules::file_ctx::FileCtx::build(&canon, source, &project);
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file_ctx);
 
         let mut diagnostics = Vec::new();

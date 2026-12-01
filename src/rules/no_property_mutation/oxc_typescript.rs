@@ -3704,9 +3704,9 @@ mod tests {
         // `no-property-mutation` both used to report every property write, at the
         // same line:column, with two ids and two remediations. This rule owns the
         // assignment axis outright now. A rule-scoped test cannot see a second
-        // rule subscribing to the same kind, and `lint_in_memory` runs no
-        // `dedup_mutation_family` pass, so this asserts one step before the CLI
-        // collapses anything.
+        // rule subscribing to the same kind.
+        // The LSP path runs no `dedup_mutation_family` pass.
+        // So this asserts one step before the CLI collapses anything.
         let source = r#"
 export function m3(x: { a: number }): void {
   const alias = x;
@@ -3714,13 +3714,7 @@ export function m3(x: { a: number }): void {
   alias.a++;
 }
 "#;
-        let diagnostics = crate::engine::lint_in_memory(
-            std::path::Path::new("b.ts"),
-            crate::files::Language::TypeScript,
-            source,
-            crate::config::default_static_config(),
-            None,
-        );
+        let diagnostics = crate::engine::lint_in_memory_with_dispatch(std::path::Path::new("b.ts"), crate::files::Language::TypeScript, source, crate::config::default_static_config(), &crate::engine::build_dispatch_for_lsp(crate::files::Language::TypeScript, crate::config::default_static_config()), None);
         let on_line = |line: usize| {
             let mut ids: Vec<&str> = diagnostics
                 .iter()

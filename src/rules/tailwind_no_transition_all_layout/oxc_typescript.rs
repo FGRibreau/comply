@@ -112,7 +112,7 @@ mod tests {
         )
         .expect("write cfg");
         let config = Config::load_from(project_dir.path()).expect("load cfg");
-        crate::engine::lint_in_memory(Path::new("t.tsx"), Language::Tsx, src, &config, None)
+        crate::engine::lint_in_memory_with_dispatch(Path::new("t.tsx"), Language::Tsx, src, &config, &crate::engine::build_dispatch_for_lsp(Language::Tsx, &config), None)
             .into_iter()
             .filter(|d| d.rule_id.as_ref() == super::super::META.id)
             .collect()
