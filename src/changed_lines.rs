@@ -63,6 +63,10 @@ pub fn diag_in_diff(diag: &Diagnostic, changed: &ChangedLines) -> bool {
 /// available — callers treat that as "no prefix stripping needed".
 #[must_use]
 pub fn git_repo_root() -> Option<PathBuf> {
+    // Git fails in a snapshot, which stands for this repository.
+    if let Some(top) = crate::snapshot::repository() {
+        return Some(top);
+    }
     let out = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()

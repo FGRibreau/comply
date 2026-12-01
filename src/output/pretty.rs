@@ -45,7 +45,7 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
     }
 
     for (path, diags) in by_file {
-        let source_text = match std::fs::read_to_string(path) {
+        let source_text = match std::fs::read_to_string(crate::snapshot::judged(path)) {
             Ok(s) => s,
             Err(_) => {
                 // File unreadable — fall back to eslint line per diagnostic.

@@ -21,22 +21,24 @@ pub struct Cli {
     pub command: Option<Command>,
 
     /// Lint files modified in the working tree.
+    /// Judges them as they are on disk.
     #[arg(long, global = false)]
     pub working_tree: bool,
 
-    /// Lint staged files only.
+    /// Lint staged files, as they are in the index.
     #[arg(long)]
     pub staged: bool,
 
-    /// Lint files changed in the last commit.
+    /// Lint files changed in the last commit, as committed.
     #[arg(long)]
     pub last_commit: bool,
 
-    /// Lint files changed in a specific commit.
+    /// Lint files changed in a specific commit, as committed.
     #[arg(long)]
     pub commit: Option<String>,
 
     /// Lint files changed between two commits (FROM TO).
+    /// Judges them as they are in TO.
     #[arg(long, num_args = 2)]
     pub range: Option<Vec<String>>,
 
@@ -56,6 +58,7 @@ pub struct Cli {
     pub should_emit_json: bool,
 
     /// Apply auto-fixes for any rule whose backend supports it.
+    /// Refused when a git mode judges content unlike the disk.
     #[arg(long)]
     pub fix: bool,
 

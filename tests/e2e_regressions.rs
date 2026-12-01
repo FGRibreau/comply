@@ -854,3 +854,311 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+const LONG_COMMENT: &str =
+    "// one two three four five six seven eight nine ten eleven twelve.\nexport const a = 1;\n";
+const NO_COMMENT: &str = "export const a = 1;\n";
+const LONG_SQL: &str =
+    "-- one two three four five six seven eight nine ten eleven twelve.\nselect 1;\n";
+const NO_SQL: &str = "select 1;\n";
+
+/// A repo whose `a.ts` is `committed`, then `staged`, then `on_disk`.
+fn repo_with_a(committed: &str, staged: &str, on_disk: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.ts"), "export const b = 2;\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    fs::write(root.join("a.ts"), committed).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "second"]);
+    fs::write(root.join("a.ts"), staged).unwrap();
+    git(root, &["add", "-A"]);
+    fs::write(root.join("a.ts"), on_disk).unwrap();
+    dir
+}
+
+/// Exit code, stdout and stderr of comply run in `dir`.
+/// Snapshots go under `snapshots_dir`.
+fn run_in(
+    dir: &std::path::Path,
+    args: &[&str],
+    snapshots_dir: &std::path::Path,
+) -> (Option<i32>, String, String) {
+    let out = common::comply()
+        .current_dir(dir)
+        .env("TMPDIR", snapshots_dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+fn reports_the_comment(dir: &TempDir, args: &[&str]) -> bool {
+    let snapshots_dir = TempDir::new().unwrap();
+    let (_, stdout, stderr) = run_in(dir.path(), args, snapshots_dir.path());
+    assert!(
+        !format!("{stdout}{stderr}").contains("comply-snapshot"),
+        "{stdout}{stderr}"
+    );
+    stdout.contains("comment-max-words")
+}
+
+#[test]
+fn staged_reads_the_index() {
+    let dir = repo_with_a(NO_COMMENT, LONG_COMMENT, NO_COMMENT);
+    assert!(reports_the_comment(&dir, &["--staged"]));
+}
+
+#[test]
+fn staged_ignores_the_disk() {
+    let dir = repo_with_a(NO_COMMENT, "export const a = 2;\n", LONG_COMMENT);
+    assert!(!reports_the_comment(&dir, &["--staged"]));
+}
+
+#[test]
+fn commit_reads_the_commit() {
+    let dir = repo_with_a(LONG_COMMENT, LONG_COMMENT, NO_COMMENT);
+    assert!(reports_the_comment(&dir, &["--commit", "HEAD"]));
+}
+
+#[test]
+fn commit_ignores_the_disk() {
+    let dir = repo_with_a(NO_COMMENT, NO_COMMENT, LONG_COMMENT);
+    assert!(!reports_the_comment(&dir, &["--commit", "HEAD"]));
+}
+
+#[test]
+fn commit_judges_a_file_gone_from_disk() {
+    let dir = repo_with_a(LONG_COMMENT, LONG_COMMENT, LONG_COMMENT);
+    fs::remove_file(dir.path().join("a.ts")).unwrap();
+    let snapshots_dir = TempDir::new().unwrap();
+    let (_, stdout, stderr) = run_in(dir.path(), &["--commit", "HEAD"], snapshots_dir.path());
+    assert!(stdout.contains("a.ts:1:"), "{stdout}{stderr}");
+    assert!(stdout.contains("comment-max-words"), "{stdout}{stderr}");
+    assert!(!stderr.contains("comply: skipping a.ts"), "{stderr}");
+}
+
+#[test]
+fn staged_judges_a_partly_staged_file_as_staged() {
+    let on_disk = format!(
+        "{LONG_COMMENT}// one two three four five six seven eight nine ten eleven twelve.\n"
+    );
+    let dir = repo_with_a(NO_COMMENT, LONG_COMMENT, &on_disk);
+    let snapshots_dir = TempDir::new().unwrap();
+    let (_, stdout, stderr) = run_in(dir.path(), &["--staged"], snapshots_dir.path());
+    assert!(stdout.contains("a.ts:1:"), "{stdout}{stderr}");
+    assert!(!stdout.contains("a.ts:3:"), "{stdout}{stderr}");
+}
+
+#[test]
+fn staged_from_a_subdirectory_reports_repository_paths() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("sub/q.sql"), NO_SQL).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    fs::write(root.join("sub/q.sql"), LONG_SQL).unwrap();
+    git(root, &["add", "-A"]);
+    fs::write(root.join("sub/q.sql"), NO_SQL).unwrap();
+    let snapshots_dir = TempDir::new().unwrap();
+    let (_, stdout, stderr) = run_in(&root.join("sub"), &["--staged"], snapshots_dir.path());
+    assert!(stdout.contains("q.sql:1:"), "{stdout}{stderr}");
+    assert!(!stdout.contains("sub/q.sql"), "{stdout}");
+    assert!(
+        !format!("{stdout}{stderr}").contains("comply-snapshot"),
+        "{stdout}{stderr}"
+    );
+}
+
+/// The `snapshot` line of `--timings`.
+fn snapshot_timing(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .find(|line| line.trim_start().starts_with("snapshot"));
+    line.unwrap_or_else(|| panic!("no snapshot timing in {stderr}"))
+        .trim()
+        .to_owned()
+}
+
+fn snapshots_left(snapshots_dir: &std::path::Path) -> Vec<String> {
+    fs::read_dir(snapshots_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("comply-snapshot-"))
+        .collect()
+}
+
+#[test]
+fn git_modes_copy_only_when_the_disk_differs() {
+    let snapshots_dir = TempDir::new().unwrap();
+    // Each mode judges `LONG_COMMENT`; only the disk changes.
+    let cases: [(&[&str], &str); 2] = [
+        (&["--staged", "--timings"], NO_COMMENT),
+        (&["--commit", "HEAD", "--timings"], LONG_COMMENT),
+    ];
+    for (args, committed) in cases {
+        let clean = repo_with_a(committed, LONG_COMMENT, LONG_COMMENT);
+        let (_, stdout, stderr) = run_in(clean.path(), args, snapshots_dir.path());
+        assert_eq!(
+            snapshot_timing(&stderr),
+            "snapshot         none",
+            "{args:?}"
+        );
+        assert!(stdout.contains("comment-max-words"), "{args:?}: {stdout}");
+
+        let dirty = repo_with_a(committed, LONG_COMMENT, NO_COMMENT);
+        let (_, stdout, stderr) = run_in(dirty.path(), args, snapshots_dir.path());
+        assert!(
+            snapshot_timing(&stderr).ends_with("ms"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stdout.contains("comment-max-words"), "{args:?}: {stdout}");
+    }
+    assert_eq!(snapshots_left(snapshots_dir.path()), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_left_by_a_killed_run_is_removed_by_the_next() {
+    let snapshots_dir = TempDir::new().unwrap();
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    let stale = snapshots_dir
+        .path()
+        .join(format!("comply-snapshot-{gone_pid}-x"));
+    let live = snapshots_dir
+        .path()
+        .join(format!("comply-snapshot-{}-x", std::process::id()));
+    fs::create_dir_all(stale.join("src")).unwrap();
+    fs::create_dir(&live).unwrap();
+    let dirty = repo_with_a(NO_COMMENT, LONG_COMMENT, NO_COMMENT);
+    run_in(dirty.path(), &["--staged"], snapshots_dir.path());
+    assert!(
+        !stale.exists(),
+        "{:?}",
+        snapshots_left(snapshots_dir.path())
+    );
+    assert!(live.exists(), "{:?}", snapshots_left(snapshots_dir.path()));
+}
+
+#[test]
+fn staged_fix_is_refused_when_the_disk_differs() {
+    let dir = repo_with_a(NO_COMMENT, LONG_COMMENT, NO_COMMENT);
+    let snapshots_dir = TempDir::new().unwrap();
+    let (code, _, stderr) = run_in(dir.path(), &["--staged", "--fix"], snapshots_dir.path());
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("--fix rewrites files on disk"), "{stderr}");
+    assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.ts")).unwrap(),
+        NO_COMMENT
+    );
+}
+
+#[test]
+fn staged_clippy_findings_point_at_the_repository() {
+    let clean = "pub fn one() -> u8 {\n    1\n}\n";
+    let dir = rust_crate(&[("src/lib.rs", clean)]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    let staged = format!("{clean}\n#[cfg(test)]\nmod tests {{\n{LEN_ZERO_IN_TEST}}}\n");
+    fs::write(root.join("src/lib.rs"), staged).unwrap();
+    git(root, &["add", "-A"]);
+    fs::write(root.join("src/lib.rs"), clean).unwrap();
+
+    let snapshots_dir = TempDir::new().unwrap();
+    let out = common::comply()
+        .current_dir(root)
+        .env("TMPDIR", snapshots_dir.path())
+        .env_remove("CARGO_TARGET_DIR")
+        .arg("--staged")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lib = root.canonicalize().unwrap().join("src/lib.rs");
+    let finding = stdout
+        .lines()
+        .find(|line| line.contains("clippy::len_zero"));
+    let finding = finding.unwrap_or_else(|| panic!("{stdout}{stderr}"));
+    assert!(finding.contains(&lib.display().to_string()), "{finding}");
+    assert!(!stdout.contains("comply-snapshot"), "{stdout}");
+    assert!(root.join("target/comply-snapshot").is_dir(), "{stderr}");
+}
+
+/// Write `content` to `path`, or remove it when `None`.
+fn put(path: &std::path::Path, content: Option<&str>) {
+    match content {
+        Some(text) => fs::write(path, text).unwrap(),
+        None if path.exists() => fs::remove_file(path).unwrap(),
+        None => {}
+    }
+}
+
+/// A dirty repo and its clean clone agree on `--staged`.
+/// The clone gets the index applied to its disk.
+/// Every mix of absent, clean and wordy files is tried.
+#[test]
+fn staged_findings_equal_a_clean_clone_with_the_index_applied() {
+    let sql = [None, Some(NO_SQL), Some(LONG_SQL)];
+    let ts = [None, Some(NO_COMMENT), Some(LONG_COMMENT)];
+    let snapshots_dir = TempDir::new().unwrap();
+    for case in 0..27 {
+        let (head, index, disk) = (case / 9, case / 3 % 3, case % 3);
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "t@example.com"]);
+        git(&root, &["config", "user.name", "t"]);
+        fs::write(root.join("keep.txt"), "keep\n").unwrap();
+        // `b.ts` takes the states of `q.sql` rotated by one step.
+        put(&root.join("q.sql"), sql[head]);
+        put(&root.join("b.ts"), ts[index]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "head"]);
+        put(&root.join("q.sql"), sql[index]);
+        put(&root.join("b.ts"), ts[disk]);
+        git(&root, &["add", "-A"]);
+        put(&root.join("q.sql"), sql[disk]);
+        put(&root.join("b.ts"), ts[head]);
+
+        let clone = dir.path().join("clone");
+        git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let patch = std::process::Command::new("git")
+            .args(["diff", "--cached", "--binary"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        if !patch.stdout.is_empty() {
+            fs::write(dir.path().join("index.patch"), &patch.stdout).unwrap();
+            git(&clone, &["apply", "--index", "../index.patch"]);
+        }
+
+        let dirty = run_in(&root, &["--staged"], snapshots_dir.path());
+        let clean = run_in(&clone, &["--staged"], snapshots_dir.path());
+        assert_eq!(
+            (dirty.0, &dirty.1),
+            (clean.0, &clean.1),
+            "case (head, index, disk) = {:?}\ndirty stderr: {}\nclean stderr: {}",
+            (head, index, disk),
+            dirty.2,
+            clean.2
+        );
+    }
+    assert_eq!(snapshots_left(snapshots_dir.path()), Vec::<String>::new());
+}

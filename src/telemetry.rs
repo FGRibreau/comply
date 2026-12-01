@@ -230,7 +230,7 @@ fn diagnostic_records(diagnostics: &[Diagnostic]) -> Vec<DiagnosticRecord> {
         .map(|diagnostic| {
             let path = diagnostic.path.as_ref();
             let lines = lines_by_file.entry(path).or_insert_with(|| {
-                std::fs::read_to_string(path)
+                std::fs::read_to_string(crate::snapshot::judged(path))
                     .ok()
                     .map(|source| source.lines().map(str::to_string).collect())
             });

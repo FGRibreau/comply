@@ -290,6 +290,10 @@ fn complyignore_in(dir: &Path) -> Option<Gitignore> {
 
 /// The absolute root of the repository that holds `dir`.
 fn git_toplevel(dir: &Path) -> Result<PathBuf> {
+    // Git fails in a snapshot. Its root stands for the repository's.
+    if let Some(root) = crate::snapshot::root_of(dir) {
+        return Ok(root);
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)

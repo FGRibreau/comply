@@ -400,7 +400,7 @@ fn invoke_oxlint(
 /// never reads the pipes, so a child that writes past the OS pipe buffer
 /// (~64 KiB) blocks on `write()` and can never exit — a deadlock that surfaces
 /// as a spurious timeout on any project with enough diagnostics to overflow it.
-fn drain_and_wait(
+pub(crate) fn drain_and_wait(
     mut child: std::process::Child,
     timeout: Duration,
 ) -> Result<Option<std::process::Output>> {

@@ -249,6 +249,9 @@ fn invoke_clippy(
     }
     let (key, val) = config_writer::env_var_for_dir(clippy_conf_dir);
     cmd.env(key, val);
+    if let Some(target) = crate::snapshot::cargo_target_dir(workspace) {
+        cmd.env("CARGO_TARGET_DIR", target);
+    }
 
     let output = cmd
         .output()

@@ -193,6 +193,24 @@ comply --range <from> <to>    # files changed between two commits
 comply --working-tree --diff-only   # restrict findings to changed lines only
 ```
 
+A scan mode selects files and also decides which content is judged:
+
+| Mode | Files selected | Content judged |
+| --- | --- | --- |
+| `--working-tree` | changed between the index and the disk | the disk |
+| `--staged` | changed between `HEAD` and the index | the index |
+| `--last-commit` | changed in `HEAD` | `HEAD` |
+| `--commit <sha>` | changed in `<sha>` | `<sha>` |
+| `--range <from> <to>` | changed between `<from>` and `<to>` | `<to>` |
+
+When the disk already holds the judged content, comply lints the disk in place.
+Otherwise it extracts that content to a temporary directory under `TMPDIR`, lints it there, and removes it.
+Findings keep the repository's paths.
+Untracked `node_modules` directories are linked into the copy, never copied.
+Rust workspaces in a copy build into `target/comply-snapshot`, kept between runs.
+`--fix` edits the disk, so comply refuses it when the disk differs from the judged content.
+`--timings` shows the copy on its `snapshot` line, or `none` when the disk served.
+
 ### Common flags
 
 | Flag | Description |

@@ -41,6 +41,7 @@ mod parsing;
 mod project;
 mod rules;
 mod runner_helpers;
+mod snapshot;
 mod telemetry;
 mod toolchain;
 mod tui;
@@ -84,14 +85,20 @@ fn main() -> ExitCode {
 
 /// The stderr text for a failed run.
 ///
-/// A missing or unusable mandatory toolchain is a condition comply diagnosed on
-/// purpose and knows the remedy for, so it gets that remedy. Anything else is
-/// unexpected and asks for a bug report.
+/// A failure comply diagnosed on purpose gets its remedy.
+/// That covers toolchains and snapshots.
+/// Anything else asks for a bug report.
 fn failure_message(e: &anyhow::Error) -> String {
-    match e
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<toolchain::ToolchainError>())
-    {
+    match e.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<toolchain::ToolchainError>()
+            .map(ToString::to_string)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<snapshot::SnapshotError>()
+                    .map(ToString::to_string)
+            })
+    }) {
         Some(gap) => format!("comply: {gap}"),
         None => format!(
             "comply: crashed unexpectedly: {e:#}\n\
@@ -463,6 +470,8 @@ fn run_config_action(action: &ConfigAction) -> Result<()> {
 #[derive(Default, Debug)]
 struct Timings {
     discovery: Duration,
+    /// `None` when the disk holds what the scan judges.
+    snapshot: Option<Duration>,
     config: Duration,
     fix: Duration,
     oxlint: Duration,
@@ -484,6 +493,10 @@ fn fmt_ms(d: Duration) -> String {
 fn print_timings(t: &Timings) {
     eprintln!("comply: timings breakdown");
     eprintln!("  discovery     {}", fmt_ms(t.discovery));
+    match t.snapshot {
+        Some(d) => eprintln!("  snapshot      {}", fmt_ms(d)),
+        None => eprintln!("  snapshot         none"),
+    }
     eprintln!("  config        {}", fmt_ms(t.config));
     if t.fix > Duration::ZERO {
         eprintln!("  fix           {}", fmt_ms(t.fix));
@@ -689,6 +702,21 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         return Ok(false);
     }
 
+    // Git fails inside a snapshot. The diff is read first.
+    let diff = if cli.diff_only {
+        let root = changed_lines::git_repo_root().unwrap_or_default();
+        Some((changed_lines::changed_lines(&mode)?, root))
+    } else {
+        None
+    };
+    let t_snapshot = Instant::now();
+    let snapshot = match snapshot::off_disk(&mode)? {
+        Some(target) if cli.fix => return Err(target.fix_refused().into()),
+        Some(target) => Some(snapshot::Snapshot::enter(&target)?),
+        None => None,
+    };
+    timings.snapshot = snapshot.as_ref().map(|_| t_snapshot.elapsed());
+
     // Look for `comply.toml` starting from the first discovered file's
     // directory rather than from `cwd`. This makes `comply some/path/x.ts`
     // pick up `some/path/comply.toml` (or a parent's) without requiring
@@ -726,11 +754,13 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let after_overrides = apply_config_filters(diagnostics, &config);
     let mut after_suppressions =
         ignore_comments::apply_to_all(after_overrides, &discovered, &clean_files);
+    if let Some(snapshot) = &snapshot {
+        snapshot.restore_paths(&mut after_suppressions);
+    }
     // Paths stay as discovered unless `--diff-only` makes them repo-relative.
     let mut paths_root = std::path::PathBuf::new();
-    if cli.diff_only {
-        let changed = changed_lines::changed_lines(&mode)?;
-        paths_root = changed_lines::git_repo_root().unwrap_or(paths_root);
+    if let Some((changed, root)) = diff {
+        paths_root = root;
         for diag in &mut after_suppressions {
             let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root);
             diag.path = std::sync::Arc::from(normalised);
@@ -764,7 +794,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             let sources: FxHashMap<std::sync::Arc<std::path::Path>, String> = paths
                 .into_iter()
                 .map(|p| {
-                    let content = std::fs::read_to_string(p).unwrap_or_default();
+                    let content = std::fs::read_to_string(snapshot::judged(p)).unwrap_or_default();
                     (std::sync::Arc::from(p), content)
                 })
                 .collect();
