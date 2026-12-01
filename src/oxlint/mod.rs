@@ -37,6 +37,9 @@ use schema::{OxlintDiag, OxlintOutput};
 
 /// Max files per oxlint invocation. Conservative chunk size to avoid ARG_MAX.
 const FILES_PER_BATCH: usize = 500;
+/// Max path bytes per oxlint invocation.
+/// Long paths reach ARG_MAX before the file count.
+const PATH_BYTES_PER_BATCH: usize = 128 * 1024;
 const OXLINT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
 /// How many directories above tsgolint may hold its `package.json`.
 const PACKAGE_DEPTH: usize = 6;
@@ -319,7 +322,7 @@ fn lint_program_batches(
     unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     let mut all = Vec::new();
-    for batch in files.chunks(FILES_PER_BATCH) {
+    for batch in batches(files) {
         let held = changed_path_set(batch);
         let named: Vec<&SourceFile> = owned
             .iter()
@@ -333,6 +336,31 @@ fn lint_program_batches(
         all.extend(diagnostics);
     }
     Ok(all)
+}
+
+/// `files` in order, cut into one batch per oxlint call.
+/// Each batch stays within the file and path-byte bounds.
+fn batches<'a, 'f>(files: &'a [&'f SourceFile]) -> impl Iterator<Item = &'a [&'f SourceFile]> {
+    let mut rest = files;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes = 0_usize;
+        let fitting = rest
+            .iter()
+            .take(FILES_PER_BATCH)
+            .take_while(|file| {
+                // One byte more for the argument's terminator.
+                let arg = file.path.as_os_str().len().saturating_add(1);
+                bytes = bytes.saturating_add(arg);
+                bytes <= PATH_BYTES_PER_BATCH
+            })
+            .count();
+        let (batch, tail) = rest.split_at(fitting.max(1));
+        rest = tail;
+        Some(batch)
+    })
 }
 
 fn changed_path_set(files: &[&SourceFile]) -> FxHashSet<PathBuf> {
@@ -419,7 +447,7 @@ fn lint_files_with_bindings(
     let remap = remap::build_table(bindings);
 
     let mut all = Vec::with_capacity(files.len());
-    for batch in files.chunks(FILES_PER_BATCH) {
+    for batch in batches(files) {
         all.extend(lint_batch(
             batch,
             batch,
@@ -788,6 +816,35 @@ mod tests {
         match parse_oxlint_output(stdout, stderr, remap)? {
             Parsed::Linted(diagnostics, _) => Ok(diagnostics),
             Parsed::Panicked(panic) => anyhow::bail!("tsgolint panicked: {panic}"),
+        }
+    }
+
+    /// `count` TypeScript files, each path `len` bytes long.
+    fn files_of(count: usize, len: usize) -> Vec<SourceFile> {
+        (0..count)
+            .map(|index| SourceFile {
+                path: PathBuf::from(format!("{index:0len$}")),
+                language: crate::files::Language::TypeScript,
+            })
+            .collect()
+    }
+
+    // Long paths cut a batch before the file bound.
+    // Every file still lands in one batch, in order.
+    #[test]
+    fn batches_bound_the_files_and_the_path_bytes() {
+        for (count, len) in [(1_200, 10), (600, 1_000)] {
+            let owned = files_of(count, len);
+            let files: Vec<&SourceFile> = owned.iter().collect();
+            let cut: Vec<&[&SourceFile]> = batches(&files).collect();
+            for batch in &cut {
+                let bytes: usize = batch.iter().map(|f| f.path.as_os_str().len() + 1).sum();
+                assert!(batch.len() <= FILES_PER_BATCH, "{} files", batch.len());
+                assert!(bytes <= PATH_BYTES_PER_BATCH, "{bytes} path bytes");
+            }
+            let joined: Vec<&SourceFile> = cut.concat();
+            assert!(joined.iter().zip(&files).all(|(a, b)| std::ptr::eq(*a, *b)));
+            assert_eq!(joined.len(), files.len());
         }
     }
 
