@@ -62,6 +62,7 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
                 .span
                 .or_else(|| resolve_line_span(source_arc.as_str(), d.line, d.column))
                 .unwrap_or((0, 0));
+            let (span, lines) = first_line_of(source_arc.as_str(), span_pair);
             // Padding on both sides isolates `path:line:col` from the
             // surrounding `[`, `]`, and leading `╭─` arc, so Smart
             // Selection in iTerm / wezterm / kitty extracts only the
@@ -71,7 +72,8 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
                 diag: d,
                 meta: meta_registry::lookup(d.rule_id.as_ref()),
                 source: NamedSource::new(name, Arc::clone(&source_arc)),
-                span: SourceSpan::new(span_pair.0.into(), span_pair.1),
+                span,
+                lines,
             };
             // Writing into a String never fails; `expect` here is safe.
             handler
@@ -84,6 +86,29 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
     out
 }
 
+/// Clips a span to its first line.
+/// A block's span would print the whole block.
+/// The label then names the lines the span covers.
+fn first_line_of(source: &str, (offset, len): (usize, usize)) -> (SourceSpan, Option<String>) {
+    let whole = (SourceSpan::new(offset.into(), len), None);
+    let end = offset.saturating_add(len).min(source.len());
+    let (Some(before), Some(inside)) = (source.get(..offset), source.get(offset..end)) else {
+        return whole;
+    };
+    let Some(first_len) = inside.find('\n') else {
+        return whole;
+    };
+    // A newline that closes the span ends its last line.
+    let body = inside.strip_suffix('\n').unwrap_or(inside);
+    let first = before.matches('\n').count().saturating_add(1);
+    let last = first.saturating_add(body.matches('\n').count());
+    if last == first {
+        return whole;
+    }
+    let label = format!("lines {first} to {last}");
+    (SourceSpan::new(offset.into(), first_len), Some(label))
+}
+
 // Thin wrapper so we can hand one Diagnostic at a time to miette's
 // GraphicalReportHandler.
 // One MietteDiag per diagnostic; the shared Arc<String> makes the source handle cheap to copy.
@@ -92,6 +117,8 @@ struct MietteDiag<'a> {
     meta: Option<RuleMeta>,
     source: NamedSource<Arc<String>>,
     span: SourceSpan,
+    /// `lines 12 to 40` for a span clipped to its first line.
+    lines: Option<String>,
 }
 
 impl std::fmt::Debug for MietteDiag<'_> {
@@ -138,9 +165,11 @@ impl miette::Diagnostic for MietteDiag<'_> {
     }
 
     // Label text is omitted — miette draws the message as the error header already; a label would repeat it next to the caret.
+    // A clipped block names its lines instead.
     fn labels(&self) -> Option<Box<dyn Iterator<Item = LabeledSpan> + '_>> {
         Some(Box::new(std::iter::once(LabeledSpan::new_with_span(
-            None, self.span,
+            self.lines.clone(),
+            self.span,
         ))))
     }
 }
@@ -227,5 +256,43 @@ mod tests {
         };
         let out = render_pretty(&[diag]);
         assert!(out.contains("second"), "second line not highlighted: {out}");
+    }
+
+    /// A finding spanning lines 2 to 6.
+    fn block_diag(name: &str, source: &str) -> Diagnostic {
+        let path = write_fixture(name, source);
+        let start = source.find("two").unwrap();
+        let end = source.find("seven").unwrap();
+        Diagnostic {
+            path: std::sync::Arc::from(path.as_path()),
+            line: 2,
+            column: 1,
+            rule_id: "cognitive-complexity".into(),
+            message: "m".into(),
+            severity: Severity::Error,
+            span: Some((start, end.saturating_sub(start))),
+        }
+    }
+
+    #[test]
+    fn a_block_span_prints_its_first_line_and_names_the_others() {
+        let source = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        let out = render_pretty(&[block_diag("fixture_d.ts", source)]);
+        assert!(out.contains("two"), "first line missing: {out}");
+        assert!(out.contains("lines 2 to 6"), "line range missing: {out}");
+        assert!(!out.contains("five"), "block printed whole: {out}");
+    }
+
+    #[test]
+    fn a_one_line_span_has_no_line_range() {
+        let source = "one\ntwo\n";
+        let start = source.find("two").unwrap();
+        assert_eq!(first_line_of(source, (start, 4)).1, None);
+        assert_eq!(first_line_of(source, (start, 3)).1, None);
+        let block = "one\ntwo\nsix\n";
+        assert_eq!(
+            first_line_of(block, (start, 8)).1.as_deref(),
+            Some("lines 2 to 3")
+        );
     }
 }
