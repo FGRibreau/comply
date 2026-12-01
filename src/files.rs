@@ -20,7 +20,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use crate::cli::ScanMode;
 
@@ -265,30 +264,11 @@ fn commit_of(rev: &str) -> Result<String> {
 }
 
 /// Discover files to lint based on the resolved scan mode.
+/// A git scope also returns what differs from its revision.
 #[must_use = "discovered files must be linted or the scan was wasted"]
-pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
+pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)> {
     let files = match mode {
-        ScanMode::All(path) => {
-            let (files, entered) = walk_directory(path)?;
-            // The walk reads the `.complyignore` files at and below `path`; a
-            // scan of a subdirectory also answers to the ones above it, up to
-            // the repository root. Outside a repository there are none.
-            let dir = if path.is_dir() {
-                path.as_path()
-            } else {
-                path.parent().unwrap_or(path)
-            };
-            let Ok(top) = git_toplevel(dir) else {
-                return Ok(files);
-            };
-            let files = drop_complyignored(files, &working_directory()?, &top);
-            // A git-scoped run walks here to index files.
-            // What it reads must match the judged revision.
-            let read = files.iter().map(|file| file.path.as_path());
-            refuse_divergent(read, "reads them for its cross-file rules")?;
-            refuse_divergent_configs(&entered)?;
-            return Ok(files);
-        }
+        ScanMode::All(path) => return Ok((walk(path, None)?, None)),
         ScanMode::WorkingTree => git_diff_files(&[])?,
         ScanMode::Staged => git_diff_files(&["--cached"])?,
         // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
@@ -312,18 +292,43 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
         .collect();
     let files = drop_complyignored(files, &base, &top);
     let files = drop_eslint_ignored(files, &working_directory()?, &base);
-    if let Some(divergence) = Divergence::of(mode, &top)? {
+    let divergence = Divergence::of(mode, &top)?;
+    if let Some(divergence) = &divergence {
         divergence.refuse_stale(&base, &files)?;
         divergence.refuse_decisive(&listed)?;
-        DIVERGENCE.get_or_init(|| divergence);
     }
+    Ok((files, divergence))
+}
+
+/// The files a path scan of `path` finds.
+/// No file it reads may diverge, configs included.
+pub fn walk(path: &Path, divergence: Option<&Divergence>) -> Result<Vec<SourceFile>> {
+    let (files, entered) = walk_directory(path)?;
+    // The walk reads each `.complyignore` at and below `path`.
+    // A subdirectory scan also obeys those above.
+    // They stop at the repository root.
+    // Outside a repository, none apply.
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let Ok(top) = git_toplevel(dir) else {
+        return Ok(files);
+    };
+    let files = drop_complyignored(files, &working_directory()?, &top);
+    // A git-scoped run walks here to index files.
+    // What it reads must match the judged revision.
+    let read = files.iter().map(|file| file.path.as_path());
+    refuse_divergent(divergence, read, "reads them for its cross-file rules")?;
+    refuse_divergent_configs(divergence, &entered)?;
     Ok(files)
 }
 
 /// What differs on disk from the revision comply judges.
 /// comply reads the disk.
 /// So no file it reads may differ.
-struct Divergence {
+pub struct Divergence {
     /// The repository root.
     top: PathBuf,
     /// The differing files, untracked ones included, as absolute paths.
@@ -333,10 +338,6 @@ struct Divergence {
     /// How to make the disk match it.
     remedy: String,
 }
-
-/// The divergence of the git scope this run judges.
-/// Only a run that judges the disk leaves it unset.
-static DIVERGENCE: OnceLock<Divergence> = OnceLock::new();
 
 /// The most differing files comply sorts through.
 const DIVERGENT_PATHS: usize = 100_000;
@@ -480,9 +481,13 @@ impl Divergence {
 
 /// Refuses the differing files of `read`.
 /// `how` says why comply read them.
-/// A run that judges the disk refuses none.
-pub fn refuse_divergent<'a>(read: impl IntoIterator<Item = &'a Path>, how: &str) -> Result<()> {
-    let Some(divergence) = DIVERGENCE.get() else {
+/// `None`, for a run judging the disk, refuses nothing.
+pub fn refuse_divergent<'a>(
+    divergence: Option<&Divergence>,
+    read: impl IntoIterator<Item = &'a Path>,
+    how: &str,
+) -> Result<()> {
+    let Some(divergence) = divergence else {
         return Ok(());
     };
     let cwd = working_directory()?;
@@ -498,9 +503,14 @@ pub fn refuse_divergent<'a>(read: impl IntoIterator<Item = &'a Path>, how: &str)
 }
 
 /// Refuses the differing files under `dir` that `reads` picks.
-/// A run that judges the disk refuses none.
-pub fn refuse_divergent_under(dir: &Path, reads: impl Fn(&Path) -> bool, how: &str) -> Result<()> {
-    let Some(divergence) = DIVERGENCE.get() else {
+/// `None`, for a run judging the disk, refuses nothing.
+pub fn refuse_divergent_under(
+    divergence: Option<&Divergence>,
+    dir: &Path,
+    reads: impl Fn(&Path) -> bool,
+    how: &str,
+) -> Result<()> {
+    let Some(divergence) = divergence else {
         return Ok(());
     };
     let dir = absolute(&working_directory()?, dir);
@@ -515,9 +525,12 @@ pub fn refuse_divergent_under(dir: &Path, reads: impl Fn(&Path) -> bool, how: &s
 }
 
 /// Refuses the differing configs of the directories a walk `entered`.
-/// A run that judges the disk refuses none.
-fn refuse_divergent_configs(entered: &FxHashSet<PathBuf>) -> Result<()> {
-    let Some(divergence) = DIVERGENCE.get() else {
+/// `None`, for a run judging the disk, refuses nothing.
+fn refuse_divergent_configs(
+    divergence: Option<&Divergence>,
+    entered: &FxHashSet<PathBuf>,
+) -> Result<()> {
+    let Some(divergence) = divergence else {
         return Ok(());
     };
     let cwd = working_directory()?;
@@ -1108,6 +1121,32 @@ fn classify(path: &Path) -> Option<SourceFile> {
 mod tests {
     use super::*;
 
+    // Scopes of one process share no divergence.
+    #[test]
+    fn a_walk_refuses_only_the_divergence_it_is_given() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let top = repo_dir.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&top)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(top.join("a.ts"), "export const A = 1;\n").unwrap();
+        git(&["add", "a.ts"]);
+        std::fs::write(top.join("a.ts"), "export const A = 2;\n").unwrap();
+        let staged = Divergence::of(&ScanMode::Staged, &top).unwrap();
+        assert!(staged.is_some());
+        assert!(walk(&top, staged.as_ref()).is_err());
+        let (files, divergence) = discover(&ScanMode::All(top.clone())).unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(divergence.is_none());
+    }
+
     #[test]
     fn absolute_resolves_dots_by_name() {
         let path = absolute(Path::new("/r/ws"), Path::new("./src/../build/gen.rs"));
@@ -1352,8 +1391,13 @@ mod tests {
 
         let names: Vec<_> = discover(&ScanMode::All(top.join("app/vendored")))
             .expect("discover")
+            .0
             .into_iter()
-            .chain(discover(&ScanMode::All(top.join("app"))).expect("discover"))
+            .chain(
+                discover(&ScanMode::All(top.join("app")))
+                    .expect("discover")
+                    .0,
+            )
             .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
 

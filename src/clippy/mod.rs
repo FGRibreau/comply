@@ -42,12 +42,14 @@ pub fn is_available() -> bool {
 /// Clippy findings on `files`, remapped to comply rules.
 /// A git scope lints only the packages owning `files`.
 /// `index` places a file without a Cargo.toml in its crate.
+/// No source cargo compiles may diverge.
 #[must_use = "diagnostics from clippy must be reported"]
 pub fn lint_files(
     files: &[&SourceFile],
     config: &Config,
     index: &ImportIndex,
     unanalyzed: Unanalyzed<'_>,
+    divergence: Option<&crate::files::Divergence>,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -118,7 +120,7 @@ pub fn lint_files(
 
     // What cargo compiled must match the judged revision.
     let sources = compiled.iter().map(PathBuf::as_path);
-    crate::files::refuse_divergent(sources, "had cargo compile them")?;
+    crate::files::refuse_divergent(divergence, sources, "had cargo compile them")?;
     // Any pass's dep-info vouches for a file, even across workspaces.
     // It also lists what `include_str!` reads: only a module counts.
     let (read, uncompiled): (Vec<&SourceFile>, Vec<&SourceFile>) = judged

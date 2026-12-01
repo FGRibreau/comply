@@ -494,7 +494,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
 
-        let source_files =
+        let (source_files, _) =
             crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let config = Config::default();
@@ -715,7 +715,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
 
-        let source_files =
+        let (source_files, _) =
             crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let config = Config::default();

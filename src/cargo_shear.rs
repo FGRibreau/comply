@@ -47,8 +47,12 @@ pub fn is_available() -> bool {
 /// Run `cargo shear` on every workspace touched by `files` and return the
 /// remapped diagnostics. Files outside any workspace are skipped silently —
 /// shear can only operate on a real Cargo project root.
+/// No Rust file of a checked workspace may diverge.
 #[must_use = "diagnostics from cargo-shear must be reported"]
-pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
+pub fn lint_files(
+    files: &[&SourceFile],
+    divergence: Option<&crate::files::Divergence>,
+) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
@@ -60,7 +64,7 @@ pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
         }
     }
     for workspace in roots {
-        diagnostics.extend(lint_workspace(&workspace)?);
+        diagnostics.extend(lint_workspace(&workspace, divergence)?);
     }
     Ok(diagnostics)
 }
@@ -69,10 +73,14 @@ pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
 /// result. We `current_dir(workspace)` instead of passing it as a positional
 /// argument because shear honors `CARGO_MANIFEST_DIR` and the cwd more
 /// reliably than its `PATH` argument when invoked from a child process.
-fn lint_workspace(workspace: &Path) -> Result<Vec<Diagnostic>> {
+fn lint_workspace(
+    workspace: &Path,
+    divergence: Option<&crate::files::Divergence>,
+) -> Result<Vec<Diagnostic>> {
     // cargo-shear reads every Rust file of the workspace.
     let is_rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
-    crate::files::refuse_divergent_under(workspace, is_rust, "had cargo-shear read them")?;
+    let how = "had cargo-shear read them";
+    crate::files::refuse_divergent_under(divergence, workspace, is_rust, how)?;
     let mut cmd = Command::new("cargo");
     cmd.args(["shear", "--format=json"]).current_dir(workspace);
     let tool = format!("`cargo shear` in {}", crate::output::path_line(workspace));

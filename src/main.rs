@@ -144,7 +144,7 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             let files = changed_packages(&dir, count);
             let changed: Vec<&SourceFile> = files.iter().collect();
-            let programs = type_programs(&changed, dir.path()).unwrap();
+            let programs = type_programs(&changed, dir.path(), None).unwrap();
             assert_eq!(programs.len(), count);
         }
     }
@@ -155,7 +155,7 @@ mod tests {
         let over = PACKAGE_ROOTS.saturating_add(1);
         let files = changed_packages(&dir, over);
         let changed: Vec<&SourceFile> = files.iter().collect();
-        let Err(error) = type_programs(&changed, dir.path()) else {
+        let Err(error) = type_programs(&changed, dir.path(), None) else {
             panic!("{over} package roots were accepted");
         };
         let bound = format!("at most {PACKAGE_ROOTS}");
@@ -171,7 +171,7 @@ mod tests {
                 let unchanged = dir.path().join(format!("pkg-{package}/b.ts"));
                 std::fs::write(unchanged, "export const B = 1;\n").unwrap();
             }
-            let indexed = index_files(&files, dir.path()).unwrap();
+            let indexed = index_files(&files, dir.path(), None).unwrap();
             let unchanged = indexed
                 .iter()
                 .filter(|file| file.path.ends_with("b.ts"))
@@ -185,7 +185,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let over = PACKAGE_ROOTS.saturating_add(1);
         let files = changed_packages(&dir, over);
-        let Err(error) = index_files(&files, dir.path()) else {
+        let Err(error) = index_files(&files, dir.path(), None) else {
             panic!("{over} package roots were indexed");
         };
         let bound = format!("at most {PACKAGE_ROOTS}");
@@ -202,7 +202,7 @@ mod tests {
                 language: Language::Json,
             })
             .collect();
-        let indexed = index_files(&files, dir.path()).unwrap();
+        let indexed = index_files(&files, dir.path(), None).unwrap();
         assert_eq!(indexed.len(), files.len());
         assert!(
             indexed
@@ -222,7 +222,7 @@ mod tests {
             path: top,
             language: Language::Css,
         });
-        let indexed = index_files(&files, dir.path()).unwrap();
+        let indexed = index_files(&files, dir.path(), None).unwrap();
         let nested = indexed
             .iter()
             .filter(|file| file.path.ends_with("pkg-0/a.ts"))
@@ -237,7 +237,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
         let pruned = write_ts(&dir, "vendor/v.ts", "export const V = 1;\n");
         write_ts(&dir, "b.ts", "export const B = 1;\n");
-        let programs = type_programs(&[&pruned], dir.path()).unwrap();
+        let programs = type_programs(&[&pruned], dir.path(), None).unwrap();
         assert_eq!(programs.len(), 1);
         let paths: Vec<&std::path::Path> =
             programs[0].files.iter().map(|f| f.path.as_path()).collect();
@@ -255,7 +255,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("vendor/lib")).unwrap();
         let changed = write_ts(&dir, "vendor/lib/a.ts", "export const A = 1;\n");
         write_ts(&dir, "vendor/lib/b.ts", "export const B = 1;\n");
-        let indexed = index_files(&[changed], dir.path()).unwrap();
+        let indexed = index_files(&[changed], dir.path(), None).unwrap();
         let sibling = indexed
             .iter()
             .filter(|file| file.path.ends_with("lib/b.ts"));
@@ -277,11 +277,11 @@ mod tests {
     fn pruned_directories_past_the_bound_name_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let files = changed_hidden_dirs(&dir, PACKAGE_ROOTS);
-        assert!(index_files(&files, dir.path()).is_ok());
+        assert!(index_files(&files, dir.path(), None).is_ok());
         let dir = tempfile::TempDir::new().unwrap();
         let over = PACKAGE_ROOTS.saturating_add(1);
         let files = changed_hidden_dirs(&dir, over);
-        let Err(error) = index_files(&files, dir.path()) else {
+        let Err(error) = index_files(&files, dir.path(), None) else {
             panic!("{over} pruned directories were walked");
         };
         let bound = format!("at most {PACKAGE_ROOTS}");
@@ -786,7 +786,7 @@ fn lint_with_rules(
     should_emit_json: bool,
 ) -> Result<bool> {
     let mode = cli::ScanMode::All(path);
-    let discovered = files::discover(&mode)?;
+    let (discovered, divergence) = files::discover(&mode)?;
     if discovered.is_empty() {
         if should_emit_json {
             println!("[]");
@@ -806,7 +806,14 @@ fn lint_with_rules(
     let (diagnostics, project) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
         let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
         let mut timings = Timings::default();
-        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?
+        collect_all_diagnostics(
+            &discovered,
+            divergence.as_ref(),
+            &config,
+            &mut timings,
+            type_aware,
+            false,
+        )?
     } else {
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
         let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
@@ -846,7 +853,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
 
     let mode = files::resolve_revisions(cli.scan_mode())?;
     let t_discovery = Instant::now();
-    let discovered = files::discover(&mode)?;
+    let (discovered, divergence) = files::discover(&mode)?;
     timings.discovery = t_discovery.elapsed();
 
     if discovered.is_empty() {
@@ -890,6 +897,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
 
     let (diagnostics, project) = collect_all_diagnostics(
         &discovered,
+        divergence.as_ref(),
         &config,
         &mut timings,
         type_aware_rules_active(&discovered, &config),
@@ -1068,7 +1076,11 @@ fn package_roots<'a>(
 /// The files of each `changed` file's package root.
 /// Cross-file rules judge a change against its own package.
 /// Only a file they judge has its root walked.
-fn index_files(changed: &[SourceFile], cwd: &std::path::Path) -> Result<Vec<SourceFile>> {
+fn index_files(
+    changed: &[SourceFile],
+    cwd: &std::path::Path,
+    divergence: Option<&files::Divergence>,
+) -> Result<Vec<SourceFile>> {
     let judged: Vec<&SourceFile> = changed
         .iter()
         .filter(|file| file.language.is_judged_across_files())
@@ -1084,7 +1096,7 @@ fn index_files(changed: &[SourceFile], cwd: &std::path::Path) -> Result<Vec<Sour
             .filter_map(|file| files::pruned_ancestor(&top, &canonical(&file.path)));
         pruned.extend(ancestors);
         // Nested roots overlap; a file joins once.
-        let walked = files::discover(&cli::ScanMode::All(root.found_as))?;
+        let walked = files::walk(&root.found_as, divergence)?;
         indexed.extend(
             walked
                 .into_iter()
@@ -1101,7 +1113,7 @@ fn index_files(changed: &[SourceFile], cwd: &std::path::Path) -> Result<Vec<Sour
         return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
     }
     for dir in pruned {
-        let walked = files::discover(&cli::ScanMode::All(dir))?;
+        let walked = files::walk(&dir, divergence)?;
         indexed.extend(
             walked
                 .into_iter()
@@ -1126,13 +1138,14 @@ fn index_files(changed: &[SourceFile], cwd: &std::path::Path) -> Result<Vec<Sour
 fn type_programs(
     changed: &[&SourceFile],
     cwd: &std::path::Path,
+    divergence: Option<&files::Divergence>,
 ) -> Result<Vec<oxlint::TypeProgram>> {
     package_roots(changed, cwd)?
         .into_iter()
         .map(|(root, PackageRoot { files: owned, .. })| {
             let held: FxHashSet<std::path::PathBuf> =
                 owned.iter().map(|file| canonical(&file.path)).collect();
-            let others = files::discover(&cli::ScanMode::All(root))?
+            let others = files::walk(&root, divergence)?
                 .into_iter()
                 .filter(|file| file.language.is_typescript_family())
                 .filter(|file| !held.contains(&canonical(&file.path)));
@@ -1156,6 +1169,7 @@ fn type_programs(
 /// The project also returned holds the run's notes.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
+    divergence: Option<&files::Divergence>,
     config: &Config,
     timings: &mut Timings,
     type_aware: bool,
@@ -1171,7 +1185,7 @@ fn collect_all_diagnostics(
     let full_project_files: Vec<SourceFile>;
     let cwd = std::env::current_dir().unwrap_or_default();
     let index_refs: Vec<&SourceFile> = if is_partial {
-        full_project_files = index_files(discovered, &cwd)?;
+        full_project_files = index_files(discovered, &cwd, divergence)?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
@@ -1182,7 +1196,7 @@ fn collect_all_diagnostics(
             .iter()
             .filter(|f| f.language.is_typescript_family())
             .collect();
-        type_programs(&changed, &cwd)?
+        type_programs(&changed, &cwd, divergence)?
     } else {
         Vec::new()
     };
@@ -1242,6 +1256,7 @@ fn collect_all_diagnostics(
             if !by_lang.rs.is_empty() {
                 diags.extend(lint_rust(
                     &by_lang.rs,
+                    divergence,
                     config,
                     &project,
                     timings,
@@ -1387,6 +1402,7 @@ fn require_linter(
 /// and naming concerns that clippy doesn't model.
 fn lint_rust(
     rs_files: &[&SourceFile],
+    divergence: Option<&files::Divergence>,
     config: &Config,
     project: &std::sync::Arc<crate::project::ProjectCtx>,
     timings: &mut Timings,
@@ -1429,13 +1445,19 @@ fn lint_rust(
     let clippy_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            clippy::lint_files(rs_files, config, project.import_index(), unanalyzed),
+            clippy::lint_files(
+                rs_files,
+                config,
+                project.import_index(),
+                unanalyzed,
+                divergence,
+            ),
             t.elapsed(),
         )
     };
     let shear_phase = || -> PhaseOut {
         let t = Instant::now();
-        (cargo_shear::lint_files(rs_files), t.elapsed())
+        (cargo_shear::lint_files(rs_files, divergence), t.elapsed())
     };
     let project2 = std::sync::Arc::clone(project);
     let engine_phase = || -> PhaseOut {
