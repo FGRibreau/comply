@@ -4875,7 +4875,47 @@ fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
         assert!(findings.is_empty(), "{config}: {findings:?}");
         assert!(stderr.contains(".cargo/config.toml"), "{config}: {stderr}");
         assert!(stderr.contains(flag), "{config}: {stderr}");
+        assert!(stderr.contains("[lints]"), "{config}: {stderr}");
     }
+}
+
+// A level that hides nothing is no reason to refuse.
+#[test]
+fn a_level_that_hides_nothing_in_the_rustflags_is_kept() {
+    let config = "[build]\nrustflags = [\"-Wunused\", \"-Dunused_must_use\"]\n";
+    let (code, findings, stderr) =
+        clippy_findings(&[(".cargo/config.toml", config), ("src/lib.rs", LEN_ZERO)]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(!findings.is_empty(), "{stderr}");
+}
+
+// Under HOME, `~/.cargo` is an ancestor too.
+// It is also the global config.
+// It is named once, with the global remedy.
+#[test]
+fn a_global_cargo_config_hiding_lints_is_named_once() {
+    let home = TempDir::new().unwrap();
+    let cargo_home = home.path().join(".cargo");
+    fs::create_dir_all(&cargo_home).unwrap();
+    let hiding = "[build]\nrustflags = [\"-Awarnings\"]\n";
+    fs::write(cargo_home.join("config.toml"), hiding).unwrap();
+    let project = home.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[workspace]\n";
+    fs::write(project.join("Cargo.toml"), manifest).unwrap();
+    fs::write(project.join("src/lib.rs"), LEN_ZERO).unwrap();
+    let output = common::comply()
+        .current_dir(&project)
+        .env("HOME", home.path())
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_TARGET_DIR", project.join("target"))
+        .arg(".")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.matches("config.toml").count(), 1, "{stderr}");
+    assert!(stderr.contains("every project"), "{stderr}");
 }
 
 /// A crate whose `sqlx::query!` asks a database at build time.

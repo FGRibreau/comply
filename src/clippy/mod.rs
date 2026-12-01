@@ -347,48 +347,74 @@ pub(crate) fn drop_inherited_rustflags(cmd: &mut Command) {
     }
 }
 
-/// Refuses the cargo configs that set lint levels in rustflags.
+/// Refuses the cargo configs whose rustflags hide findings.
 /// Cargo reads one in each directory above its cwd.
-/// It then reads the one in `CARGO_HOME`.
+/// It then reads the one in `CARGO_HOME`, the global one.
 pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read the current directory")?;
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
-    let dirs = cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home);
-    let mut found = Vec::new();
-    for path in dirs.flat_map(|dir| [dir.join("config"), dir.join("config.toml")]) {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err).context(format!("failed to read {}", path.display())),
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
+        .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
+    let mut seen = FxHashSet::default();
+    // Under HOME, `~/.cargo` is an ancestor too.
+    let dirs = cwd
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home.clone())
+        .filter(|dir| seen.insert(dir.clone()));
+    let (mut project, mut global) = (Vec::new(), Vec::new());
+    for dir in dirs {
+        let found = if home.as_ref() == Some(&dir) {
+            &mut global
+        } else {
+            &mut project
         };
-        // Cargo itself refuses a config it cannot parse.
-        let flags = text
-            .parse::<toml::Table>()
-            .map(|config| lint_level_flags(&config))
-            .unwrap_or_default();
-        if !flags.is_empty() {
-            found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
+        for path in [dir.join("config"), dir.join("config.toml")] {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => return Err(err).context(format!("failed to read {}", path.display())),
+            };
+            // Cargo itself refuses a config it cannot parse.
+            let flags = text
+                .parse::<toml::Table>()
+                .map(|config| hiding_flags(&config))
+                .unwrap_or_default();
+            if !flags.is_empty() {
+                found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
+            }
         }
     }
-    if found.is_empty() {
+    let mut remedies = Vec::new();
+    if !project.is_empty() {
+        remedies.push(format!(
+            "{}: set lint levels in the [lints] table of Cargo.toml instead",
+            project.join(", ")
+        ));
+    }
+    if !global.is_empty() {
+        remedies.push(format!(
+            "{}: this global config reaches every project, so drop these flags from it",
+            global.join(", ")
+        ));
+    }
+    if remedies.is_empty() {
         return Ok(());
     }
     Err(crate::toolchain::ToolchainError::Unusable {
         what: format!(
-            "these cargo configs set a lint level in rustflags, so clippy would not report \
-             the levels the code sets: {}. Set lint levels in the [lints] table of Cargo.toml \
-             instead",
-            found.join(", ")
+            "these cargo configs allow or cap lints in rustflags, so clippy would hide \
+             findings. {}",
+            remedies.join(". ")
         ),
     }
     .into())
 }
 
-/// The lint-level flags in a cargo config's rustflags.
+/// The flags in a cargo config's rustflags that hide findings.
 /// Both `build` and every `target` table carry them.
-fn lint_level_flags(config: &toml::Table) -> Vec<String> {
+fn hiding_flags(config: &toml::Table) -> Vec<String> {
     let build = config.get("build").and_then(|build| build.get("rustflags"));
     let targets = config
         .get("target")
@@ -400,7 +426,7 @@ fn lint_level_flags(config: &toml::Table) -> Vec<String> {
         .into_iter()
         .chain(targets)
         .flat_map(rustflags_words)
-        .filter(|flag| is_lint_level_flag(flag))
+        .filter(|flag| is_hiding_flag(flag))
         .collect()
 }
 
@@ -417,20 +443,11 @@ fn rustflags_words(value: &toml::Value) -> Vec<String> {
     }
 }
 
-/// Whether `word` sets or caps a lint level.
-/// `-Awarnings` is one.
-fn is_lint_level_flag(word: &str) -> bool {
-    const SHORT: [&str; 4] = ["-A", "-W", "-D", "-F"];
-    const LONG: [&str; 6] = [
-        "--allow",
-        "--warn",
-        "--deny",
-        "--forbid",
-        "--force-warn",
-        "--cap-lints",
-    ];
-    SHORT.iter().any(|short| word.starts_with(short))
-        || LONG.iter().any(|long| {
+/// Whether `word` allows or caps lints, as `-Awarnings` does.
+/// A warn, deny or forbid hides nothing.
+fn is_hiding_flag(word: &str) -> bool {
+    word.starts_with("-A")
+        || ["--allow", "--cap-lints"].iter().any(|long| {
             word.strip_prefix(long)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
         })
@@ -1022,19 +1039,21 @@ mod tests {
         }
     }
 
-    // Only lint levels count, never codegen or cfg flags.
+    // Only an allow or a cap hides a finding.
+    // Other levels, codegen and cfg flags never count.
     #[test]
-    fn lint_level_flags_skip_every_other_rustc_flag() {
+    fn hiding_flags_are_only_allows_and_caps() {
         let config: toml::Table = "[build]\n\
-             rustflags = [\"-C\", \"target-cpu=native\", \"--cfg\", \"tokio_unstable\", \"-Dwarnings\"]\n\
+             rustflags = [\"-C\", \"target-cpu=native\", \"--cfg\", \"x\", \"-Dwarnings\", \"-Aunused\"]\n\
              [target.x86_64-unknown-linux-gnu]\n\
-             rustflags = \"-W clippy::all --cap-lints=warn -L native=/opt --deny=unused\"\n"
+             rustflags = \"-W clippy::all --cap-lints=warn -L native=/opt --deny=unused \
+             --allow=dead_code --force-warn=unused -F unsafe_code\"\n"
             .parse()
             .unwrap();
-        let flags = lint_level_flags(&config);
+        let flags = hiding_flags(&config);
         assert_eq!(
             flags,
-            ["-Dwarnings", "-W", "--cap-lints=warn", "--deny=unused"],
+            ["-Aunused", "--cap-lints=warn", "--allow=dead_code"],
             "{flags:?}"
         );
     }
