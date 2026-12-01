@@ -1335,7 +1335,7 @@ mod tests {
         files: &[(&str, &str)],
         target_rel: &str,
     ) -> (TempDir, Vec<Diagnostic>) {
-        run_on_project_inner(package_json, Config::default(), files, target_rel)
+        run_on_project_inner(package_json, Vec::new(), files, target_rel)
     }
 
     fn run_on_project_with_entrypoints(
@@ -1343,14 +1343,7 @@ mod tests {
         files: &[(&str, &str)],
         target_rel: &str,
     ) -> (TempDir, Vec<Diagnostic>) {
-        // A minimal package.json anchors project_root at the TempDir root so
-        // entrypoints globs like "src/api/server.ts" resolve correctly.
-        run_on_project_inner(
-            Some(r#"{"name":"test"}"#),
-            Config::with_entrypoints(entrypoints),
-            files,
-            target_rel,
-        )
+        run_on_project_inner(Some(r#"{"name":"test"}"#), entrypoints, files, target_rel)
     }
 
     fn run_on_project_with_pkg_and_entrypoints(
@@ -1359,21 +1352,17 @@ mod tests {
         files: &[(&str, &str)],
         target_rel: &str,
     ) -> (TempDir, Vec<Diagnostic>) {
-        run_on_project_inner(
-            Some(package_json),
-            Config::with_entrypoints(entrypoints),
-            files,
-            target_rel,
-        )
+        run_on_project_inner(Some(package_json), entrypoints, files, target_rel)
     }
 
     fn run_on_project_inner(
         package_json: Option<&str>,
-        config: Config,
+        entrypoints: Vec<String>,
         files: &[(&str, &str)],
         target_rel: &str,
     ) -> (TempDir, Vec<Diagnostic>) {
         let dir = TempDir::new().unwrap();
+        let config = Config::with_entrypoints(dir.path(), entrypoints);
         if let Some(package_json) = package_json {
             fs::write(dir.path().join("package.json"), package_json).unwrap();
         }

@@ -346,6 +346,45 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 }
 
 #[test]
+fn staged_monorepo_reads_globs_from_the_package_comply_toml() {
+    // A root pre-commit hook lints a package with a comply.toml.
+    // Its globs start at the package, not the repository root.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("README.md"), "monorepo\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let package = root.join("packages/api");
+    fs::create_dir_all(package.join("src/gen")).unwrap();
+    fs::write(
+        package.join("comply.toml"),
+        "[overrides.\"src/gen/**\"]\ndisable = [\"no-nested-ternary\"]\n",
+    )
+    .unwrap();
+    let ternary = "export const x = a ? b ? 1 : 2 : 3;\n";
+    fs::write(package.join("src/gen/a.ts"), ternary).unwrap();
+    fs::write(package.join("src/b.ts"), ternary).unwrap();
+    git(root, &["add", "-A"]);
+
+    for cwd in [root, package.as_path()] {
+        common::comply()
+            .current_dir(cwd)
+            .arg("--staged")
+            .assert()
+            .stdout(predicate::str::is_match(r"src/b\.ts:\S+ error \[no-nested-ternary\]").unwrap())
+            .stdout(
+                predicate::str::is_match(r"gen/a\.ts:\S+ error \[no-nested-ternary\]")
+                    .unwrap()
+                    .not(),
+            );
+    }
+}
+
+#[test]
 fn diff_only_survives_a_non_utf8_file_in_the_diff_issue_8502() {
     // `--staged --diff-only` is the pre-commit gate. A repository that commits
     // an ISO-8859-1 CSV on purpose (0xE9 = `é`) puts undecodable bytes in the

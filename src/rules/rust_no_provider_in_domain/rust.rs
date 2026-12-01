@@ -139,7 +139,7 @@ fn provider_named_by(
 /// code, or no provider is configured, so there is nothing to report.
 fn resolve_scope(ctx: &CheckCtx) -> Option<Vec<String>> {
     let domain_globs = ctx.config.string_list(super::META.id, "domain_globs", ctx.lang);
-    if !crate::rules::path_utils::matches_any_glob(ctx.path, &domain_globs) {
+    if !crate::rules::path_utils::matches_any_glob(ctx.config.glob_path(ctx.path), &domain_globs) {
         return None;
     }
     let providers: Vec<String> = ctx

@@ -655,6 +655,43 @@ mod tests {
         }
     }
 
+    /// The LSP lints absolute paths against the workspace `comply.toml`.
+    #[test]
+    fn in_memory_lint_reads_globs_from_the_config_directory() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            workspace.path().join("comply.toml"),
+            "[overrides.\"src/gen/**\"]\ndisable = [\"no-nested-ternary\"]\n\n\
+             [rules.no-nullish-default-on-input]\npaths = [\"src/handlers/**\"]\n",
+        )
+        .unwrap();
+        let config = crate::config::Config::load_from(workspace.path()).unwrap();
+        let dispatch = super::build_dispatch_for_lsp(Language::TypeScript, &config);
+        let fires = |rel: &str, source: &str, rule_id: &str| {
+            let path = workspace.path().join(rel);
+            super::lint_in_memory_with_dispatch(
+                &path,
+                Language::TypeScript,
+                source,
+                &config,
+                &dispatch,
+                None,
+            )
+            .iter()
+            .any(|diagnostic| diagnostic.rule_id == rule_id)
+        };
+        let ternary = "export const x = a ? b ? 1 : 2 : 3;\n";
+        assert!(!fires("src/gen/a.ts", ternary, "no-nested-ternary"));
+        assert!(fires("src/b.ts", ternary, "no-nested-ternary"));
+        let nullish = "export function f(x: number) { const v = x ?? 0; return v; }\n";
+        assert!(fires(
+            "src/handlers/a.ts",
+            nullish,
+            "no-nullish-default-on-input"
+        ));
+        assert!(!fires("src/b.ts", nullish, "no-nullish-default-on-input"));
+    }
+
     #[test]
     fn next_no_assign_module_variable_gated_off_outside_nextjs() {
         let meta = &crate::rules::next_no_assign_module_variable::META;

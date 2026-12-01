@@ -8,6 +8,9 @@
 # `comply config print` writes this exact file back to stdout, so
 # `comply config init > comply.toml` seeds a project with the same
 # defaults, comments included.
+#
+# Globs and paths start at the directory holding `comply.toml`,
+# in the CLI and in the LSP.
 
 # ---------------------------------------------------------------
 # Additional import-graph roots for dead-export / unused-file.

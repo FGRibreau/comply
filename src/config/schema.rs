@@ -7,7 +7,8 @@
 //!     - `<threshold-key> = <value>` — rule-specific knobs (max, min, etc.)
 //!
 //! - `[overrides."<glob>"]` — per-path overrides matched against the
-//!   diagnostic's file path. Repeat for as many globs as needed.
+//!   diagnostic's file path, relative to the directory of `comply.toml`.
+//!   Repeat for as many globs as needed.
 //!     - `disable = ["rule-id-1", "rule-id-2"]` — silence these rules
 //!       when the file matches the glob
 //!     - Threshold overrides per rule are not supported in v2.6 — they

@@ -3122,6 +3122,8 @@ pub struct ProjectCtx {
     pub detected_frameworks: Vec<&'static FrameworkDef>,
     /// User-configured entrypoints globs (from `comply.toml`). Empty by default.
     pub entrypoint_globs: Vec<String>,
+    /// Directory of `comply.toml`, where its globs start.
+    pub config_dir: Option<PathBuf>,
 
     // Per-manifest caches, keyed by the *directory* that contains the
     // manifest. Mutex over HashMap is sufficient: contention is low (same
@@ -3475,6 +3477,7 @@ impl ProjectCtx {
             framework,
             detected_frameworks,
             entrypoint_globs: config.entrypoints().to_vec(),
+            config_dir: config.dir().map(Path::to_path_buf),
             ..Self::default()
         };
 
@@ -3579,7 +3582,8 @@ impl ProjectCtx {
             {
                 candidates.extend(crate::files::discover_declaration_files(root));
             }
-            GeneratedShapeIndex::build(&candidates, globs, self.project_root.as_deref())
+            let config_dir = self.config_dir.as_deref();
+            GeneratedShapeIndex::build(&candidates, globs, config_dir, self.project_root.as_deref())
         })
     }
 
@@ -3989,35 +3993,13 @@ impl ProjectCtx {
     }
 
     /// True if `path` matches any user-configured entrypoints glob.
-    /// Relativizes `path` against `project_root` (or CWD as fallback) before
-    /// glob matching — same anchor as the rest of the import-graph logic.
+    /// The globs start at the directory of `comply.toml`.
     pub fn entrypoints_contains(&self, path: &Path) -> bool {
-        use globset::Glob;
         if self.entrypoint_globs.is_empty() {
             return false;
         }
-        let anchor = self
-            .project_root
-            .as_deref()
-            .and_then(|r| std::fs::canonicalize(r).ok())
-            .or_else(|| std::env::current_dir().ok());
-        let rel: std::borrow::Cow<Path> = if path.is_absolute() {
-            anchor
-                .as_deref()
-                .and_then(|a| path.strip_prefix(a).ok().map(|p| p.to_path_buf()))
-                .map(std::borrow::Cow::Owned)
-                .unwrap_or_else(|| std::borrow::Cow::Borrowed(path))
-        } else {
-            std::borrow::Cow::Borrowed(path.strip_prefix("./").unwrap_or(path))
-        };
-        for pattern in &self.entrypoint_globs {
-            if let Ok(glob) = Glob::new(pattern)
-                && glob.compile_matcher().is_match(rel.as_ref())
-            {
-                return true;
-            }
-        }
-        false
+        let relative = crate::config::path_for_globs(self.config_dir.as_deref(), path);
+        crate::rules::path_utils::matches_any_glob(relative, &self.entrypoint_globs)
     }
 
     pub fn framework_entry_dirs(&self) -> impl Iterator<Item = &str> {

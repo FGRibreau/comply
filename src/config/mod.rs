@@ -39,6 +39,7 @@ use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 
 use crate::files::Language;
+use crate::rules::path_utils::{canonicalize_cached, normalize_lexical};
 
 type LangConfigMap = FxHashMap<String, FxHashMap<Language, FxHashMap<String, toml::Value>>>;
 
@@ -98,6 +99,13 @@ impl Config {
         self.dir.as_deref()
     }
 
+    /// `path` as the globs of `comply.toml` read it.
+    /// See [`path_for_globs`].
+    #[must_use]
+    pub fn glob_path(&self, path: &Path) -> PathBuf {
+        path_for_globs(self.dir(), path)
+    }
+
     /// Return the embedded `defaults.toml` verbatim — used by
     /// `comply config init` to seed a project's `comply.toml`.
     /// Returning the raw file preserves comments, section ordering,
@@ -113,7 +121,7 @@ impl Config {
         self.raw.theme.as_deref()
     }
 
-    /// User-configured additional graph roots (globs relative to project root).
+    /// User-configured additional graph roots (globs relative to `comply.toml`).
     #[must_use]
     pub fn entrypoints(&self) -> &[String] {
         &self.raw.entrypoints
@@ -141,25 +149,8 @@ impl Config {
         if self.glob_matcher.is_empty() {
             return true;
         }
-        // Override globs are relative (e.g. `src/foo/**`). File paths arrive
-        // in two forms:
-        //   - `./src/foo.ts`  from the engine walker  → strip leading `./`
-        //   - `/abs/path/src/foo.ts` from cross-file rules (unused-file)
-        //     that store canonicalized absolute paths in the import index
-        //     → relativize against CWD (comply is always invoked from the
-        //     project root, which is where comply.toml and the override
-        //     globs are anchored).
-        let abs_relative: Option<PathBuf> = if file_path.is_absolute() {
-            std::env::current_dir()
-                .ok()
-                .and_then(|cwd| file_path.strip_prefix(&cwd).ok().map(|r| r.to_path_buf()))
-        } else {
-            None
-        };
-        let relative: &Path = abs_relative
-            .as_deref()
-            .unwrap_or_else(|| file_path.strip_prefix("./").unwrap_or(file_path));
-        for idx in self.glob_matcher.matches(relative) {
+        // Override globs start at the directory of `comply.toml`.
+        for idx in self.glob_matcher.matches(self.glob_path(file_path)) {
             if self.disable_lists[idx].iter().any(|d| d == rule_id) {
                 return false;
             }
@@ -443,6 +434,30 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
     Ok(lang_config)
 }
 
+/// `path` relative to `config_dir`, the directory of `comply.toml`.
+/// Relative inputs start at the current directory.
+/// Without `comply.toml`, that directory is the base.
+/// A path outside the base stays absolute.
+pub(crate) fn path_for_globs(config_dir: Option<&Path>, path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let absolute = normalize_lexical(&cwd.join(path));
+    let base = normalize_lexical(&cwd.join(config_dir.unwrap_or(&cwd)));
+    relative_inside(&absolute, &base).unwrap_or(absolute)
+}
+
+/// `path` relative to `base`, even through a symlinked prefix.
+fn relative_inside(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(base) {
+        return Some(relative.to_path_buf());
+    }
+    let canonical_base = canonicalize_cached(base);
+    let canonical_path = canonicalize_cached(path);
+    canonical_path
+        .strip_prefix(canonical_base)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
 /// Walk up from `start` looking for `comply.toml`. Returns the absolute
 /// path to the file if one is found, or `None` if we hit the filesystem
 /// root without finding one.
@@ -539,10 +554,12 @@ mod serialize_impl {
 #[cfg(test)]
 impl Config {
     /// Build a default `Config` with the given entrypoints globs set.
+    /// They start at `dir`, as from a `comply.toml` there.
     /// Used by `dead-export` and `unused-file` regression tests.
-    pub fn with_entrypoints(globs: Vec<String>) -> Self {
+    pub fn with_entrypoints(dir: &Path, globs: Vec<String>) -> Self {
         let mut cfg = Self::default();
         cfg.raw.entrypoints = globs;
+        cfg.dir = Some(dir.to_path_buf());
         cfg
     }
 }
@@ -552,6 +569,64 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The config of a `comply.toml` in the current directory.
+    /// `Config::load_from(".")` sets `dir` to `.` the same way.
+    fn config_here(toml_text: &str) -> Config {
+        let user: ComplyToml = toml::from_str(toml_text).unwrap();
+        let mut cfg = Config::from_raw(merge(defaults::build_default_config(), user)).unwrap();
+        cfg.dir = Some(PathBuf::from("."));
+        cfg
+    }
+
+    #[test]
+    fn glob_paths_start_at_the_config_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let package = cwd.join("packages/api");
+        let spellings = [
+            PathBuf::from("./packages/api/src/x.ts"),
+            PathBuf::from("packages/api/src/x.ts"),
+            package.join("src/x.ts"),
+        ];
+        // `load_from` keeps a relative dir from a relative start.
+        for config_dir in [package.as_path(), Path::new("packages/api")] {
+            for path in &spellings {
+                let relative = path_for_globs(Some(config_dir), path);
+                assert_eq!(relative, Path::new("src/x.ts"), "{config_dir:?} {path:?}");
+            }
+        }
+        // A file outside the directory keeps its absolute path.
+        let outside = path_for_globs(Some(&package), Path::new("tools/y.ts"));
+        assert_eq!(outside, cwd.join("tools/y.ts"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_paths_see_through_a_symlinked_config_dir() {
+        let workspace = TempDir::new().unwrap();
+        let real = workspace.path().join("real");
+        fs::create_dir_all(real.join("src")).unwrap();
+        let link = workspace.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = real.join("src/x.ts");
+        fs::write(&file, "").unwrap();
+        assert_eq!(path_for_globs(Some(&link), &file), Path::new("src/x.ts"));
+    }
+
+    #[test]
+    fn override_globs_start_at_the_config_dir_not_the_cwd() {
+        let project = TempDir::new().unwrap();
+        fs::write(
+            project.path().join("comply.toml"),
+            "[overrides.\"src/gen/**\"]\ndisable = [\"rust-no-unwrap\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(project.path()).unwrap();
+        let in_config_dir = project.path().join("src/gen/a.rs");
+        assert!(!cfg.is_rule_enabled("rust-no-unwrap", &in_config_dir));
+        // Relative to the cwd, so outside the config dir.
+        assert!(cfg.is_rule_enabled("rust-no-unwrap", Path::new("src/gen/a.rs")));
+    }
 
     #[test]
     #[should_panic(expected = "[rules.\"no-clones\"] min_distinct_trigrams")]
@@ -761,27 +836,19 @@ mod tests {
 
     #[test]
     fn glob_override_disables_rule_only_for_matching_paths() {
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("comply.toml");
-        fs::write(
-            &cfg_path,
+        let cfg = config_here(
             r#"
             [overrides."tests/**"]
             disable = ["rust-no-unwrap"]
             "#,
-        )
-        .unwrap();
-        let cfg = Config::load_from(tmp.path()).unwrap();
+        );
         assert!(!cfg.is_rule_enabled("rust-no-unwrap", Path::new("tests/foo.rs")));
         assert!(cfg.is_rule_enabled("rust-no-unwrap", Path::new("src/foo.rs")));
     }
 
     #[test]
     fn override_matches_regardless_of_dot_slash_prefix() {
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("comply.toml");
-        fs::write(
-            &cfg_path,
+        let cfg = config_here(
             r#"
             [overrides."src/api/errors/from-database.ts"]
             disable = ["intermediate-variables"]
@@ -789,9 +856,7 @@ mod tests {
             [overrides."src/api/test-helpers/**"]
             disable = ["rust-no-unwrap"]
             "#,
-        )
-        .unwrap();
-        let cfg = Config::load_from(tmp.path()).unwrap();
+        );
         // Engine reports paths with a `./` prefix; the unprefixed override
         // key must still match (the issue's reproducer).
         assert!(!cfg.is_rule_enabled(
@@ -811,17 +876,12 @@ mod tests {
 
     #[test]
     fn dot_slash_prefixed_override_key_still_matches() {
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("comply.toml");
-        fs::write(
-            &cfg_path,
+        let cfg = config_here(
             r#"
             [overrides."./src/api/errors/from-database.ts"]
             disable = ["intermediate-variables"]
             "#,
-        )
-        .unwrap();
-        let cfg = Config::load_from(tmp.path()).unwrap();
+        );
         assert!(!cfg.is_rule_enabled(
             "intermediate-variables",
             Path::new("./src/api/errors/from-database.ts")
@@ -834,7 +894,7 @@ mod tests {
 
     // Regression for #496: unused-file stores canonical absolute paths in the
     // import index. Override globs are relative. is_rule_enabled must relativize
-    // absolute paths against CWD so the glob still fires.
+    // absolute paths against the directory of comply.toml so the glob still fires.
     #[test]
     fn absolute_path_override_matches_relative_glob() {
         let tmp = TempDir::new().unwrap();
@@ -849,17 +909,16 @@ mod tests {
         let cfg = Config::load_from(tmp.path()).unwrap();
 
         // Simulate what unused-file emits: an absolute canonical path.
-        // We compute one by canonicalizing a known path under CWD. We use
-        // the test tmp dir itself to build a plausible absolute path.
-        let cwd = std::env::current_dir().unwrap();
-        let abs_path = cwd.join("src/app/components/data-table/body.tsx");
+        // On macOS the canonical temp dir differs from `tmp.path()`.
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let abs_path = root.join("src/app/components/data-table/body.tsx");
         assert!(
             !cfg.is_rule_enabled("unused-file", &abs_path),
             "absolute path inside overridden glob must disable the rule"
         );
 
         // A file outside the override must still be enabled.
-        let abs_other = cwd.join("src/app/other/file.tsx");
+        let abs_other = root.join("src/app/other/file.tsx");
         assert!(
             cfg.is_rule_enabled("unused-file", &abs_other),
             "absolute path outside overridden glob must keep the rule enabled"

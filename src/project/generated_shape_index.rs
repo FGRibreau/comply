@@ -56,12 +56,18 @@ pub struct GeneratedShapeIndex {
 
 impl GeneratedShapeIndex {
     /// Read every generated file among `candidates` and flatten its object
-    /// types. `root` anchors the `origin` display paths; `None` leaves them
+    /// types. `globs` start at `config_dir`, the directory of `comply.toml`.
+    /// `root` anchors the `origin` display paths; `None` leaves them
     /// absolute.
-    pub fn build(candidates: &[PathBuf], globs: &[String], root: Option<&Path>) -> Self {
+    pub fn build(
+        candidates: &[PathBuf],
+        globs: &[String],
+        config_dir: Option<&Path>,
+        root: Option<&Path>,
+    ) -> Self {
         let mut generated: Vec<&PathBuf> = candidates
             .iter()
-            .filter(|path| is_generated_output(path, globs))
+            .filter(|path| is_generated_output(path, globs, config_dir))
             .collect();
         // Two candidate sources (the linted set and the declaration-file walk)
         // can name the same file, and their order is the walk's, not the disk's.
@@ -118,11 +124,12 @@ impl GeneratedShapeIndex {
 /// `openapi-ts.config.ts` sits under a `**/openapi*.ts` glob — and reading a
 /// config's option types as a contract would put every project's `Options` type
 /// up for redeclaration.
-fn is_generated_output(path: &Path, globs: &[String]) -> bool {
+fn is_generated_output(path: &Path, globs: &[String], config_dir: Option<&Path>) -> bool {
     if crate::rules::path_utils::is_config_file(path) {
         return false;
     }
-    crate::rules::path_utils::matches_any_glob(path, globs)
+    let relative = crate::config::path_for_globs(config_dir, path);
+    crate::rules::path_utils::matches_any_glob(relative, globs)
         || crate::rules::file_ctx::is_generated_path(path)
 }
 
@@ -268,7 +275,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(name);
         std::fs::write(&path, source).expect("write fixture");
-        let index = GeneratedShapeIndex::build(&[path], &["**/*.ts".to_string()], Some(dir.path()));
+        let index = GeneratedShapeIndex::build(
+            &[path],
+            &["**/*.ts".to_string()],
+            Some(dir.path()),
+            Some(dir.path()),
+        );
         (dir, index)
     }
 
@@ -355,6 +367,7 @@ mod tests {
             &[path],
             &["**/database.types.ts".to_string()],
             Some(dir.path()),
+            Some(dir.path()),
         );
         assert!(index.is_empty());
     }
@@ -370,8 +383,12 @@ mod tests {
             "export interface Options { input: string; output: string }",
         )
         .unwrap();
-        let index =
-            GeneratedShapeIndex::build(&[path], &["**/openapi*.ts".to_string()], Some(dir.path()));
+        let index = GeneratedShapeIndex::build(
+            &[path],
+            &["**/openapi*.ts".to_string()],
+            Some(dir.path()),
+            Some(dir.path()),
+        );
         assert!(index.is_empty());
     }
 
@@ -382,7 +399,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("api.generated.ts");
         std::fs::write(&path, "export interface User { id: string; email: string }").unwrap();
-        let index = GeneratedShapeIndex::build(&[path], &[], Some(dir.path()));
+        let index = GeneratedShapeIndex::build(&[path], &[], Some(dir.path()), Some(dir.path()));
         assert!(index.covering(&field_set(&["id", "email"])).is_some());
     }
 }

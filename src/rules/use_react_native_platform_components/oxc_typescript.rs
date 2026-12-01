@@ -92,7 +92,8 @@ impl OxcCheck for Check {
             return;
         }
 
-        let path = ctx.path.to_string_lossy();
+        let glob_path = ctx.config.glob_path(ctx.path);
+        let path = glob_path.to_string_lossy();
         let is_android_file = path_matches(ctx, "android_path_patterns", &path);
         let is_ios_file = !is_android_file && path_matches(ctx, "ios_path_patterns", &path);
 

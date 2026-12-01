@@ -24,7 +24,7 @@ thread_local! {
 
 /// `std::fs::canonicalize(p)` with a per-thread memo, falling back to `p`
 /// itself on error (same as the previous inline `unwrap_or_else`).
-fn canonicalize_cached(p: &Path) -> PathBuf {
+pub(crate) fn canonicalize_cached(p: &Path) -> PathBuf {
     CANON_CACHE.with(|c| {
         if let Some(v) = c.borrow().get(p) {
             return v.clone();

@@ -226,6 +226,8 @@ min = 3
 max = 4
 ```
 
+Globs and paths in comply.toml (`[overrides."<glob>"]`, `entrypoints`, rule options such as `paths` or `domain_globs`) start at the directory holding comply.toml. A file matches the same globs whether comply names it `./src/x.ts`, `src/x.ts` or by its absolute path, and in the LSP.
+
 comply.toml is also the single source of clippy's configuration. Any `clippy.toml` key goes under `[clippy]`, copied as-is into the file comply hands to clippy:
 
 ```toml

@@ -240,3 +240,175 @@ fn runtime_idiom_rules_are_opt_in_and_configurable() {
         "{configured}"
     );
 }
+
+/// A Supabase row type, read through a glob with no `**/`.
+const SUPABASE_ROWS: &str = "export type Database = {\n  public: {\n    Tables: {\n      profiles: {\n        Row: {\n          id: string\n          email: string\n          full_name: string | null\n          created_at: string\n        }\n      }\n    }\n  }\n}\n";
+
+/// A hand-written copy of every field of the row.
+const PROFILE_COPY: &str = "export interface Profile {\n  id: string;\n  email: string;\n  full_name: string | null;\n  created_at: string;\n}\n";
+
+/// One `comply.toml` glob and the verdict it decides.
+struct GlobCase {
+    rule: &'static str,
+    /// `{glob}` stands for the glob under test.
+    toml: &'static str,
+    glob: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    /// The file or directory handed to `comply rules`.
+    target: &'static str,
+    should_fire_when_matched: bool,
+}
+
+const GLOB_CASES: &[GlobCase] = &[
+    GlobCase {
+        rule: "no-nested-ternary",
+        toml: "[overrides.\"{glob}\"]\ndisable = [\"no-nested-ternary\"]\n",
+        glob: "src/gen/**",
+        files: &[("src/gen/a.ts", "export const x = a ? b ? 1 : 2 : 3;\n")],
+        target: "src/gen/a.ts",
+        should_fire_when_matched: false,
+    },
+    GlobCase {
+        rule: "no-nullish-default-on-input",
+        toml: "[rules.no-nullish-default-on-input]\npaths = [\"{glob}\"]\n",
+        glob: "src/handlers/**",
+        files: &[(
+            "src/handlers/a.ts",
+            "export function f(x: number) { const v = x ?? 0; return v; }\n",
+        )],
+        target: "src/handlers/a.ts",
+        should_fire_when_matched: true,
+    },
+    GlobCase {
+        rule: "jsdoc-missing-example",
+        toml: "[rules.jsdoc-missing-example]\npublic_patterns = [\"{glob}\"]\n",
+        glob: "src/api/**",
+        files: &[(
+            "src/api/a.ts",
+            "/**\n * Adds two numbers.\n */\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n",
+        )],
+        target: "src/api/a.ts",
+        should_fire_when_matched: true,
+    },
+    GlobCase {
+        rule: "rust-no-provider-in-domain",
+        toml: "[rules.rust-no-provider-in-domain]\ndomain_globs = [\"{glob}\"]\n",
+        glob: "src/domain/**",
+        files: &[("src/domain/a.rs", "fn release_stripe_customer() {}\n")],
+        target: "src/domain/a.rs",
+        should_fire_when_matched: true,
+    },
+    GlobCase {
+        rule: "use-react-native-platform-components",
+        toml: "[rules.use-react-native-platform-components]\nandroid_path_patterns = [\"{glob}\"]\n",
+        glob: "src/android/**",
+        files: &[(
+            "src/android/a.tsx",
+            "import { ToastAndroid } from \"react-native\";\nexport const toast = ToastAndroid;\n",
+        )],
+        target: "src/android/a.tsx",
+        should_fire_when_matched: false,
+    },
+    GlobCase {
+        rule: "use-qwik-loader-location",
+        toml: "[rules.use-qwik-loader-location]\nroute_boundary_patterns = [\"{glob}\"]\n",
+        glob: "src/pages/**",
+        files: &[(
+            "src/pages/a.tsx",
+            "import { routeLoader$ } from \"@builder.io/qwik-city\";\nexport const useTotal = routeLoader$(() => 1);\n",
+        )],
+        target: "src/pages/a.tsx",
+        should_fire_when_matched: false,
+    },
+    // The glob puts the row type in the generated index.
+    GlobCase {
+        rule: "ts-no-generated-shape-redeclaration",
+        toml: "[rules.ts-no-generated-shape-redeclaration]\ngenerated_globs = [\"{glob}\"]\n",
+        glob: "src/db/**",
+        files: &[
+            ("src/db/schema.ts", SUPABASE_ROWS),
+            ("src/user.ts", PROFILE_COPY),
+        ],
+        target: "src",
+        should_fire_when_matched: true,
+    },
+    // The glob marks the copy as generated output too.
+    GlobCase {
+        rule: "ts-no-generated-shape-redeclaration",
+        toml: "[rules.ts-no-generated-shape-redeclaration]\ngenerated_globs = [\"**/database.types.ts\", \"{glob}\"]\n",
+        glob: "src/gen/**",
+        files: &[
+            ("src/database.types.ts", SUPABASE_ROWS),
+            ("src/gen/profile.ts", PROFILE_COPY),
+        ],
+        target: "src",
+        should_fire_when_matched: false,
+    },
+    GlobCase {
+        rule: "ts-no-restricted-imports",
+        toml: "[[rules.ts-no-restricted-imports.entries]]\npattern = \"{glob}\"\n",
+        glob: "src/ui/collapsible",
+        files: &[
+            ("src/ui/collapsible.tsx", "export const C = 1;\n"),
+            (
+                "src/pages/a.tsx",
+                "import { C } from \"../ui/collapsible\";\nexport const D = C;\n",
+            ),
+        ],
+        target: "src",
+        should_fire_when_matched: true,
+    },
+    GlobCase {
+        rule: "unused-file",
+        toml: "entrypoints = [\"{glob}\"]\n",
+        glob: "src/boot/**",
+        files: &[
+            ("src/index.ts", "export const ENTRY = 1;\n"),
+            ("src/boot/wire.ts", "export const WIRE = 1;\n"),
+        ],
+        target: "src",
+        should_fire_when_matched: false,
+    },
+];
+
+/// Globs start at the directory of `comply.toml`.
+/// `./src/x.ts`, `src/x.ts` and the absolute path agree.
+/// A glob naming another directory flips each verdict.
+#[test]
+fn rule_globs_start_at_the_comply_toml_directory() {
+    for case in GLOB_CASES {
+        for (glob, should_fire) in [
+            (case.glob, case.should_fire_when_matched),
+            ("elsewhere/**", !case.should_fire_when_matched),
+        ] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let root = dir.path();
+            std::fs::write(root.join("comply.toml"), case.toml.replace("{glob}", glob))
+                .expect("write comply.toml");
+            for (rel, source) in case.files {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+                std::fs::write(path, source).expect("write fixture");
+            }
+            let absolute = root.join(case.target).display().to_string();
+            for target in [
+                format!("./{}", case.target),
+                case.target.to_owned(),
+                absolute,
+            ] {
+                let output = common::comply()
+                    .current_dir(root)
+                    .args(["rules", case.rule, &target])
+                    .output()
+                    .expect("run comply");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert_eq!(
+                    stdout.contains(case.rule),
+                    should_fire,
+                    "{} with glob {glob} on {target}:\n{stdout}",
+                    case.rule
+                );
+            }
+        }
+    }
+}

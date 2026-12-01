@@ -121,10 +121,8 @@ fn resolved_project_path(ctx: &CheckCtx, specifier: &str) -> Option<PathBuf> {
         .find(|symbol| symbol.specifier == specifier)?
         .source_path
         .as_ref()?;
-    // Indexed paths are canonical; the project root may not be.
-    // Canonicalized only here, so package imports skip the syscall.
-    let root = std::fs::canonicalize(ctx.project.project_root.as_ref()?).ok()?;
-    Some(resolved.strip_prefix(&root).ok()?.with_extension(""))
+    // The pattern starts at the directory of `comply.toml`.
+    Some(ctx.config.glob_path(resolved).with_extension(""))
 }
 
 fn entry_restricts(entry: &Entry, bindings: &Bindings) -> bool {

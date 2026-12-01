@@ -56,7 +56,7 @@ impl OxcCheck for Check {
         // `is_generated` covers the `@generated` banner and comply's path
         // signals; the globs cover the outputs that carry neither, such as a
         // Supabase `database.types.ts`.
-        if ctx.file.is_generated || matches_any_glob(ctx.path, &globs) {
+        if ctx.file.is_generated || matches_any_glob(ctx.config.glob_path(ctx.path), &globs) {
             return Vec::new();
         }
 
