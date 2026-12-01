@@ -3014,19 +3014,20 @@ fn a_long_sidecar_reply_arrives_whole() {
         .stderr(predicate::str::contains("failed to parse").not());
 }
 
-// A file gone before the sidecar reads it is refused.
+// A file the sidecar cannot read is refused.
 // Skipping it hid its findings.
+// The refusal names it, though the error does not.
 #[test]
 fn a_file_the_sidecar_cannot_read_is_refused() {
     let preload_dir = TempDir::new().unwrap();
-    let preload = preload_dir.path().join("vanish.cjs");
+    let preload = preload_dir.path().join("unreadable.cjs");
     fs::write(
         &preload,
         "if (/\\.mjs$/.test(process.argv[1] || \"\")) {\n  \
          const fs = require(\"fs\");\n  \
          const read = fs.readFileSync;\n  \
          fs.readFileSync = function (file, ...rest) {\n    \
-         if (String(file).endsWith(\"/src/b.ts\")) fs.unlinkSync(file);\n    \
+         if (String(file).endsWith(\"/src/b.ts\")) throw new Error(\"injected failure\");\n    \
          return read.call(this, file, ...rest);\n  \
          };\n}\n",
     )
@@ -3048,10 +3049,7 @@ fn a_file_the_sidecar_cannot_read_is_refused() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("needs the typescript-go API"), "{stderr}");
-    assert!(
-        !dir.path().join("src/b.ts").exists(),
-        "the sidecar never read b.ts"
-    );
+    assert!(stderr.contains("injected failure"), "{stderr}");
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("src/b.ts"), "{stderr}");
 }

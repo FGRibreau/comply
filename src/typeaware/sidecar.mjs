@@ -603,7 +603,7 @@ for (const file of placed) {
   try {
     text = fs.readFileSync(file, "utf8");
   } catch (error) {
-    await fail(`read-failed: ${cause(error)}`);
+    await fail(`read-failed: ${cause(error)}`, [file]);
   }
   const lineStarts = computeLineStarts(text);
 

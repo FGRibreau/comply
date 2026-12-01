@@ -90,7 +90,7 @@ struct SidecarResponse {
     diagnostics: Vec<SidecarDiag>,
     #[serde(default)]
     error: Option<String>,
-    /// The files no program held, when `error` is [`UNPLACED`].
+    /// The files `error` is about: unplaced or unreadable ones.
     #[serde(default)]
     files: Vec<String>,
 }
@@ -209,7 +209,10 @@ pub fn lint_files(files: &[&SourceFile], config: &Config) -> Result<Vec<Diagnost
 
     match response.error.as_deref() {
         Some(UNPLACED) => return Err(unplaced_error(&response.files, &canon_to_orig).into()),
-        Some(err) => return Err(sidecar_error(err).into()),
+        Some(err) => {
+            let files = original_paths(&response.files, &canon_to_orig);
+            return Err(sidecar_error(err, files).into());
+        }
         None => {}
     }
 
@@ -428,12 +431,18 @@ fn run_sidecar_within(
 
 /// The hard error for a sidecar-reported failure.
 /// It covers `api-init-failed: …`, `snapshot-failed: …` and `read-failed: …`.
-/// No install command fixes either, so none is named.
+/// No install command fixes them, so none is named.
+/// The `files` at fault are named.
 /// `package-not-found` is answered by `package_not_found` instead.
-fn sidecar_error(err: &str) -> ToolchainError {
+fn sidecar_error(err: &str, files: Vec<String>) -> ToolchainError {
+    let on = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" on {}", quoted_files(files))
+    };
     ToolchainError::Unusable {
         what: format!(
-            "the type-aware sidecar failed ({}), so no type-aware rule ran — fix the \
+            "the type-aware sidecar failed ({}){on}, so no type-aware rule ran — fix the \
              TypeScript toolchain in this project, or rerun if a file changed meanwhile",
             crate::output::one_line(err)
         ),
@@ -469,14 +478,7 @@ fn unplaced_error(
     files: &[String],
     canon_to_orig: &rustc_hash::FxHashMap<String, PathBuf>,
 ) -> ToolchainError {
-    let paths: Vec<String> = files
-        .iter()
-        .map(|file| {
-            canon_to_orig
-                .get(file)
-                .map_or_else(|| file.clone(), |path| path.display().to_string())
-        })
-        .collect();
+    let paths = original_paths(files, canon_to_orig);
     ToolchainError::Unusable {
         what: format!(
             "type-aware analysis found no TypeScript program for {}: no tsconfig.json \
@@ -485,6 +487,21 @@ fn unplaced_error(
             quoted_files(paths)
         ),
     }
+}
+
+/// The discovered paths of the sidecar's canonical `files`.
+fn original_paths(
+    files: &[String],
+    canon_to_orig: &rustc_hash::FxHashMap<String, PathBuf>,
+) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| {
+            canon_to_orig
+                .get(file)
+                .map_or_else(|| file.clone(), |path| path.display().to_string())
+        })
+        .collect()
 }
 
 /// `paths`, sorted, the first [`QUOTED_UNPLACED`] named.
@@ -757,7 +774,7 @@ mod tests {
     // fixes it: it preserves the underlying cause and points at the toolchain.
     #[test]
     fn sidecar_error_api_init_preserves_cause() {
-        let err = sidecar_error("api-init-failed: boom");
+        let err = sidecar_error("api-init-failed: boom", Vec::new());
         assert!(matches!(err, ToolchainError::Unusable { .. }), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("api-init-failed: boom"), "{msg}");
