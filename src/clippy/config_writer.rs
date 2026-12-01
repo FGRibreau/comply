@@ -40,7 +40,8 @@ pub struct ClippyConf {
     pub dir: PathBuf,
     copied: Option<CopiedFile>,
     /// A shared lock on the cache, held while clippy runs.
-    _cache_lock: std::fs::File,
+    /// None where the file system has no locks.
+    _cache_lock: Option<std::fs::File>,
 }
 
 /// A project clippy file copied verbatim at the end of the generated one.
@@ -292,27 +293,35 @@ fn materialize_in(
     body.hash(&mut hasher);
     let dir = cache.join(format!("{:016x}", hasher.finish()));
     let cache_lock = lock_cache(cache, &dir)?;
-    let path = dir.join("clippy.toml");
-    // A file whose text differs is written again.
-    let is_current = std::fs::read(&path).is_ok_and(|text| text == body.as_bytes());
-    if !is_current {
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create {} for clippy.toml", dir.display()))?;
-        // Write, then rename.
-        // A parallel run never reads a half-written file.
-        let draft =
-            tempfile::NamedTempFile::new_in(&dir).context("failed to create clippy.toml")?;
-        std::fs::write(draft.path(), body).context("failed to write clippy.toml")?;
-        draft
-            .persist(&path)
-            .with_context(|| format!("failed to move clippy.toml into {}", dir.display()))?;
-    }
-    stamp_used(&dir)?;
+    // The cache is the user's disk, not a comply bug.
+    write_cached(&dir, &body).map_err(|err| ToolchainError::Unusable {
+        what: format!("comply could not write its clippy.toml cache: {err:#}"),
+    })?;
     Ok(ClippyConf {
         dir,
         copied,
         _cache_lock: cache_lock,
     })
+}
+
+/// Writes `body` as the clippy.toml of `dir`.
+/// Then marks `dir` used.
+fn write_cached(dir: &Path, body: &str) -> Result<()> {
+    let path = dir.join("clippy.toml");
+    // A file whose text differs is written again.
+    let is_current = std::fs::read(&path).is_ok_and(|text| text == body.as_bytes());
+    if !is_current {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {} for clippy.toml", dir.display()))?;
+        // Write, then rename.
+        // A parallel run never reads a half-written file.
+        let draft = tempfile::NamedTempFile::new_in(dir).context("failed to create clippy.toml")?;
+        std::fs::write(draft.path(), body).context("failed to write clippy.toml")?;
+        draft
+            .persist(&path)
+            .with_context(|| format!("failed to move clippy.toml into {}", dir.display()))?;
+    }
+    stamp_used(dir)
 }
 
 /// How long a run waits for another run's purge.
@@ -321,38 +330,79 @@ const CACHE_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Locks `cache` for one run, purging it first when idle.
 /// Only an exclusive lock purges. No run then uses the cache.
 /// The shared lock returned keeps `dir` safe until dropped.
-fn lock_cache(cache: &Path, dir: &Path) -> Result<std::fs::File> {
-    std::fs::create_dir_all(cache)
-        .with_context(|| format!("failed to create {}", cache.display()))?;
+/// Without file locks, the run goes unlocked and purges nothing.
+fn lock_cache(cache: &Path, dir: &Path) -> Result<Option<std::fs::File>, ToolchainError> {
     let path = cache.join(".lock");
+    let unusable = |err: &dyn std::fmt::Display| ToolchainError::Unusable {
+        what: format!(
+            "comply could not lock {}: {err}",
+            crate::output::path_line(&path)
+        ),
+    };
+    std::fs::create_dir_all(cache).map_err(|err| unusable(&err))?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    if lock.try_lock().is_ok() {
-        purge_unused(cache, dir);
-        lock.unlock()
-            .with_context(|| format!("failed to unlock {}", path.display()))?;
+        .map_err(|err| unusable(&err))?;
+    match lock.try_lock() {
+        Ok(()) => {
+            purge_unused(cache, dir);
+            lock.unlock().map_err(|err| unusable(&err))?;
+        }
+        Err(std::fs::TryLockError::Error(err)) if is_lock_unsupported(&err) => {
+            return Ok(run_unlocked(&path, &err));
+        }
+        Err(_) => {
+            // A busy cache skips the purge; the loop waits.
+        }
     }
     let started = Instant::now();
     loop {
         match lock.try_lock_shared() {
-            Ok(()) => return Ok(lock),
+            Ok(()) => return Ok(Some(lock)),
             Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < CACHE_LOCK_WAIT => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-                "another comply run held {} past {} s",
-                path.display(),
-                CACHE_LOCK_WAIT.as_secs()
-            ),
-            Err(std::fs::TryLockError::Error(err)) => {
-                return Err(err).with_context(|| format!("failed to lock {}", path.display()));
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(unusable(&format_args!(
+                    "another comply run held it past {} s. Wait for that run, \
+                     or point XDG_CACHE_HOME at a local disk",
+                    CACHE_LOCK_WAIT.as_secs()
+                )));
             }
+            Err(std::fs::TryLockError::Error(err)) if is_lock_unsupported(&err) => {
+                return Ok(run_unlocked(&path, &err));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(unusable(&err)),
         }
     }
+}
+
+/// Whether `err` says the file system has no file locks.
+/// Some NFS, SMB, FUSE or 9p mounts lack them.
+fn is_lock_unsupported(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::ENOLCK, libc::ENOTSUP, libc::EOPNOTSUPP];
+    #[cfg(not(unix))]
+    let codes: [i32; 0] = [];
+    err.kind() == std::io::ErrorKind::Unsupported
+        || err.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// Warns once that the cache runs unlocked.
+/// Grants no lock.
+fn run_unlocked(path: &Path, err: &std::io::Error) -> Option<std::fs::File> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        crate::output::warn(&format!(
+            "{} cannot be locked ({err}). comply runs without the lock and \
+             purges no old clippy.toml. Point XDG_CACHE_HOME at a local disk",
+            crate::output::path_line(path)
+        ));
+    });
+    None
 }
 
 /// How long a config no run uses stays cached.
@@ -769,5 +819,31 @@ mod tests {
         let other = config_with("[clippy]\nmsrv = \"1.43.4\"\n");
         materialize_in(cache.path(), &other, other.dir().unwrap(), &[]).unwrap();
         assert!(running.dir.join("clippy.toml").is_file());
+    }
+
+    // A cache another run holds is a gap.
+    // The gap names its remedy.
+    #[test]
+    fn a_cache_held_past_the_wait_is_a_toolchain_gap() {
+        let cache = TempDir::new().unwrap();
+        let cfg = config_with("[clippy]\nmsrv = \"1.43.6\"\n");
+        let held = fs::File::create(cache.path().join(".lock")).unwrap();
+        held.lock().unwrap();
+        let Err(err) = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]) else {
+            panic!("a held cache was used");
+        };
+        assert!(err.downcast_ref::<ToolchainError>().is_some(), "{err:#}");
+        assert!(err.to_string().contains("XDG_CACHE_HOME"), "{err:#}");
+    }
+
+    // A mount without locks runs unlocked; other failures refuse.
+    #[test]
+    fn only_a_file_system_without_locks_runs_unlocked() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_lock_unsupported(&Error::from(ErrorKind::Unsupported)));
+        #[cfg(unix)]
+        assert!(is_lock_unsupported(&Error::from_raw_os_error(libc::ENOLCK)));
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(!is_lock_unsupported(&denied));
     }
 }
