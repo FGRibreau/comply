@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::all_args::{ArgKind, CLIPPY_THRESHOLD_LINTS, ClippyArg};
 use crate::config::Config;
@@ -39,6 +39,8 @@ pub struct ClippyConf {
     /// The directory holding it, for `CLIPPY_CONF_DIR`.
     pub dir: PathBuf,
     copied: Option<CopiedFile>,
+    /// A shared lock on the cache, held while clippy runs.
+    _cache_lock: std::fs::File,
 }
 
 /// A project clippy file copied verbatim at the end of the generated one.
@@ -274,11 +276,22 @@ fn render_clippy_toml(
 /// hash and never deleted, so an unchanged config keeps the same path and
 /// mtime, and clippy stays incremental.
 pub fn materialize(config: &Config, root: &Path, files: &[&SourceFile]) -> Result<ClippyConf> {
+    let cache = user_cache_dir()?.join("comply/clippy-conf");
+    materialize_in(&cache, config, root, files)
+}
+
+/// [`materialize`], with the cache at `cache`.
+fn materialize_in(
+    cache: &Path,
+    config: &Config,
+    root: &Path,
+    files: &[&SourceFile],
+) -> Result<ClippyConf> {
     let (body, copied) = render_clippy_toml(config, root, files)?;
     let mut hasher = rustc_hash::FxHasher::default();
     body.hash(&mut hasher);
-    let cache = user_cache_dir()?.join("comply/clippy-conf");
     let dir = cache.join(format!("{:016x}", hasher.finish()));
+    let cache_lock = lock_cache(cache, &dir)?;
     let path = dir.join("clippy.toml");
     // A file whose text differs is written again.
     let is_current = std::fs::read(&path).is_ok_and(|text| text == body.as_bytes());
@@ -295,8 +308,51 @@ pub fn materialize(config: &Config, root: &Path, files: &[&SourceFile]) -> Resul
             .with_context(|| format!("failed to move clippy.toml into {}", dir.display()))?;
     }
     stamp_used(&dir)?;
-    purge_unused(&cache);
-    Ok(ClippyConf { dir, copied })
+    Ok(ClippyConf {
+        dir,
+        copied,
+        _cache_lock: cache_lock,
+    })
+}
+
+/// How long a run waits for another run's purge.
+const CACHE_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Locks `cache` for one run, purging it first when idle.
+/// Only an exclusive lock purges. No run then uses the cache.
+/// The shared lock returned keeps `dir` safe until dropped.
+fn lock_cache(cache: &Path, dir: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(cache)
+        .with_context(|| format!("failed to create {}", cache.display()))?;
+    let path = cache.join(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    if lock.try_lock().is_ok() {
+        purge_unused(cache, dir);
+        lock.unlock()
+            .with_context(|| format!("failed to unlock {}", path.display()))?;
+    }
+    let started = Instant::now();
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < CACHE_LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another comply run held {} past {} s",
+                path.display(),
+                CACHE_LOCK_WAIT.as_secs()
+            ),
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+    }
 }
 
 /// How long a config no run uses stays cached.
@@ -314,9 +370,9 @@ fn stamp_used(dir: &Path) -> Result<()> {
 }
 
 /// Removes the configs in `cache` no run used lately.
-/// A config still in use is stamped, so it stays.
+/// `dir`, the config of this run, stays.
 /// A failed removal is retried on the next run.
-fn purge_unused(cache: &Path) {
+fn purge_unused(cache: &Path, dir: &Path) {
     let Ok(entries) = std::fs::read_dir(cache) else {
         return;
     };
@@ -327,7 +383,8 @@ fn purge_unused(cache: &Path) {
             .ok()
             .and_then(|used| used.elapsed().ok())
             .is_some_and(|idle| idle > CONF_KEPT_UNUSED);
-        if is_unused && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let is_removable = entry.path() != dir && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_unused && is_removable {
             std::fs::remove_dir_all(entry.path()).ok();
         }
     }
@@ -672,24 +729,45 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
     }
 
-    // A config no run used for a month is purged.
-    // A reused one is stamped, so it stays.
-    #[test]
-    fn an_unused_cached_config_is_purged() {
+    /// Backdates `dir` past the purge age.
+    fn set_month_old(dir: &Path) {
         let age = std::time::Duration::from_secs(40 * 24 * 3600);
         let month_ago = std::time::SystemTime::now().checked_sub(age).unwrap();
+        fs::File::open(dir)
+            .unwrap()
+            .set_modified(month_ago)
+            .unwrap();
+    }
+
+    // A config no run used for a month is purged.
+    // A reused one stays.
+    #[test]
+    fn an_unused_cached_config_is_purged() {
+        let cache = TempDir::new().unwrap();
         let cfg = config_with("[clippy]\nmsrv = \"1.43.2\"\n");
-        let used = materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap().dir;
-        let unused = used.with_file_name(format!("unused-{}", std::process::id()));
-        for dir in [&used, &unused] {
-            fs::create_dir_all(dir).unwrap();
-            fs::File::open(dir)
-                .unwrap()
-                .set_modified(month_ago)
-                .unwrap();
-        }
-        materialize(&cfg, cfg.dir().unwrap(), &[]).unwrap();
-        assert!(used.join("clippy.toml").is_file());
+        let used = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[])
+            .unwrap()
+            .dir;
+        let unused = cache.path().join("unused");
+        fs::create_dir_all(&unused).unwrap();
+        set_month_old(&used);
+        set_month_old(&unused);
+        let body = fs::read_to_string(used.join("clippy.toml")).unwrap();
+        materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]).unwrap();
+        assert_eq!(fs::read_to_string(used.join("clippy.toml")).unwrap(), body);
         assert!(!unused.exists(), "{}", unused.display());
+    }
+
+    // A run in progress keeps its config.
+    // An old mtime does not make it unused.
+    #[test]
+    fn a_purge_spares_the_config_of_a_running_comply() {
+        let cache = TempDir::new().unwrap();
+        let cfg = config_with("[clippy]\nmsrv = \"1.43.3\"\n");
+        let running = materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]).unwrap();
+        set_month_old(&running.dir);
+        let other = config_with("[clippy]\nmsrv = \"1.43.4\"\n");
+        materialize_in(cache.path(), &other, other.dir().unwrap(), &[]).unwrap();
+        assert!(running.dir.join("clippy.toml").is_file());
     }
 }
