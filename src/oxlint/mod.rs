@@ -64,6 +64,11 @@ pub fn lint_files(
     type_aware: bool,
     type_program_files: Option<&[&SourceFile]>,
 ) -> Result<Vec<Diagnostic>> {
+    // A git mode can list a file gone from disk.
+    // Given only such files, oxlint prints text, not JSON.
+    // The native pass reports each one as skipped.
+    let present: Vec<&SourceFile> = files.iter().copied().filter(|f| f.path.is_file()).collect();
+    let files = present.as_slice();
     if files.is_empty() {
         return Ok(vec![]);
     }

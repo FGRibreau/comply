@@ -234,14 +234,9 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
         ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
     };
     let top = git_toplevel(Path::new("."))?;
-    // `git show` lists paths from the repository root, `git diff --relative`
-    // from the working directory.
-    let base = if matches!(mode, ScanMode::Commit(_)) {
-        top.clone()
-    } else {
-        working_directory()?
-    };
-    Ok(drop_complyignored(files, &base, &top))
+    // All git modes pass `--relative`.
+    // Paths start at the working directory.
+    Ok(drop_complyignored(files, &working_directory()?, &top))
 }
 
 fn working_directory() -> Result<PathBuf> {
@@ -465,8 +460,14 @@ fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
 /// commits, which `git diff <sha>~1 <sha>` cannot.
 fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
     let mut cmd = Command::new("git");
-    cmd.args(["show", "--name-only", "--pretty=format:", "--diff-filter=d"])
-        .arg(sha);
+    cmd.args([
+        "show",
+        "--name-only",
+        "--pretty=format:",
+        "--diff-filter=d",
+        "--relative",
+    ])
+    .arg(sha);
     capture_git_output(cmd, "git show")
 }
 

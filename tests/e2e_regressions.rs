@@ -854,3 +854,93 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// One commit per entry, writing its `(path, content)` files.
+fn repo_with_commits(commits: &[&[(&str, &str)]]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    for files in commits {
+        for (path, content) in *files {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "step"]);
+    }
+    dir
+}
+
+/// Twelve words in one sentence.
+/// `comment-max-words` flags it without any external linter.
+const WORDY_SQL: &str =
+    "-- one two three four five six seven eight nine ten eleven twelve.\nselect 1;\n";
+
+#[test]
+fn commit_mode_from_a_subdirectory_lints_its_files() {
+    // `git show` listed paths from the repository root.
+    // Read from `sub/`, they did not exist.
+    // `--commit` now follows `--last-commit`.
+    let dir = repo_with_commits(&[
+        &[("README", "x\n")],
+        &[("sub/q.sql", WORDY_SQL), ("other/r.sql", WORDY_SQL)],
+    ]);
+    let sub = dir.path().join("sub");
+    let run = |args: &[&str]| {
+        let out = common::comply()
+            .current_dir(&sub)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), stderr)
+    };
+
+    let (commit_out, commit_err) = run(&["--commit", "HEAD"]);
+    assert!(commit_out.contains("q.sql"), "{commit_out}{commit_err}");
+    assert!(commit_out.contains("comment-max-words"), "{commit_out}");
+    assert!(!commit_out.contains("r.sql"), "{commit_out}");
+    assert!(!commit_err.contains("skipping"), "{commit_err}");
+    assert_eq!(commit_out, run(&["--last-commit"]).0);
+}
+
+#[test]
+fn commit_mode_skips_a_ts_file_gone_from_disk() {
+    // Given only missing files, oxlint printed text, not JSON.
+    // The run then failed.
+    // The native pass reports the skip, once.
+    let dir = repo_with_commits(&[&[("a.ts", "export function f() { debugger; }\n")]]);
+    fs::remove_file(dir.path().join("a.ts")).unwrap();
+
+    let out = common::comply()
+        .current_dir(dir.path())
+        .args(["--commit", "HEAD"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("comply: skipping a.ts").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn commit_mode_keeps_oxlint_findings_beside_a_file_gone_from_disk() {
+    let source = "export function f() { debugger; }\n";
+    let dir = repo_with_commits(&[&[("a.ts", source), ("b.ts", source)]]);
+    fs::remove_file(dir.path().join("a.ts")).unwrap();
+
+    common::comply()
+        .current_dir(dir.path())
+        .args(["--commit", "HEAD"])
+        .assert()
+        .stdout(predicate::str::contains("b.ts:1:"))
+        .stdout(predicate::str::contains("no-debugger"))
+        .stdout(predicate::str::contains("a.ts").not())
+        .stderr(predicate::str::contains("oxlint").not());
+}
