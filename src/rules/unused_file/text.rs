@@ -12,6 +12,7 @@ use crate::rules::path_utils::{
     is_auto_mock_dir_path, is_config_file, is_framework_entry_point, is_sample_dir_path,
     is_storybook_config_dir, is_storybook_story, is_top_level_script_dir_path,
 };
+use crate::rules::rust_orphan_module::text::declaring_dir;
 use std::path::Path;
 
 const RULE_ID: &str = "unused-file";
@@ -112,6 +113,7 @@ fn detect_entry_points<'a>(
         .indexed_paths()
         .filter(|p| {
             is_entry_point(p, project, canon_root, canon_workspace_roots)
+                || is_opaquely_declared_rust_module(p, index)
                 || is_test_file(p)
                 || is_typeorm_glob_loaded_file(p)
                 || is_gecko_dynamic_loaded_file(p, &gecko_loaded_module_names)
@@ -446,6 +448,13 @@ fn is_rust_entry_point(path: &Path) -> bool {
         path.file_name().and_then(|n| n.to_str()),
         Some("lib.rs") | Some("main.rs") | Some("build.rs")
     )
+}
+
+/// True for a Rust module an `include!` or a macro may declare.
+/// rust-orphan-module leaves the same files alone.
+fn is_opaquely_declared_rust_module(path: &Path, index: &ImportIndex) -> bool {
+    path.extension().is_some_and(|ext| ext == "rs")
+        && index.has_opaque_rust_mods_in(declaring_dir(path))
 }
 
 /// True for an HTML document (`.html` / `.htm`) — a bundler entry point the
@@ -2143,6 +2152,27 @@ mod tests {
             diags[0].path.to_str().unwrap().contains("dead.rs"),
             "only the genuinely orphaned dead.rs (declared by no `mod`) is flagged: {diags:?}"
         );
+    }
+
+    // comply's own rules load through a generated `include!`.
+    // Their modules, and what those declare, are reachable.
+    #[test]
+    fn modules_an_include_may_declare_are_not_flagged() {
+        let files: Vec<(&str, &str)> = vec![
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("src/main.rs", "mod rules;\nfn main() {}\n"),
+            (
+                "src/rules/mod.rs",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/rules.rs\"));\n",
+            ),
+            ("src/rules/one/mod.rs", "mod text;\n"),
+            ("src/rules/one/text.rs", "pub struct Check;\n"),
+            ("src/dead.rs", "pub struct Dead;\n"),
+        ];
+        let (_dir, diags) = run_on_project(&files);
+        let flagged: Vec<String> = diags.iter().map(|d| d.path.display().to_string()).collect();
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        assert!(flagged[0].ends_with("dead.rs"), "{flagged:?}");
     }
 
     // Regression for #2374 (typeorm): a monorepo's root package is a published
