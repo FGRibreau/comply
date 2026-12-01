@@ -113,8 +113,8 @@ fn drain(
     tool: &str,
     cap: u64,
 ) -> Result<Option<[Vec<u8>; 2]>> {
-    let did_exit = crate::process_group::wait_exit(child, timeout)
-        .map_err(|error| wait_failure(tool, &error));
+    let did_exit =
+        crate::process_group::wait_exit(child, timeout).map_err(|error| wait_failure(tool, &error));
     if !matches!(did_exit, Ok(true)) {
         crate::process_group::kill(child);
         child.kill().ok();
@@ -338,7 +338,10 @@ mod tests {
             message.contains("more than 1000 bytes to stdout"),
             "{message}"
         );
-        assert!(error.downcast_ref::<ToolchainError>().is_some(), "{message}");
+        assert!(
+            error.downcast_ref::<ToolchainError>().is_some(),
+            "{message}"
+        );
     }
 
     // Only a missing program gets the install hint.
@@ -347,7 +350,10 @@ mod tests {
         let mut cmd = Command::new("definitely-not-a-real-binary-xyz");
         let error = run_bounded(&mut cmd, Duration::from_secs(5), "xyz").unwrap_err();
         let message = error.to_string();
-        assert!(error.downcast_ref::<ToolchainError>().is_some(), "{message}");
+        assert!(
+            error.downcast_ref::<ToolchainError>().is_some(),
+            "{message}"
+        );
         assert!(message.contains("xyz could not start"), "{message}");
         assert!(message.contains("not on PATH"), "{message}");
     }
@@ -372,7 +378,10 @@ mod tests {
         let error = run_bounded(&mut cmd, Duration::from_secs(20), "sh").unwrap_err();
         let message = error.to_string();
         assert!(message.contains("held its stdout open"), "{message}");
-        assert!(error.downcast_ref::<ToolchainError>().is_some(), "{message}");
+        assert!(
+            error.downcast_ref::<ToolchainError>().is_some(),
+            "{message}"
+        );
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 

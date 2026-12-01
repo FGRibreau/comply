@@ -306,7 +306,10 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
         working_directory()?
     };
     // comply reads the configs of an ignored file too.
-    let listed: Vec<PathBuf> = files.iter().map(|file| absolute(&base, &file.path)).collect();
+    let listed: Vec<PathBuf> = files
+        .iter()
+        .map(|file| absolute(&base, &file.path))
+        .collect();
     let files = drop_complyignored(files, &base, &top);
     let files = drop_eslint_ignored(files, &working_directory()?, &base);
     if let Some(divergence) = Divergence::of(mode, &top)? {
