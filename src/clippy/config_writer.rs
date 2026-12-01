@@ -408,9 +408,6 @@ fn run_unlocked(path: &Path, err: &std::io::Error) -> Option<std::fs::File> {
 /// How long a config no run uses stays cached.
 const CONF_KEPT_UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// The most cached configs one run looks at.
-const CONF_DIRS_LISTED: usize = 256;
-
 /// Marks `dir` used now, so no purge removes it.
 /// Its clippy.toml keeps its mtime.
 fn stamp_used(dir: &Path) -> Result<()> {
@@ -422,11 +419,12 @@ fn stamp_used(dir: &Path) -> Result<()> {
 /// Removes the configs in `cache` no run used lately.
 /// `dir`, the config of this run, stays.
 /// A failed removal is retried on the next run.
+/// Each run checks them all.
 fn purge_unused(cache: &Path, dir: &Path) {
     let Ok(entries) = std::fs::read_dir(cache) else {
         return;
     };
-    for entry in entries.flatten().take(CONF_DIRS_LISTED) {
+    for entry in entries.flatten() {
         let is_unused = entry
             .metadata()
             .and_then(|meta| meta.modified())
@@ -817,6 +815,23 @@ mod tests {
         materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]).unwrap();
         assert_eq!(fs::read_to_string(used.join("clippy.toml")).unwrap(), body);
         assert!(!unused.exists(), "{}", unused.display());
+    }
+
+    // Every unused config is purged, however full the cache.
+    #[test]
+    fn a_purge_reaches_every_unused_config() {
+        let cache = TempDir::new().unwrap();
+        let unused: Vec<std::path::PathBuf> = (0..300)
+            .map(|index| cache.path().join(format!("unused-{index}")))
+            .collect();
+        for dir in &unused {
+            fs::create_dir_all(dir).unwrap();
+            set_month_old(dir);
+        }
+        let cfg = config_with("[clippy]\nmsrv = \"1.43.7\"\n");
+        materialize_in(cache.path(), &cfg, cfg.dir().unwrap(), &[]).unwrap();
+        let left = unused.iter().filter(|dir| dir.exists()).count();
+        assert_eq!(left, 0, "{left} unused configs were left");
     }
 
     // A run in progress keeps its config.
