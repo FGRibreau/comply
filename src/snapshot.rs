@@ -19,6 +19,9 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Largest tracked content a snapshot copies: 4 GiB.
 const MAX_SNAPSHOT_BYTES: u64 = 4 << 30;
 
+/// Most tracked files a snapshot copies.
+const MAX_SNAPSHOT_FILES: u64 = 200_000;
+
 /// Untracked directories the tooling reads.
 /// They are linked from the disk, never copied.
 const LINKED_DIRS: &[&str] = &["node_modules"];
@@ -57,8 +60,51 @@ pub enum SnapshotError {
     )]
     TooLarge { what: &'static str, bytes: u64 },
 
+    #[error(
+        "the {what} holds {files} tracked files, over the {}-file snapshot limit.\n\
+         Make the disk match the {what}, and comply judges the disk without a copy",
+        MAX_SNAPSHOT_FILES
+    )]
+    TooMany { what: &'static str, files: u64 },
+
     #[error("{what} did not finish within {} s", GIT_TIMEOUT.as_secs())]
     TimedOut { what: &'static str },
+}
+
+/// Count and size of the tracked files a snapshot copies.
+#[derive(Debug, Default, PartialEq)]
+struct Tracked {
+    files: u64,
+    bytes: u64,
+}
+
+impl FromIterator<u64> for Tracked {
+    /// One file per size.
+    fn from_iter<I: IntoIterator<Item = u64>>(sizes: I) -> Self {
+        sizes.into_iter().fold(Self::default(), |sum, size| Self {
+            files: sum.files.saturating_add(1),
+            bytes: sum.bytes.saturating_add(size),
+        })
+    }
+}
+
+impl Tracked {
+    /// Refuse a copy over either limit.
+    fn within_limits(&self, what: &'static str) -> Result<(), SnapshotError> {
+        if self.files > MAX_SNAPSHOT_FILES {
+            return Err(SnapshotError::TooMany {
+                what,
+                files: self.files,
+            });
+        }
+        if self.bytes > MAX_SNAPSHOT_BYTES {
+            return Err(SnapshotError::TooLarge {
+                what,
+                bytes: self.bytes,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The content a git mode judges.
@@ -94,10 +140,10 @@ impl Target {
         }
     }
 
-    /// Bytes of the tracked files this content holds.
-    fn tracked_bytes(&self, top: &Path) -> Result<u64> {
+    /// The tracked files this content holds.
+    fn tracked(&self, top: &Path) -> Result<Tracked> {
         match self {
-            Self::Index => index_bytes(top),
+            Self::Index => index_tracked(top),
             Self::Commit(sha) => {
                 let listing = run(
                     git_in(top).args(["ls-tree", "-r", "-l", "-z", sha]),
@@ -109,7 +155,7 @@ impl Target {
                     .filter_map(|head| std::str::from_utf8(head).ok())
                     .filter_map(|head| head.split_whitespace().nth(3))
                     .filter_map(|size| size.parse::<u64>().ok())
-                    .fold(0, u64::saturating_add))
+                    .collect())
             }
         }
     }
@@ -209,14 +255,7 @@ impl Snapshot {
             .context("the working directory is outside the repository")?
             .to_path_buf();
 
-        let bytes = target.tracked_bytes(&top)?;
-        if bytes > MAX_SNAPSHOT_BYTES {
-            return Err(SnapshotError::TooLarge {
-                what: target.name(),
-                bytes,
-            }
-            .into());
-        }
+        target.tracked(&top)?.within_limits(target.name())?;
         let snapshots_dir = std::env::temp_dir();
         let pid = std::process::id().to_string();
         let start = started(&pid).unwrap_or_else(|| UNKNOWN_START.to_owned());
@@ -361,8 +400,8 @@ fn records(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|record| !record.is_empty())
 }
 
-/// Bytes of the blobs the index lists.
-fn index_bytes(top: &Path) -> Result<u64> {
+/// The blobs the index lists.
+fn index_tracked(top: &Path) -> Result<Tracked> {
     let listing = run(
         git_in(top).args(["ls-files", "--stage", "-z"]),
         "git ls-files",
@@ -394,11 +433,11 @@ fn index_bytes(top: &Path) -> Result<u64> {
         .join()
         .map_err(|_| anyhow::anyhow!("the git cat-file writer panicked"))?
         .context("failed to list the index objects to git cat-file")?;
-    // A submodule entry prints `missing`: it adds nothing.
+    // A submodule entry prints `missing`: it is not counted.
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|size| size.parse::<u64>().ok())
-        .fold(0, u64::saturating_add))
+        .collect())
 }
 
 /// Link each untracked `LINKED_DIRS` directory into the snapshot.
@@ -524,12 +563,17 @@ fn alive(pid: &str) -> bool {
 
 /// Run `cmd` within `GIT_TIMEOUT`, whatever its exit status.
 fn bounded(cmd: &mut Command, label: &'static str) -> Result<Output> {
+    bounded_within(cmd, label, GIT_TIMEOUT)
+}
+
+/// Run `cmd` within `timeout`, whatever its exit status.
+fn bounded_within(cmd: &mut Command, label: &'static str, timeout: Duration) -> Result<Output> {
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to start {label}"))?;
-    crate::oxlint::drain_and_wait(child, GIT_TIMEOUT)?
+    crate::oxlint::drain_and_wait(child, timeout)?
         .ok_or_else(|| SnapshotError::TimedOut { what: label }.into())
 }
 
@@ -544,4 +588,73 @@ fn run(cmd: &mut Command, label: &'static str) -> Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_size_counts_one_file() {
+        let tracked: Tracked = [3, 4].into_iter().collect();
+        assert_eq!(tracked, Tracked { files: 2, bytes: 7 });
+    }
+
+    #[test]
+    fn a_copy_at_both_limits_is_allowed() {
+        let tracked = Tracked {
+            files: MAX_SNAPSHOT_FILES,
+            bytes: MAX_SNAPSHOT_BYTES,
+        };
+        assert!(tracked.within_limits("index").is_ok());
+    }
+
+    #[test]
+    fn one_file_over_the_limit_is_refused() {
+        let tracked = Tracked {
+            files: MAX_SNAPSHOT_FILES + 1,
+            bytes: 0,
+        };
+        let Err(error) = tracked.within_limits("index") else {
+            panic!("{} files were allowed", tracked.files);
+        };
+        let message = error.to_string();
+        assert!(message.contains("200001 tracked files"), "{message}");
+        assert!(
+            message.contains("Make the disk match the index"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn one_byte_over_the_limit_is_refused() {
+        let tracked = Tracked {
+            files: 1,
+            bytes: MAX_SNAPSHOT_BYTES + 1,
+        };
+        let verdict = tracked.within_limits("commit");
+        let refused = matches!(verdict, Err(SnapshotError::TooLarge { what: "commit", .. }));
+        assert!(refused, "{verdict:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_past_its_deadline_is_stopped() {
+        let clock = std::time::Instant::now();
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        let Err(error) = bounded_within(&mut sleep, "sleep", Duration::from_millis(100)) else {
+            panic!("sleep 5 finished within 100 ms");
+        };
+        assert!(
+            clock.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            clock.elapsed()
+        );
+        let timed_out = matches!(
+            error.downcast_ref::<SnapshotError>(),
+            Some(SnapshotError::TimedOut { what: "sleep" })
+        );
+        assert!(timed_out, "{error}");
+    }
 }
