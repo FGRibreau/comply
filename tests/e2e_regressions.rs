@@ -1187,6 +1187,81 @@ fn an_older_commit_on_a_reused_cargo_target_gives_its_own_findings() {
     assert!(old.contains("clippy::len_zero"), "{old}");
 }
 
+/// Two `--staged` runs at once share the cargo target.
+/// Cargo makes one wait; both find the same.
+#[test]
+fn two_staged_runs_at_once_share_the_cargo_target_safely() {
+    let clean = "pub fn one() -> u8 {\n    1\n}\n";
+    let dir = rust_crate(&[("src/lib.rs", clean)]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    let staged = format!("{clean}\n#[cfg(test)]\nmod tests {{\n{LEN_ZERO_IN_TEST}}}\n");
+    fs::write(root.join("src/lib.rs"), staged).unwrap();
+    git(root, &["add", "-A"]);
+    // The disk differs from the index, so each run snapshots.
+    fs::write(root.join("src/lib.rs"), clean).unwrap();
+
+    let snapshots_dir = TempDir::new().unwrap();
+    // Spawned, so two can run at once.
+    let start = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_comply"))
+            .current_dir(root)
+            .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+            .env("TMPDIR", snapshots_dir.path())
+            .env_remove("CARGO_TARGET_DIR")
+            .arg("--staged")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let lines = |out: &std::process::Output| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
+        lines.sort();
+        (out.status.code(), lines)
+    };
+    // The first run builds the target: it is not timed.
+    let expected = lines(&start().wait_with_output().unwrap());
+    assert!(
+        expected
+            .1
+            .iter()
+            .any(|line| line.contains("clippy::len_zero")),
+        "{expected:?}"
+    );
+    let clock = std::time::Instant::now();
+    let alone = start().wait_with_output().unwrap();
+    let one = clock.elapsed();
+    assert_eq!(lines(&alone), expected);
+
+    let clock = std::time::Instant::now();
+    let mut first = start();
+    // The second starts once the first holds its snapshot.
+    let deadline = clock + std::time::Duration::from_secs(60);
+    while snapshots_left(snapshots_dir.path()).is_empty() && first.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no snapshot within 60 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let second = start();
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    let two = clock.elapsed();
+    eprintln!("measure: one comply {one:?}, two at once {two:?}");
+    for out in [&first, &second] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(lines(out), expected, "{stderr}");
+    }
+    assert!(snapshots_left(snapshots_dir.path()).is_empty());
+}
+
 /// Links the global typescript-go package into `root/node_modules`.
 #[cfg(unix)]
 fn link_global_typescript_go(root: &std::path::Path) {
