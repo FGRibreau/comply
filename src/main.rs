@@ -251,6 +251,39 @@ mod tests {
         assert!(!type_aware_rules_active(&rs, &config));
     }
 
+    /// A path scan below its project root is narrow.
+    /// One at or above that root is not.
+    /// Nor is one with no project marker above it.
+    #[test]
+    fn narrow_path_scan_is_a_path_below_the_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("pkg/src")).unwrap();
+        std::fs::write(root.join("pkg/package.json"), "{}").unwrap();
+        let file = write_ts(&dir, "pkg/src/a.ts", "export const a = 1;\n");
+        let discovered = std::slice::from_ref(&file);
+        let narrow =
+            |path: std::path::PathBuf| is_narrow_path_scan(&ScanMode::All(path), discovered);
+
+        assert!(narrow(file.path.clone()), "one file");
+        assert!(narrow(root.join("pkg/src")), "a sub-directory");
+        assert!(!narrow(root.join("pkg")), "the project root");
+        assert!(!narrow(root.to_path_buf()), "a directory above it");
+        assert!(
+            !is_narrow_path_scan(&ScanMode::Staged, discovered),
+            "a diff mode"
+        );
+        std::fs::create_dir_all(root.join("loose")).unwrap();
+        let loose = write_ts(&dir, "loose/b.ts", "export const b = 1;\n");
+        assert!(
+            !is_narrow_path_scan(
+                &ScanMode::All(loose.path.clone()),
+                std::slice::from_ref(&loose)
+            ),
+            "no project marker"
+        );
+    }
+
     #[test]
     fn run_cross_file_rules_dispatches_only_requested_detectors() {
         let dir = tempfile::tempdir().unwrap();
@@ -269,16 +302,16 @@ mod tests {
         let cfg = Config::default();
         let requested = vec![comment_duplicate_detection::RULE_ID.to_string()];
 
-        let diags = run_cross_file_rules(&requested, &[&a, &b], &cfg);
+        let diags = run_cross_file_rules(&requested, &[&a, &b], &[], &cfg);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule_id, comment_duplicate_detection::RULE_ID);
 
         // A detector not named in the filter is not dispatched.
         let unrelated = vec!["boolean-naming".to_string()];
-        assert!(run_cross_file_rules(&unrelated, &[&a, &b], &cfg).is_empty());
+        assert!(run_cross_file_rules(&unrelated, &[&a, &b], &[], &cfg).is_empty());
 
         // Cross-file detectors need at least two files.
-        assert!(run_cross_file_rules(&requested, &[&a], &cfg).is_empty());
+        assert!(run_cross_file_rules(&requested, &[&a], &[], &cfg).is_empty());
     }
 
     fn barrel_diagnostic(path: &std::path::Path) -> Diagnostic {
@@ -586,19 +619,32 @@ fn type_aware_rules_active(discovered: &[SourceFile], config: &Config) -> bool {
 fn run_cross_file_rules(
     filter: &[String],
     files: &[&SourceFile],
+    reference: &[&SourceFile],
     config: &Config,
 ) -> Vec<Diagnostic> {
     let wants = |id: &str| filter.iter().any(|f| f.as_str() == id);
     let mut out = Vec::new();
-    if files.len() >= 2 {
+    if files.len().saturating_add(reference.len()) >= 2 {
         if wants(clone_detection::RULE_ID) {
-            out.extend(clone_detection::lint_files(files, config));
+            // `reference`: unscanned project files, seen first as originals.
+            let all: Vec<&SourceFile> = reference.iter().chain(files).copied().collect();
+            let scanned: FxHashSet<&std::path::Path> =
+                files.iter().map(|f| f.path.as_path()).collect();
+            out.extend(
+                clone_detection::lint_files(&all, config)
+                    .into_iter()
+                    .filter(|d| scanned.contains(&*d.path)),
+            );
         }
         if wants(comment_duplicate_detection::RULE_ID) {
-            out.extend(comment_duplicate_detection::lint_files(files, &[], config));
+            out.extend(comment_duplicate_detection::lint_files(
+                files, reference, config,
+            ));
         }
         if wants(function_duplicate_detection::RULE_ID) {
-            out.extend(function_duplicate_detection::lint_files(files, &[], config));
+            out.extend(function_duplicate_detection::lint_files(
+                files, reference, config,
+            ));
         }
     }
     out
@@ -640,16 +686,39 @@ fn lint_with_rules(
 
     let config = Config::load_from(config_start(&mode))?;
 
+    let is_partial = is_narrow_path_scan(&mode, &discovered);
     let (diagnostics, clean_files) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
         let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
         let mut timings = Timings::default();
-        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?
+        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, is_partial)?
     } else {
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
+        // Like a diff mode, a narrow scan indexes the project.
+        let mut linted = FxHashSet::default();
+        let mut project_files = Vec::new();
+        if is_partial {
+            linted = discovered
+                .iter()
+                .filter_map(|f| std::fs::canonicalize(&f.path).ok())
+                .collect();
+            project_files = files::discover(&cli::ScanMode::All(partial_scan_root(&discovered)))?;
+        }
+        let reference: Vec<&SourceFile> = project_files
+            .iter()
+            .filter(|f| std::fs::canonicalize(&f.path).map_or(true, |p| !linted.contains(&p)))
+            .collect();
+        let index_refs: Vec<&SourceFile> = if is_partial {
+            project_files.iter().collect()
+        } else {
+            all_refs.clone()
+        };
+        let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&index_refs, &config));
+        if is_partial {
+            project.set_linted_paths(linted.into_iter().collect());
+        }
         let mut diags =
             engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
-        diags.extend(run_cross_file_rules(filter, &all_refs, &config));
+        diags.extend(run_cross_file_rules(filter, &all_refs, &reference, &config));
         (diags, project.clean_files_snapshot())
     };
 
@@ -716,7 +785,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         &config,
         &mut timings,
         type_aware_rules_active(&discovered, &config),
-        cli.is_partial_scan(),
+        cli.is_partial_scan() || is_narrow_path_scan(&mode, &discovered),
     )?;
 
     let t_post = Instant::now();
@@ -809,6 +878,44 @@ fn is_exempt_barrel_entry_point(
         || project.is_declared_entry_barrel(diagnostic.path.as_ref())
 }
 
+/// Root of the project around a partial scan.
+/// The nearest `package.json`, else `.git`, above the first file.
+fn partial_scan_root(discovered: &[SourceFile]) -> std::path::PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let start = discovered
+        .first()
+        .map(|f| {
+            let p = f.path.parent().unwrap_or(std::path::Path::new("."));
+            if p.as_os_str().is_empty() { &cwd } else { p }
+        })
+        .unwrap_or(&cwd);
+    let root = crate::project::walk_up_finding(start, "package.json")
+        .or_else(|| crate::project::walk_up_finding(start, ".git"))
+        .unwrap_or_else(|| start.to_path_buf());
+    if root.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        root
+    }
+}
+
+/// True when a path scan sits below its project root.
+/// Like a diff mode, it needs the whole project indexed.
+/// Without `package.json` or `.git`, there is no project.
+fn is_narrow_path_scan(mode: &ScanMode, discovered: &[SourceFile]) -> bool {
+    let ScanMode::All(path) = mode else {
+        return false;
+    };
+    let root = partial_scan_root(discovered);
+    if !root.join("package.json").exists() && !root.join(".git").exists() {
+        return false;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
+        (Ok(scanned), Ok(root)) => scanned != root && scanned.starts_with(root),
+        _ => false,
+    }
+}
+
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
@@ -826,23 +933,7 @@ fn collect_all_diagnostics(
     // ProjectCtx when running a partial scan.
     let full_project_files: Vec<SourceFile>;
     let index_refs: Vec<&SourceFile> = if is_partial {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let start = discovered
-            .first()
-            .map(|f| {
-                let p = f.path.parent().unwrap_or(std::path::Path::new("."));
-                if p.as_os_str().is_empty() { &cwd } else { p }
-            })
-            .unwrap_or(&cwd);
-        let root = crate::project::walk_up_finding(start, "package.json")
-            .or_else(|| crate::project::walk_up_finding(start, ".git"))
-            .unwrap_or_else(|| start.to_path_buf());
-        let root = if root.as_os_str().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            root
-        };
-        full_project_files = files::discover(&cli::ScanMode::All(root))?;
+        full_project_files = files::discover(&cli::ScanMode::All(partial_scan_root(discovered)))?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
