@@ -1740,6 +1740,7 @@ fn the_verdict_does_not_depend_on_the_launch_directory() {
 fn store_with_one_unused_dependency() -> TempDir {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
+    common::without_type_aware_rules(root);
     fs::write(
         root.join("package.json"),
         r#"{"name":"store","private":true,"dependencies":{"price-format":"1.0.0","stale-widget":"1.0.0"}}"#,
@@ -1816,6 +1817,7 @@ fn narrow_rules_scan_judges_cross_file_rules_on_the_whole_package() {
 fn narrow_path_scan_compares_its_file_with_the_whole_package() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
+    common::without_type_aware_rules(root);
     fs::write(
         root.join("package.json"),
         r#"{"name":"copies","private":true}"#,
