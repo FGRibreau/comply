@@ -447,6 +447,22 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Stylesheets under `path`, with the lint scan's walk exclusions.
+/// The import index skips them, yet their `@import` loads packages.
+#[must_use]
+pub fn discover_stylesheets(path: &Path) -> Vec<PathBuf> {
+    project_walker(path)
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return None;
+            }
+            (Language::from_path(entry.path()) == Some(Language::Css))
+                .then(|| entry.path().to_path_buf())
+        })
+        .collect()
+}
+
 /// `git diff --name-only` with the given args. Used for working-tree, staged,
 /// last-commit, and range modes.
 fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
