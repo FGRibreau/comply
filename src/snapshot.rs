@@ -23,8 +23,12 @@ const MAX_SNAPSHOT_BYTES: u64 = 4 << 30;
 /// They are linked from the disk, never copied.
 const LINKED_DIRS: &[&str] = &["node_modules"];
 
-/// Name of a snapshot directory, before the pid.
+/// Start of a snapshot directory name.
+/// The pid and its start time follow.
 const PREFIX: &str = "comply-snapshot-";
+
+/// Start time written when `ps` cannot tell it.
+const UNKNOWN_START: &str = "unknown";
 
 /// The live snapshot and the repository it stands for.
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -204,8 +208,10 @@ impl Snapshot {
             .into());
         }
         let snapshots_dir = std::env::temp_dir();
+        let pid = std::process::id().to_string();
+        let start = started(&pid).unwrap_or_else(|| UNKNOWN_START.to_owned());
         let dir = tempfile::Builder::new()
-            .prefix(&format!("{PREFIX}{}-", std::process::id()))
+            .prefix(&format!("{PREFIX}{pid}-{start}-"))
             .tempdir_in(&snapshots_dir)
             .context("failed to create the snapshot directory")?;
         sweep_stale(&snapshots_dir, dir.path());
@@ -439,18 +445,48 @@ fn sweep_stale(snapshots_dir: &Path, own: &Path) {
 }
 
 /// True for a snapshot of ours whose process is gone.
+/// A live pid with another start time was reused.
 fn is_stale(path: &Path, own: &Path) -> bool {
-    let pid = path
+    let rest = path
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(PREFIX))
-        .and_then(|rest| rest.split('-').next());
-    let Some(pid) = pid else {
-        return false;
+        .and_then(|name| name.strip_prefix(PREFIX));
+    let fields: Vec<&str> = rest.map(|rest| rest.split('-').collect()).unwrap_or_default();
+    // Older names hold no start time.
+    let (pid, start) = match fields.as_slice() {
+        [pid, start, _] => (*pid, Some(*start)),
+        [pid, _] => (*pid, None),
+        _ => return false,
     };
     // Another user's snapshot is not ours to remove.
     let ours = path != own && same_owner(path, own);
-    ours && !alive(pid)
+    ours && (!alive(pid) || start.is_some_and(|start| reused(pid, start)))
+}
+
+/// True when `pid` runs, but did not start at `start`.
+/// An unknown start time is never a reuse.
+fn reused(pid: &str, start: &str) -> bool {
+    start != UNKNOWN_START && started(pid).is_some_and(|now| now != start)
+}
+
+/// When process `pid` started, as a file name token.
+/// `None` when `ps` cannot tell.
+fn started(pid: &str) -> Option<String> {
+    let mut cmd = Command::new("ps");
+    // A fixed locale and time zone keep the text stable.
+    cmd.args(["-o", "lstart=", "-p", pid])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC");
+    let output = bounded(&mut cmd, "ps").ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let token: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (output.status.success() && !token.is_empty()).then_some(token)
 }
 
 #[cfg(unix)]

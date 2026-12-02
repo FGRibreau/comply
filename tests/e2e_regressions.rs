@@ -1051,6 +1051,43 @@ fn a_snapshot_left_by_a_killed_run_is_removed_by_the_next() {
     assert!(live.exists(), "{:?}", snapshots_left(snapshots_dir.path()));
 }
 
+/// When `pid` started, as snapshot names spell it.
+#[cfg(unix)]
+fn start_token(pid: u32) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ps -p {pid}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.split_whitespace().collect::<Vec<_>>().join("_").replace(':', "")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_whose_pid_was_reused_is_removed() {
+    let snapshots_dir = TempDir::new().unwrap();
+    let mut sleeper = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = sleeper.id();
+    let reused = snapshots_dir
+        .path()
+        .join(format!("comply-snapshot-{pid}-Thu_Jan_1_000000_1970-x"));
+    let live = snapshots_dir
+        .path()
+        .join(format!("comply-snapshot-{pid}-{}-y", start_token(pid)));
+    fs::create_dir_all(reused.join("src")).unwrap();
+    fs::create_dir(&live).unwrap();
+    let dirty = repo_with_a(NO_COMMENT, LONG_COMMENT, NO_COMMENT);
+    run_in(dirty.path(), &["--staged"], snapshots_dir.path());
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    let left = snapshots_left(snapshots_dir.path());
+    assert!(!reused.exists(), "{left:?}");
+    assert!(live.exists(), "{left:?}");
+}
+
 #[test]
 fn staged_fix_is_refused_when_the_disk_differs() {
     let dir = repo_with_a(NO_COMMENT, LONG_COMMENT, NO_COMMENT);
