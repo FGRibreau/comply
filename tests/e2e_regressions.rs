@@ -2486,6 +2486,25 @@ fn a_path_scan_judges_each_file_with_its_own_comply_toml() {
     assert!(!flagged("sub/muted"), "{report}");
 }
 
+// Outside git, `comply ..` from a subdirectory scans the parent.
+// The parent's `comply.toml` governs the subdirectory's files too.
+#[test]
+fn outside_git_a_scan_above_the_launch_directory_reads_its_comply_toml() {
+    let root = TempDir::new().unwrap();
+    let off = "[rules.dockerfile-require-healthcheck]\ndisabled = true\n";
+    fs::write(root.path().join("comply.toml"), off).unwrap();
+    let sub = root.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let dockerfile = "FROM alpine:3.20.3\n";
+    fs::write(root.path().join("Dockerfile"), dockerfile).unwrap();
+    fs::write(sub.join("Dockerfile"), dockerfile).unwrap();
+    let report = report_from(&sub, std::path::Path::new(".."));
+    let is_linted = report.contains("[dockerfile-require-multi-stage]");
+    assert!(is_linted, "{report}");
+    let is_muted = !report.contains("[dockerfile-require-healthcheck]");
+    assert!(is_muted, "{report}");
+}
+
 // Every finding names its file as the scan found it.
 // Clippy names the file in full; the engine does not.
 #[test]

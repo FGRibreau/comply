@@ -231,9 +231,13 @@ static SCAN_ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::ne
 /// `start` and its ancestors, up to its repository's root.
 /// A config above that root is not the repo's.
 /// Outside any repository, up to the current directory.
+/// A scan above it climbs up to the scanned directory.
 pub(crate) fn ancestors_in_repo(start: &Path) -> impl Iterator<Item = &Path> {
     ancestors_up_to(start, |ancestors| {
-        repo_root_among(ancestors).or_else(|| current_dir_among(ancestors))
+        repo_root_among(ancestors).or_else(|| {
+            let cwd = current_dir_among(ancestors)?;
+            Some(cwd).max(scan_root_among(ancestors))
+        })
     })
 }
 
