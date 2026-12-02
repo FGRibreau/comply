@@ -385,7 +385,7 @@ fn lock_cache(cache: &Path, dir: &Path) -> Result<Option<std::fs::File>, Toolcha
 
 /// Whether `err` says the file system has no file locks.
 /// Some NFS, SMB, FUSE or 9p mounts lack them.
-fn is_lock_unsupported(err: &std::io::Error) -> bool {
+pub(super) fn is_lock_unsupported(err: &std::io::Error) -> bool {
     #[cfg(unix)]
     let codes = [libc::ENOLCK, libc::ENOTSUP, libc::EOPNOTSUPP];
     #[cfg(not(unix))]

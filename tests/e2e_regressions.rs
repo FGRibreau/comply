@@ -6001,3 +6001,173 @@ fn a_git_whose_child_holds_stdout_is_a_toolchain_gap() {
     assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
     assert!(!stderr.contains("is git installed"), "{stderr}");
 }
+
+/// A lib clippy finds clean.
+const CLEAN_LIB: &str = "//! F.\n/// F.\npub fn f(v: &[u8]) -> bool {\n    v.is_empty()\n}\n";
+/// The same lib, with one `clippy::len_zero`.
+const LEN_ZERO_LIB: &str = "//! F.\n/// F.\npub fn f(v: &[u8]) -> bool {\n    v.len() == 0\n}\n";
+
+/// comply on `root`, with cargo's target in `target`.
+fn sharing(root: &std::path::Path, target: &std::path::Path) -> assert_cmd::Command {
+    let mut command = common::comply();
+    command
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", target)
+        .arg(".");
+    command
+}
+
+/// How many len_zero findings `command` reports, and its output.
+fn len_zero_found(mut command: assert_cmd::Command) -> (usize, String) {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let found = stdout
+        .lines()
+        .filter(|line| line.contains("clippy::len_zero") && line.contains("lib.rs"))
+        .count();
+    (found, format!("{stdout}{stderr}"))
+}
+
+/// Dates `root`'s sources from 2020, before any build.
+fn backdate(root: &std::path::Path) {
+    let old = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(1_577_836_800))
+        .unwrap();
+    for file in ["Cargo.toml", "src/lib.rs"] {
+        let file = fs::File::options()
+            .write(true)
+            .open(root.join(file))
+            .unwrap();
+        file.set_modified(old).unwrap();
+    }
+}
+
+/// When each `fixture` unit file in `target` was written.
+fn unit_times(
+    target: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, std::time::SystemTime> {
+    let mut times = std::collections::BTreeMap::new();
+    let mut pending = vec![target.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::metadata(&path).unwrap();
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().contains("fixture") {
+                times.insert(path, metadata.modified().unwrap());
+            }
+        }
+    }
+    times
+}
+
+// Two copies share a cargo target outside both.
+// Their members land in the same units.
+// The older copy is judged on its own sources.
+#[test]
+fn a_copy_sharing_a_target_is_judged_on_its_own_sources() {
+    let target = TempDir::new().unwrap();
+    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    backdate(dirty.path());
+    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
+    assert_eq!(found, 0, "{output}");
+    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    assert!(output.contains("rebuilt"), "{output}");
+}
+
+// Outside comply, cargo rebuilt the unit from the other copy.
+// comply does not replay that copy's findings.
+#[cfg(unix)]
+#[test]
+fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
+    use std::os::unix::fs::PermissionsExt;
+    let target = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("cargo"))
+        .find(|cargo| cargo.is_file())
+        .unwrap();
+    // This cargo logs comply's first clippy pass.
+    let log = bin.path().join("log");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = clippy ] && [ \"$2\" != --version ] && [ ! -e '{log}' ]; then\n  \
+         {{ printf '%s\\n' \"$CLIPPY_CONF_DIR\"; printf '%s\\n' \"$@\"; }} > '{log}'\nfi\n\
+         exec '{real}' \"$@\"\n",
+        log = log.display(),
+        real = real.display()
+    );
+    let cargo = bin.path().join("cargo");
+    fs::write(&cargo, script).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let mut logged = sharing(clean.path(), target.path());
+    logged.env("PATH", std::env::join_paths(dirs).unwrap());
+    let (found, output) = len_zero_found(logged);
+    assert_eq!(found, 0, "{output}");
+    // The other copy replays that pass by hand.
+    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    let logged = fs::read_to_string(&log).unwrap();
+    let mut lines = logged.lines();
+    let conf = lines.next().unwrap();
+    let mut args: Vec<String> = lines.map(str::to_owned).collect();
+    let at = args
+        .iter()
+        .position(|arg| arg == "--manifest-path")
+        .unwrap();
+    args[at + 1] = dirty.path().join("Cargo.toml").display().to_string();
+    let status = std::process::Command::new(&real)
+        .args(&args)
+        .current_dir(dirty.path())
+        .env("CARGO_TARGET_DIR", target.path())
+        .env("CLIPPY_CONF_DIR", conf)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
+    assert_eq!(found, 0, "{output}");
+    assert!(output.contains("rebuilt"), "{output}");
+}
+
+// Without another copy, comply rebuilds nothing.
+// An unreadable record rebuilds, and never vouches.
+#[test]
+fn a_lone_copy_rebuilds_nothing_until_its_record_is_unreadable() {
+    let target = TempDir::new().unwrap();
+    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    let built = unit_times(target.path());
+    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    assert!(!output.contains("rebuilt"), "{output}");
+    assert_eq!(unit_times(target.path()), built);
+    fs::write(target.path().join("comply/units.json"), "{").unwrap();
+    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    assert!(output.contains("rebuilt"), "{output}");
+}
+
+// The commit guard judges each commit in a fresh copy.
+// Cargo rebuilds its units itself; comply adds no rebuild.
+#[test]
+fn a_fresh_copy_sharing_the_target_adds_no_rebuild() {
+    let target = TempDir::new().unwrap();
+    let first = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    let (found, output) = len_zero_found(sharing(first.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    let fresh = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    let (found, output) = len_zero_found(sharing(fresh.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    assert!(!output.contains("rebuilt"), "{output}");
+}

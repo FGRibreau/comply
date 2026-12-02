@@ -15,7 +15,8 @@ use serde::de::IgnoredAny;
 
 /// External wire format mirror — see comply:rust-serde-deny-unknown-fields.
 /// Top-level cargo message envelope.
-/// We read `reason`, `message`, `manifest_path` and `target`.
+/// We read `reason`, `message`, `manifest_path`, `target`,
+/// `filenames`, `package_id` and `fresh`.
 /// Cargo's other envelope fields are ignored.
 #[derive(Debug, Deserialize)]
 pub struct CargoMessage {
@@ -33,6 +34,12 @@ pub struct CargoMessage {
     /// The files a `compiler-artifact` wrote, its dep-info beside them.
     #[serde(default)]
     pub filenames: Vec<String>,
+    /// The package cargo built, e.g. `path+file:///w#a@0.1.0`.
+    #[serde(default)]
+    pub package_id: Option<String>,
+    /// Whether cargo replayed the unit instead of building it.
+    #[serde(default)]
+    pub fresh: Option<bool>,
     #[serde(default, flatten)]
     pub _extra: IgnoredAny,
 }
@@ -124,6 +131,13 @@ pub struct RustcSpanLine {
 pub struct Metadata {
     /// Under `--no-deps`, the workspace members alone.
     pub packages: Vec<MetadataPackage>,
+    /// The workspace root, as cargo spells it.
+    pub workspace_root: std::path::PathBuf,
+    /// Where cargo writes the final artifacts.
+    pub target_directory: std::path::PathBuf,
+    /// Where cargo writes its units; older cargo omits it.
+    #[serde(default)]
+    pub build_directory: Option<std::path::PathBuf>,
     #[serde(default, flatten)]
     pub _extra: IgnoredAny,
 }

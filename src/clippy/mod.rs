@@ -5,6 +5,7 @@
 mod all_args;
 mod all_lints;
 pub(crate) mod config_writer;
+mod provenance;
 mod remap;
 mod schema;
 
@@ -84,7 +85,11 @@ pub fn lint_files(
             .iter()
             .map(|f| canonicalize_or_self(&f.path))
             .collect();
-        let members = workspace_members(&root)?;
+        let Layout {
+            members,
+            root: cargo_root,
+            build_dir,
+        } = workspace_layout(&root)?;
         let (files_in_ws, outside) = split_by_membership(&root, &files_in_ws, &members);
         if !outside.is_empty() {
             let files: Vec<&SourceFile> = outside.values().flatten().copied().collect();
@@ -94,7 +99,16 @@ pub fn lint_files(
             Unanalyzed::Refuse => crate::runner_helpers::cargo_package_args(&root, &files_in_ws),
             Unanalyzed::Note(_) => vec!["--workspace".to_owned()],
         };
-        let run = |pass| invoke_clippy(&root, &packages, &lint_args, &clippy_conf.dir, pass);
+        // Another copy of `root` may have built its units.
+        let mut provenance = provenance::Provenance::open(&cargo_root, &build_dir)?;
+        let manifest = root.join(MANIFEST);
+        let mut run = |pass| {
+            let invoke = || invoke_clippy(&root, &packages, &lint_args, &clippy_conf.dir, pass);
+            match provenance.as_mut() {
+                Some(tracked) => tracked.pass(&manifest, invoke),
+                None => invoke(),
+            }
+        };
         let mut output = run(Pass::Lint)?;
         ensure_config_accepted(&clippy_conf, &output.stdout)?;
         ensure_compiled(&root, &output)?;
@@ -108,6 +122,9 @@ pub fn lint_files(
             compiled.extend(compiled_sources(&root, &members, &capped.stdout)?);
             roots.extend(target_roots(&capped.stdout));
             output = capped;
+        }
+        if let Some(tracked) = provenance {
+            tracked.save()?;
         }
         judged.extend(files_in_ws);
         diagnostics.extend(parse_clippy_jsonl(
@@ -633,9 +650,19 @@ fn is_unused_dependency_denied(code: Option<i32>, stderr: &[u8]) -> bool {
 /// How long `cargo metadata --no-deps` may run.
 const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The manifests of `workspace`'s members, as cargo resolves them.
-/// Globs, path dependencies and `exclude` all count.
-fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
+/// What `cargo metadata --no-deps` says of a workspace.
+struct Layout {
+    /// The members' manifests, as cargo resolves them.
+    /// Globs, path dependencies and `exclude` all count.
+    members: FxHashSet<PathBuf>,
+    /// The workspace root, as cargo spells it.
+    root: PathBuf,
+    /// The directory holding cargo's units.
+    build_dir: PathBuf,
+}
+
+/// The members of `workspace`, and where cargo builds them.
+fn workspace_layout(workspace: &Path) -> Result<Layout> {
     let manifest = workspace.join(MANIFEST);
     let mut cmd = Command::new("cargo");
     cmd.args([
@@ -661,11 +688,18 @@ fn workspace_members(workspace: &Path) -> Result<FxHashSet<PathBuf>> {
     }
     let metadata: schema::Metadata =
         serde_json::from_slice(&output.stdout).context("failed to parse `cargo metadata`")?;
-    Ok(metadata
+    let members = metadata
         .packages
         .into_iter()
         .map(|package| canonicalize_or_self(&package.manifest_path))
-        .collect())
+        .collect();
+    Ok(Layout {
+        members,
+        root: metadata.workspace_root,
+        build_dir: metadata
+            .build_directory
+            .unwrap_or(metadata.target_directory),
+    })
 }
 
 /// A crate by its package name and manifest.
