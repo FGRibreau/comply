@@ -20,7 +20,7 @@ mod schema;
 pub use options::for_rule as options_for;
 
 use anyhow::{Context, Result};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -68,7 +68,6 @@ pub fn lint_files(
     config: &crate::config::Config,
     project: &ProjectCtx,
     type_aware: bool,
-    type_programs: Option<&[TypeProgram]>,
     unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
@@ -101,29 +100,16 @@ pub fn lint_files(
         )?);
     }
 
+    // tsgolint loads the rest of each program itself.
     let type_aware_ts = type_aware_files(files);
     if !type_aware_ts.is_empty() && !standard_tsgolint.is_empty() {
-        if let Some(programs) = type_programs {
-            // Partial-scan: pass all project TS files so tsgolint builds a
-            // complete type program (prevents no-unsafe-* FPs on imports from
-            // unchanged files), then filter results back to the changed files.
-            all.extend(lint_programs(
-                programs,
-                &type_aware_ts,
-                type_aware_files,
-                &standard_tsgolint,
-                config,
-                unanalyzed,
-            )?);
-        } else {
-            all.extend(lint_files_with_bindings(
-                &type_aware_ts,
-                config,
-                &standard_tsgolint,
-                true,
-                unanalyzed,
-            )?);
-        }
+        all.extend(lint_files_with_bindings(
+            &type_aware_ts,
+            config,
+            &standard_tsgolint,
+            true,
+            unanalyzed,
+        )?);
     }
 
     let esm = es_module_files(files, project);
@@ -139,24 +125,13 @@ pub fn lint_files(
 
     let type_aware_esm = type_aware_files(&esm);
     if !type_aware_esm.is_empty() && !module_aware_tsgolint.is_empty() {
-        if let Some(programs) = type_programs {
-            all.extend(lint_programs(
-                programs,
-                &type_aware_esm,
-                |program| type_aware_files(&es_module_files(program, project)),
-                &module_aware_tsgolint,
-                config,
-                unanalyzed,
-            )?);
-        } else {
-            all.extend(lint_files_with_bindings(
-                &type_aware_esm,
-                config,
-                &module_aware_tsgolint,
-                true,
-                unanalyzed,
-            )?);
-        }
+        all.extend(lint_files_with_bindings(
+            &type_aware_esm,
+            config,
+            &module_aware_tsgolint,
+            true,
+            unanalyzed,
+        )?);
     }
 
     let mut source_cache: FxHashMap<PathBuf, Option<String>> = FxHashMap::default();
@@ -246,98 +221,6 @@ fn keep_jest_no_export(diag: &Diagnostic, project: &ProjectCtx) -> bool {
     !imported_by_another_test_file
 }
 
-/// A tsgolint program, and the changed files it owns.
-pub struct TypeProgram {
-    /// One package root's changed files, then its other files.
-    pub files: Vec<SourceFile>,
-    /// The canonical paths of the changed files this program owns.
-    pub changed: FxHashSet<PathBuf>,
-}
-
-/// Run tsgolint `bindings` on each program's `select`ed files.
-/// Each keeps the findings of the `changed` files it owns.
-/// A changed file no program owns is not analyzed.
-fn lint_programs(
-    programs: &[TypeProgram],
-    changed: &[&SourceFile],
-    select: impl for<'f> Fn(&[&'f SourceFile]) -> Vec<&'f SourceFile>,
-    bindings: &[(&'static str, &'static RuleMeta, Severity)],
-    config: &crate::config::Config,
-    unanalyzed: Unanalyzed<'_>,
-) -> Result<Vec<Diagnostic>> {
-    let outside: Vec<&SourceFile> = changed
-        .iter()
-        .copied()
-        .filter(|file| {
-            let is_held = |program: &TypeProgram| is_changed(&program.changed, &file.path);
-            !programs.iter().any(is_held)
-        })
-        .collect();
-    if !outside.is_empty() {
-        let why = "no type program holds these changed file(s)";
-        report_unanalyzed(why, &outside, unanalyzed)?;
-    }
-    let rule_entries: Vec<crate::oxlint_config::RuleEntry<'_>> = bindings
-        .iter()
-        .map(|(key, _, sev)| (*key, *sev, options::for_rule(key, config)))
-        .collect();
-    let oxlint_config = crate::oxlint_config::generate(&rule_entries)?;
-    let remap = remap::build_table(bindings);
-    let mut all = Vec::new();
-    for program in programs {
-        let owned: Vec<&SourceFile> = changed
-            .iter()
-            .copied()
-            .filter(|file| is_changed(&program.changed, &file.path))
-            .collect();
-        if owned.is_empty() {
-            continue;
-        }
-        let files: Vec<&SourceFile> = program.files.iter().collect();
-        let diagnostics = lint_program_batches(
-            &select(&files),
-            &owned,
-            oxlint_config.path(),
-            &remap,
-            unanalyzed,
-        )?;
-        let kept = changed_path_set(&owned);
-        all.extend(
-            diagnostics
-                .into_iter()
-                .filter(|d| is_changed(&kept, d.path.as_ref())),
-        );
-    }
-    Ok(all)
-}
-
-/// Run tsgolint on a program's `files`, in batches.
-/// Changed files come first, in the first batches.
-/// A batch without an `owned` file is skipped.
-fn lint_program_batches(
-    files: &[&SourceFile],
-    owned: &[&SourceFile],
-    config_path: &Path,
-    remap: &FxHashMap<String, &'static RuleMeta>,
-    unanalyzed: Unanalyzed<'_>,
-) -> Result<Vec<Diagnostic>> {
-    let mut all = Vec::new();
-    for batch in batches(files) {
-        let held = changed_path_set(batch);
-        let named: Vec<&SourceFile> = owned
-            .iter()
-            .copied()
-            .filter(|file| is_changed(&held, &file.path))
-            .collect();
-        if named.is_empty() {
-            continue;
-        }
-        let diagnostics = lint_batch(batch, &named, config_path, true, remap, unanalyzed)?;
-        all.extend(diagnostics);
-    }
-    Ok(all)
-}
-
 /// `files` in order, cut into one batch per oxlint call.
 /// Each batch stays within the file and path-byte bounds.
 fn batches<'a, 'f>(files: &'a [&'f SourceFile]) -> impl Iterator<Item = &'a [&'f SourceFile]> {
@@ -361,20 +244,6 @@ fn batches<'a, 'f>(files: &'a [&'f SourceFile]) -> impl Iterator<Item = &'a [&'f
         rest = tail;
         Some(batch)
     })
-}
-
-fn changed_path_set(files: &[&SourceFile]) -> FxHashSet<PathBuf> {
-    files
-        .iter()
-        .map(|f| std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone()))
-        .collect()
-}
-
-/// True when a diagnostic names a changed file.
-/// oxlint echoes each path as passed, often relative.
-/// `changed` is canonical, so canonicalize the path too.
-fn is_changed(changed: &FxHashSet<PathBuf>, path: &Path) -> bool {
-    changed.contains(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 fn is_require_import_rule(key: &str) -> bool {
@@ -450,7 +319,6 @@ fn lint_files_with_bindings(
     for batch in batches(files) {
         all.extend(lint_batch(
             batch,
-            batch,
             oxlint_config.path(),
             type_aware,
             &remap,
@@ -461,10 +329,8 @@ fn lint_files_with_bindings(
 }
 
 /// Run oxlint over `batch` and return its diagnostics.
-/// A report on a missed batch names `named`.
 fn lint_batch(
     batch: &[&SourceFile],
-    named: &[&SourceFile],
     config_path: &Path,
     is_type_aware: bool,
     remap: &FxHashMap<String, &'static RuleMeta>,
@@ -478,7 +344,7 @@ fn lint_batch(
             batch.len(),
             budget_remedy(is_type_aware)
         );
-        report_unanalyzed(&why, named, unanalyzed)?;
+        report_unanalyzed(&why, batch, unanalyzed)?;
         return Ok(Vec::new());
     };
     match parse_oxlint_output(&output.stdout, &output.stderr, remap)? {
@@ -489,7 +355,7 @@ fn lint_batch(
                 tsgolint_version(),
                 batch.len()
             );
-            report_unanalyzed(&why, named, unanalyzed)?;
+            report_unanalyzed(&why, batch, unanalyzed)?;
             Ok(Vec::new())
         }
         Parsed::Linted(diagnostics, Some(linted)) if linted < batch.len() => {
@@ -499,7 +365,7 @@ fn lint_batch(
                 batch.len(),
                 ignore_remedy(&cwd)
             );
-            report_unanalyzed(&why, named, unanalyzed)?;
+            report_unanalyzed(&why, batch, unanalyzed)?;
             Ok(diagnostics)
         }
         Parsed::Linted(diagnostics, Some(_)) => Ok(diagnostics),
@@ -510,7 +376,7 @@ fn lint_batch(
                  Pin an oxlint that reports `number_of_files`",
                 batch.len()
             );
-            report_unanalyzed(&why, named, unanalyzed)?;
+            report_unanalyzed(&why, batch, unanalyzed)?;
             Ok(diagnostics)
         }
     }
@@ -861,79 +727,6 @@ mod tests {
             assert!(joined.iter().zip(&files).all(|(a, b)| std::ptr::eq(*a, *b)));
             assert_eq!(joined.len(), files.len());
         }
-    }
-
-    // Manual integration test for issue #755:
-    // 1. Create project with A.ts (unchanged, exports typed hook) and B.tsx (changed, imports A)
-    // 2. Run `comply --working-tree --type-aware` on B.tsx only
-    // 3. Expect: no no-unsafe-* errors in B.tsx
-    // Reproducer from issue: mutations.ts with comply-ignore-file: unused-file
-
-    #[test]
-    fn changed_path_set_retains_changed_files_and_drops_program_files() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let changed_path = dir.path().join("B.tsx");
-        let unchanged_path = dir.path().join("A.ts");
-        std::fs::write(&changed_path, "").unwrap();
-        std::fs::write(&unchanged_path, "").unwrap();
-
-        let changed_sf = SourceFile {
-            path: changed_path.clone(),
-            language: crate::files::Language::Tsx,
-        };
-        let set = changed_path_set(&[&changed_sf]);
-
-        // B.tsx (changed) resolves and is present
-        assert!(
-            set.contains(&std::fs::canonicalize(&changed_path).unwrap()),
-            "changed file must be in set"
-        );
-        // A.ts (unchanged program file) is absent
-        assert!(
-            !set.contains(&std::fs::canonicalize(&unchanged_path).unwrap()),
-            "unchanged file must not be in set"
-        );
-
-        // Diagnostics from B.tsx survive; diagnostics from A.ts are dropped.
-        // oxlint keeps each path as passed.
-        let make_diag = |path: &std::path::Path| crate::diagnostic::Diagnostic {
-            path: std::sync::Arc::from(path),
-            line: 1,
-            column: 1,
-            rule_id: std::borrow::Cow::Borrowed("no-unsafe-assignment"),
-            message: "unsafe".into(),
-            severity: crate::diagnostic::Severity::Error,
-            span: None,
-        };
-        let diags = vec![make_diag(&changed_path), make_diag(&unchanged_path)];
-        let filtered: Vec<_> = diags
-            .into_iter()
-            .filter(|d| is_changed(&set, d.path.as_ref()))
-            .collect();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].path.as_ref(), changed_path.as_path());
-    }
-
-    #[test]
-    fn a_changed_file_no_program_owns_is_refused() {
-        let file = SourceFile {
-            path: "pkg-b/b.ts".into(),
-            language: crate::files::Language::TypeScript,
-        };
-        let config = crate::config::Config::default();
-        let Err(error) = lint_programs(
-            &[],
-            &[&file],
-            type_aware_files,
-            &[],
-            &config,
-            Unanalyzed::Refuse,
-        ) else {
-            panic!("an unowned changed file passed");
-        };
-        let message = error.to_string();
-        assert!(message.contains("no type program"), "{message}");
-        assert!(message.contains("pkg-b/b.ts"), "{message}");
     }
 
     #[test]

@@ -5499,11 +5499,11 @@ fn a_staged_scan_keeps_the_type_aware_findings() {
     assert!(stdout.contains(finding), "{stdout}{stderr}");
 }
 
-// `pkg-b` holds 3000 files of about 760 bytes of path.
-// One oxlint call for its program passes ARG_MAX (2 MiB).
+// `pkg-b` gains 3000 files of about 760 bytes of path.
+// One oxlint call for them passes ARG_MAX (2 MiB).
 // Batches keep it under, and the finding stays.
 #[test]
-fn a_type_program_past_the_batch_bound_is_split() {
+fn a_change_past_the_batch_bound_is_split() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     two_package_repo(root);
@@ -5519,17 +5519,15 @@ fn a_type_program_past_the_batch_bound_is_split() {
             fs::write(sub.join(format!("{index}{name}.ts")), source).unwrap();
         }
     }
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "context"]);
     fs::write(root.join("pkg-b/b.ts"), MISUSED_PROMISE).unwrap();
-    git(root, &["add", "pkg-b/b.ts"]);
+    git(root, &["add", "-A"]);
     let (code, stdout, stderr) = staged_scan(root);
     assert_eq!(code, Some(1), "{stdout}{stderr}");
     let finding = "pkg-b/b.ts:6:7: error [no-misused-promises]";
     assert!(stdout.contains(finding), "{stdout}{stderr}");
 }
 
-// `pkg-a` sorts first; `pkg-b` still gets its own program.
+// `pkg-a` sorts first; `pkg-b` is still type-checked.
 #[test]
 fn a_staged_scan_type_checks_every_changed_package() {
     let dir = TempDir::new().unwrap();
@@ -5546,7 +5544,7 @@ fn a_staged_scan_type_checks_every_changed_package() {
 
 // The walk prunes these directories.
 // A git scope still lists the file.
-// Its package's program takes it in for tsgolint.
+// tsgolint gets it all the same.
 #[test]
 fn a_staged_file_the_walk_prunes_is_type_checked() {
     for pruned in ["vendor", "build", ".cache"] {
@@ -5562,6 +5560,90 @@ fn a_staged_file_the_walk_prunes_is_type_checked() {
         let finding = format!("{file}:6:7: error [no-misused-promises]");
         assert!(stdout.contains(&finding), "{pruned}: {stdout}{stderr}");
     }
+}
+
+/// An unchanged module: `load` returns a promise.
+const PROMISE_MODULE: &str = "export async function load(): Promise<number> {
+  return 2;
+}
+";
+
+/// A misuse of `load` that only its type reveals.
+const IMPORTED_MISUSE: &str = "import { load } from \"./loader\";
+
+export function check(): boolean {
+  if (load()) {
+    return true;
+  }
+  return false;
+}
+";
+
+// Only the changed file goes to tsgolint.
+// Its import still brings the types, with or without tsconfig.
+#[test]
+fn a_staged_file_keeps_the_types_of_an_unchanged_import() {
+    for has_tsconfig in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        two_package_repo(root);
+        if !has_tsconfig {
+            fs::remove_file(root.join("pkg-b/tsconfig.json")).unwrap();
+        }
+        fs::write(root.join("pkg-b/loader.ts"), PROMISE_MODULE).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "loader"]);
+        fs::write(root.join("pkg-b/b.ts"), IMPORTED_MISUSE).unwrap();
+        git(root, &["add", "pkg-b/b.ts"]);
+        let (code, stdout, stderr) = staged_scan(root);
+        assert_eq!(code, Some(1), "{has_tsconfig}: {stdout}{stderr}");
+        let finding = "pkg-b/b.ts:4:7: error [no-misused-promises]";
+        assert!(stdout.contains(finding), "{has_tsconfig}: {stdout}{stderr}");
+        // Without the module, nothing reveals the misuse.
+        git(root, &["rm", "-q", "pkg-b/loader.ts"]);
+        let (_, stdout, _) = staged_scan(root);
+        assert!(
+            !stdout.contains("[no-misused-promises]"),
+            "{has_tsconfig}: {stdout}"
+        );
+    }
+}
+
+// A partial scan judges only its changed files.
+// tsgolint gets those, not the rest of their package.
+#[cfg(unix)]
+#[test]
+fn a_staged_scan_passes_tsgolint_only_its_changed_files() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    two_package_repo(root);
+    fs::write(root.join("pkg-b/b.ts"), MISUSED_PROMISE).unwrap();
+    git(root, &["add", "pkg-b/b.ts"]);
+    // Each type-aware call writes its files to $ARGS_LOG.
+    let record = "is_file=0; count=0\n\
+                  for arg in \"$@\"; do\n\
+                  if [ $is_file = 1 ]; then count=$((count + 1)); case \"$*\" in \
+                  *--type-aware*) echo \"$arg\" >> \"$ARGS_LOG\";; esac; fi\n\
+                  if [ \"$arg\" = -- ]; then is_file=1; fi\n\
+                  done\n\
+                  echo \"{\\\"diagnostics\\\": [], \\\"number_of_files\\\": $count}\"";
+    let bin = stub_oxlint(record);
+    let log = bin.path().join("type-aware-files.txt");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    let output = common::comply()
+        .current_dir(root)
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("ARGS_LOG", &log)
+        .arg("--staged")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = fs::read_to_string(&log).unwrap_or_default();
+    let files: Vec<&str> = passed.lines().collect();
+    assert_eq!(files.len(), 1, "{passed}{stderr}");
+    assert!(files[0].ends_with("pkg-b/b.ts"), "{passed}{stderr}");
 }
 
 // oxlint 1.90.0 names plugins `typescript(…)`, `import(…)`, `jest(…)`.

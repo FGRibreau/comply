@@ -139,30 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn type_programs_cover_every_root_up_to_the_bound() {
-        for count in [PACKAGE_ROOTS.saturating_sub(1), PACKAGE_ROOTS] {
-            let dir = tempfile::TempDir::new().unwrap();
-            let files = changed_packages(&dir, count);
-            let changed: Vec<&SourceFile> = files.iter().collect();
-            let programs = type_programs(&changed, dir.path(), None).unwrap();
-            assert_eq!(programs.len(), count);
-        }
-    }
-
-    #[test]
-    fn type_programs_past_the_bound_name_it() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let over = PACKAGE_ROOTS.saturating_add(1);
-        let files = changed_packages(&dir, over);
-        let changed: Vec<&SourceFile> = files.iter().collect();
-        let Err(error) = type_programs(&changed, dir.path(), None) else {
-            panic!("{over} package roots were accepted");
-        };
-        let bound = format!("at most {PACKAGE_ROOTS}");
-        assert!(error.to_string().contains(&bound), "{error}");
-    }
-
-    #[test]
     fn the_index_covers_every_root_up_to_the_bound() {
         for count in [PACKAGE_ROOTS.saturating_sub(1), PACKAGE_ROOTS] {
             let dir = tempfile::TempDir::new().unwrap();
@@ -228,23 +204,6 @@ mod tests {
             .filter(|file| file.path.ends_with("pkg-0/a.ts"))
             .count();
         assert_eq!(nested, 1);
-    }
-
-    #[test]
-    fn a_type_program_keeps_a_changed_file_the_walk_prunes() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
-        std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
-        let pruned = write_ts(&dir, "vendor/v.ts", "export const V = 1;\n");
-        write_ts(&dir, "b.ts", "export const B = 1;\n");
-        let programs = type_programs(&[&pruned], dir.path(), None).unwrap();
-        assert_eq!(programs.len(), 1);
-        let paths: Vec<&std::path::Path> =
-            programs[0].files.iter().map(|f| f.path.as_path()).collect();
-        // The changed file leads, under its discovered path.
-        assert_eq!(paths.len(), 2, "{paths:?}");
-        assert_eq!(paths[0], pruned.path.as_path());
-        assert!(paths[1].ends_with("b.ts"), "{paths:?}");
     }
 
     // The walk skips `vendor/`. A change there is judged with it.
@@ -1032,7 +991,6 @@ fn package_root(start: &std::path::Path) -> std::path::PathBuf {
 
 /// The most package roots one partial scan covers.
 /// Each costs a walk of its whole package.
-/// A TypeScript root also costs a tsgolint run.
 const PACKAGE_ROOTS: usize = 16;
 
 /// A package root, and the path it was found as.
@@ -1132,39 +1090,6 @@ fn index_files(
     Ok(indexed)
 }
 
-/// One type program per package root of the `changed` files.
-/// Each holds its changed files first, then its root's files.
-/// A changed file the walk prunes still joins.
-fn type_programs(
-    changed: &[&SourceFile],
-    cwd: &std::path::Path,
-    divergence: Option<&files::Divergence>,
-) -> Result<Vec<oxlint::TypeProgram>> {
-    package_roots(changed, cwd)?
-        .into_iter()
-        .map(|(root, PackageRoot { files: owned, .. })| {
-            let held: FxHashSet<std::path::PathBuf> =
-                owned.iter().map(|file| canonical(&file.path)).collect();
-            let others = files::walk(&root, divergence)?
-                .into_iter()
-                .filter(|file| file.language.is_typescript_family())
-                .filter(|file| !held.contains(&canonical(&file.path)));
-            let files = owned
-                .iter()
-                .map(|file| SourceFile {
-                    path: file.path.clone(),
-                    language: file.language,
-                })
-                .chain(others)
-                .collect();
-            Ok(oxlint::TypeProgram {
-                files,
-                changed: held,
-            })
-        })
-        .collect()
-}
-
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
 /// The project also returned holds the run's notes.
 fn collect_all_diagnostics(
@@ -1191,16 +1116,6 @@ fn collect_all_diagnostics(
         full_project_files = Vec::new();
         discovered.iter().collect()
     };
-    let type_programs: Vec<oxlint::TypeProgram> = if is_partial && type_aware {
-        let changed: Vec<&SourceFile> = discovered
-            .iter()
-            .filter(|f| f.language.is_typescript_family())
-            .collect();
-        type_programs(&changed, &cwd, divergence)?
-    } else {
-        Vec::new()
-    };
-
     let linted: Vec<std::path::PathBuf> = if is_partial {
         discovered
             .iter()
@@ -1249,7 +1164,6 @@ fn collect_all_diagnostics(
                     &project,
                     timings,
                     type_aware,
-                    &type_programs,
                     is_partial,
                 )?);
             }
@@ -1532,7 +1446,6 @@ fn lint_typescript(
     project: &std::sync::Arc<crate::project::ProjectCtx>,
     timings: &mut Timings,
     type_aware: bool,
-    type_programs: &[oxlint::TypeProgram],
     is_partial: bool,
 ) -> Result<Vec<Diagnostic>> {
     // oxlint is not optional: it backs comply's TS/JS lints, so a missing
@@ -1546,8 +1459,6 @@ fn lint_typescript(
 
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
-    let type_programs_opt = is_partial.then_some(type_programs);
-
     let unanalyzed = if is_partial {
         crate::toolchain::Unanalyzed::Refuse
     } else {
@@ -1557,14 +1468,7 @@ fn lint_typescript(
     let oxlint_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            oxlint::lint_files(
-                ts_files,
-                config,
-                project,
-                type_aware,
-                type_programs_opt,
-                unanalyzed,
-            ),
+            oxlint::lint_files(ts_files, config, project, type_aware, unanalyzed),
             t.elapsed(),
         )
     };
