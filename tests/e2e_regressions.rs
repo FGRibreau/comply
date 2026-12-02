@@ -5899,6 +5899,24 @@ fn an_untracked_module_only_cargo_reads_is_refused() {
     assert!(!stderr.contains("differ from"), "{stderr}");
 }
 
+// `cargo clippy --fix` rewrites the whole crate.
+// An unstaged module is refused before, and left as is.
+#[test]
+fn a_staged_fix_leaves_an_unstaged_module_as_is() {
+    let lib =
+        "//! Fixture.\n#![deny(missing_docs)]\npub mod m;\n/// One.\npub const ONE: u8 = 1;\n";
+    let clean = "//! M.\n/// Empty.\npub fn none(v: &[u8]) -> bool {\n    v.is_empty()\n}\n";
+    let dir = committed(rust_crate(&[("src/lib.rs", lib), ("src/m.rs", clean)]));
+    let root = dir.path();
+    fs::write(root.join("src/lib.rs"), lib.replace("u8 = 1", "u8 = 2")).unwrap();
+    git(root, &["add", "src/lib.rs"]);
+    let unstaged = clean.replace("v.is_empty()", "v.len() == 0");
+    fs::write(root.join("src/m.rs"), &unstaged).unwrap();
+    let rewritten = "would have cargo clippy --fix rewrite them";
+    refuses_the_divergent(root, &["--staged", "--fix"], "src/m.rs", rewritten);
+    assert_eq!(fs::read_to_string(root.join("src/m.rs")).unwrap(), unstaged);
+}
+
 // comply never enters `.tool/`, nor reads `scratch/` for a query.
 // Their untracked configs leave the staged query judged.
 #[test]

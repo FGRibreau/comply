@@ -849,7 +849,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     // architectural diagnostics no fixer can address.
     if cli.fix {
         let t_fix = Instant::now();
-        let runs = fix::apply_fixes(&discovered, &config)?;
+        let runs = fix::apply_fixes(&discovered, &config, divergence.as_ref())?;
         timings.fix = t_fix.elapsed();
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }

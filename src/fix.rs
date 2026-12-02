@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
-use crate::files::{Language, SourceFile};
+use crate::files::{Divergence, Language, SourceFile};
 use crate::output::{path_line, warn};
 use crate::rules::{
     copy_apostrophe_style, french_nbsp_before_punctuation, no_raw_invisible_character,
@@ -25,7 +25,11 @@ const FIX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Run every available auto-fixer on the discovered files. Returns
 /// the number of fixer invocations that exited successfully — useful
 /// for the caller's "comply: ran N fixers" status line.
-pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> {
+pub fn apply_fixes(
+    discovered: &[SourceFile],
+    config: &Config,
+    divergence: Option<&Divergence>,
+) -> Result<usize> {
     let mut runs = 0;
     let ts_files: Vec<&SourceFile> = discovered
         .iter()
@@ -35,6 +39,11 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
         .iter()
         .filter(|f| f.language == Language::Rust)
         .collect();
+    let is_clippy_fixing = !rs_files.is_empty() && crate::clippy::is_available();
+    // Refused before any fixer writes.
+    if is_clippy_fixing {
+        refuse_divergent_crates(&rs_files, divergence)?;
+    }
 
     if !ts_files.is_empty() && crate::oxlint::is_available() {
         match run_oxlint_fix(&ts_files, config) {
@@ -43,7 +52,7 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
         }
     }
 
-    if !rs_files.is_empty() && crate::clippy::is_available() {
+    if is_clippy_fixing {
         runs += run_clippy_fix(&rs_files, config)?;
     }
 
@@ -174,6 +183,20 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
     // `config_file` keeps the temp file alive until here so oxlint
     // could read it; dropping it now removes the file from disk.
     drop(config_file);
+    Ok(())
+}
+
+/// Refuses the differing Rust files of `files`' workspaces.
+/// `cargo clippy --fix` rewrites whole crates, unstaged edits too.
+fn refuse_divergent_crates(files: &[&SourceFile], divergence: Option<&Divergence>) -> Result<()> {
+    let is_rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
+    let how = "would have cargo clippy --fix rewrite them";
+    let roots = crate::clippy::group_by_workspace(files)
+        .into_keys()
+        .flatten();
+    for root in roots {
+        crate::files::refuse_divergent_under(divergence, &root, is_rust, how)?;
+    }
     Ok(())
 }
 
