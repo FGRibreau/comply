@@ -5202,6 +5202,26 @@ fn a_batch_oxlint_ran_past_its_budget_on_is_unanalyzed() {
     );
 }
 
+// tsgolint runs past its 45s budget on the type-aware batch.
+// .complyignore cannot take a file out of its tsconfig's program.
+#[cfg(unix)]
+#[test]
+fn a_type_aware_batch_past_its_budget_names_the_tsconfig_exclude() {
+    let hang = "case \"$*\" in\n\
+                *--type-aware*) exec sleep 120;;\n\
+                *) echo '{\"diagnostics\": [], \"number_of_files\": 1}';;\nesac";
+    assert_unanalyzed_batch(
+        hang,
+        &[],
+        &[
+            "oxlint ran past 45s",
+            ".complyignore",
+            "`exclude`",
+            "tsconfig.json",
+        ],
+    );
+}
+
 // tsgolint panics on the batch; no diagnostic comes back.
 // The message quotes the panic and the tsgolint version.
 #[cfg(unix)]

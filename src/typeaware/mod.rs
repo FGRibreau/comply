@@ -402,9 +402,10 @@ fn run_sidecar_within(
             what: format!(
                 "the type-aware sidecar did not answer within {}s and was killed, so no \
                  type-aware rule ran on {}. A loaded machine or a huge generated file is the \
-                 usual cause: rerun once the load drops, or list that file in .complyignore",
+                 usual cause: {}",
                 timeout.as_secs(),
-                quoted_files(checked.to_vec())
+                quoted_files(checked.to_vec()),
+                crate::oxlint::TYPED_BUDGET_REMEDY
             ),
         }
         .into());
@@ -867,6 +868,7 @@ mod tests {
         assert!(message.contains("rule ran on a.ts, b.ts."), "{message}");
         assert!(message.contains("rerun once the load drops"), "{message}");
         assert!(message.contains(".complyignore"), "{message}");
+        assert!(message.contains("`exclude`"), "{message}");
     }
 
     /// The custom type-aware rules are registered with `Backend::TypeAware` so

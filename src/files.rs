@@ -3,10 +3,11 @@
 //! - `ScanMode::All` → directory walk via `ignore` crate (standard_filters
 //!   excludes .git/, node_modules/, target/). Also honors `.gitignore`,
 //!   `.ignore`, and a comply-specific `.complyignore` (same gitignore
-//!   syntax — useful to skip files in comply without affecting git). Hidden
-//!   dot-directories are skipped, except a small allowlist of well-known
-//!   config dirs (`.storybook/`, `.vscode/`) whose real ES imports must
-//!   register in the cross-file import index.
+//!   syntax — useful to skip files in comply without affecting git). A
+//!   tsconfig still loads a skipped file for type-aware rules. Hidden
+//!   dot-directories are skipped. Well-known config dirs (`.storybook/`,
+//!   `.vscode/`) are kept. Their real ES imports must reach the
+//!   cross-file import index.
 //! - Git modes → shell out to `git diff` / `git show` and validate exit
 //!   status (silent empty output used to mask real failures). The paths git
 //!   lists go through the same `.complyignore` files as the walk.

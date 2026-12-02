@@ -474,9 +474,9 @@ fn lint_batch(
         let limit = OXLINT_BATCH_TIMEOUT.as_secs();
         let why = format!(
             "oxlint ran past {limit}s on a batch of {} file(s). \
-             A loaded machine or a huge generated file is the usual cause: \
-             rerun once the load drops, or list that file in .complyignore",
-            batch.len()
+             A loaded machine or a huge generated file is the usual cause: {}",
+            batch.len(),
+            budget_remedy(is_type_aware)
         );
         report_unanalyzed(&why, named, unanalyzed)?;
         return Ok(Vec::new());
@@ -513,6 +513,21 @@ fn lint_batch(
             report_unanalyzed(&why, named, unanalyzed)?;
             Ok(diagnostics)
         }
+    }
+}
+
+/// The remedy for a type-aware run past its budget.
+/// A tsconfig still loads a file .complyignore leaves out.
+pub(crate) const TYPED_BUDGET_REMEDY: &str = "rerun once the load drops, or list that file in .complyignore. \
+     .complyignore stops judging a file, not loading it: \
+     list a file nothing imports under `exclude` in its tsconfig.json";
+
+/// The remedy for a batch past its budget.
+fn budget_remedy(is_type_aware: bool) -> &'static str {
+    if is_type_aware {
+        TYPED_BUDGET_REMEDY
+    } else {
+        "rerun once the load drops, or list that file in .complyignore"
     }
 }
 
