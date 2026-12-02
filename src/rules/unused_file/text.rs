@@ -9,8 +9,8 @@ use crate::files::Language;
 use crate::project::{ImportIndex, ProjectCtx};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::path_utils::{
-    is_auto_mock_dir_path, is_config_file, is_framework_entry_point, is_sample_dir_path,
-    is_storybook_config_dir, is_storybook_story, is_top_level_script_dir_path,
+    is_auto_mock_dir_path, is_config_file, is_framework_entry_point, is_in_top_level_script_dir,
+    is_sample_dir_path, is_storybook_config_dir, is_storybook_story,
 };
 use std::path::Path;
 
@@ -364,7 +364,7 @@ fn is_entry_point(
     // documentation examples: they import the library but nothing imports them,
     // so they are leaf entry points, not dead code. This covers nested
     // `packages/<pkg>/examples/` dirs that the top-level-only
-    // `is_top_level_script_dir_path` check misses.
+    // `is_in_top_level_script_dir` check misses without a manifest.
     if is_sample_dir_path(path) {
         return true;
     }
@@ -378,18 +378,8 @@ fn is_entry_point(
         return false;
     };
 
-    // CLIs and smoke/build tools are run directly, never imported. They live in
-    // a top-level `scripts/`, `bin/`, `tools/`, `examples/`, `example-apps/`,
-    // `benchmark/`, or `benchmarks/` directory.
-    if is_top_level_script_dir_path(path, canon_root) {
-        return true;
-    }
-
-    // The same directories at a nested package's root.
-    if project
-        .nearest_package_json_dir(path)
-        .is_some_and(|dir| is_top_level_script_dir_path(path, &dir))
-    {
+    // CLIs and build tools are run directly, never imported.
+    if is_in_top_level_script_dir(path, project) {
         return true;
     }
 
