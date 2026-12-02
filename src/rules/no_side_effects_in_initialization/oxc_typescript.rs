@@ -193,10 +193,7 @@
 //!   of the published `dist/`, so its top-level build steps are intentional and
 //!   the tree-shaking concern does not apply. An ordinary library module the
 //!   scripts never invoke is still flagged;
-//! - files under a top-level script directory, per `is_top_level_script_dir_path`.
-//!   These are `scripts/`, `bin/`, `tools/`, `examples/` and `example-apps/`.
-//!   `benchmark/` and `benchmarks/` are two more.
-//!   Top-level means at the project root or a package root.
+//! - files under a top-level script directory, per `is_in_top_level_script_dir`.
 //!   Node or a build runner runs such files directly.
 //!   Nothing imports them, so their top-level execution is their purpose.
 //!   A nested `src/scripts/` library module is still flagged.
@@ -313,7 +310,7 @@ use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{CheckCtx, OxcCheck};
 use crate::rules::path_utils::{
     is_audio_worklet_module, is_browser_asset_dir_path, is_config_file, is_framework_entry_point,
-    is_top_level_script_dir_path, is_type_compilation_test_path,
+    is_in_top_level_script_dir, is_type_compilation_test_path,
 };
 use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, Declaration, ExportDefaultDeclarationKind,
@@ -2657,16 +2654,7 @@ impl OxcCheck for Check {
             || is_tanstack_start_entry(ctx.path, ctx.project)
             || is_application_root_entry(ctx.path, ctx.project, program)
             || ctx.project.is_script_entry_file(ctx.path)
-            || ctx
-                .project
-                .project_root
-                .as_deref()
-                .is_some_and(|root| is_top_level_script_dir_path(ctx.path, root))
-            // The same directories at a nested package's root.
-            || ctx
-                .project
-                .nearest_package_json_dir(ctx.path)
-                .is_some_and(|dir| is_top_level_script_dir_path(ctx.path, &dir))
+            || is_in_top_level_script_dir(ctx.path, ctx.project)
             || is_config_file(ctx.path)
             || is_browser_asset_dir_path(ctx.path)
         {

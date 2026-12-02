@@ -522,8 +522,8 @@ pub fn is_benchmark_path(path: &Path) -> bool {
 
 /// Top-level directory names that hold CLI tools, build/automation scripts, and
 /// benchmark harnesses run directly (by Node, a build runner, or a shell),
-/// never `import`-ed as library modules. Matched only at the project root, so a
-/// nested `src/scripts/` library helper does not qualify.
+/// never `import`-ed as library modules.
+/// `is_in_top_level_script_dir` matches them at a project or package root.
 const TOP_LEVEL_SCRIPT_DIRS: &[&str] = &[
     "scripts",
     "bin",
@@ -550,6 +550,20 @@ pub fn is_top_level_script_dir_path(path: &Path, project_root: &Path) -> bool {
         .next()
         .and_then(|c| c.as_os_str().to_str())
         .is_some_and(|first| TOP_LEVEL_SCRIPT_DIRS.contains(&first))
+}
+
+/// True when `path` is under a top-level script directory.
+/// `TOP_LEVEL_SCRIPT_DIRS` lists them.
+/// They count at the project or nearest package root.
+/// A nested `src/scripts/` stays outside.
+pub fn is_in_top_level_script_dir(path: &Path, project: &ProjectCtx) -> bool {
+    project
+        .project_root
+        .as_deref()
+        .is_some_and(|root| is_top_level_script_dir_path(path, root))
+        || project
+            .nearest_package_json_dir(path)
+            .is_some_and(|dir| is_top_level_script_dir_path(path, &dir))
 }
 
 /// True when `path` lives under a top-level `resources/` directory of the

@@ -612,31 +612,13 @@ impl PostFilter for NoConsoleFilter {
     ) -> bool {
         if is_cli_tool_package(&diag.path, project)
             || project.is_script_tooling_module(&diag.path)
-            || is_in_top_level_script_dir(&diag.path, project)
+            // A script's output can only go to the terminal.
+            || crate::rules::path_utils::is_in_top_level_script_dir(&diag.path, project)
         {
             return false;
         }
         self.keep(diag, source)
     }
-}
-
-/// True when `path` sits in a top-level CLI/automation/benchmark directory of
-/// the project (`<root>/scripts/`, `<root>/bin/`, `<root>/benchmarks/`, …).
-/// Those files are run directly by a shell or a build runner, so the terminal is
-/// the only place their output can go. Anchored at the project root, so a nested
-/// `src/scripts/util.ts` library helper stays subject to the rule.
-fn is_in_top_level_script_dir(
-    path: &std::path::Path,
-    project: &crate::project::ProjectCtx,
-) -> bool {
-    project
-        .project_root
-        .as_deref()
-        .is_some_and(|root| crate::rules::path_utils::is_top_level_script_dir_path(path, root))
-        // The same directories at a nested package's root.
-        || project
-            .nearest_package_json_dir(path)
-            .is_some_and(|dir| crate::rules::path_utils::is_top_level_script_dir_path(path, &dir))
 }
 
 /// Re-parse `src` and report whether the `console.<member>` expression covering
