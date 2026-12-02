@@ -369,6 +369,11 @@ fn is_entry_point(
         return true;
     }
 
+    // A `package.json` script runs this file directly.
+    if project.is_script_entry_file(path) {
+        return true;
+    }
+
     let Some(canon_root) = canon_root else {
         return false;
     };
@@ -377,6 +382,14 @@ fn is_entry_point(
     // a top-level `scripts/`, `bin/`, `tools/`, `examples/`, `example-apps/`,
     // `benchmark/`, or `benchmarks/` directory.
     if is_top_level_script_dir_path(path, canon_root) {
+        return true;
+    }
+
+    // The same directories at a nested package's root.
+    if project
+        .nearest_package_json_dir(path)
+        .is_some_and(|dir| is_top_level_script_dir_path(path, &dir))
+    {
         return true;
     }
 
@@ -1111,6 +1124,49 @@ mod tests {
         ];
         let (_dir, diags) = run_on_project(&files);
         assert!(diags.is_empty(), "scripts/ files are entry points: {diags:?}");
+    }
+
+    // A nested package runs its own `package.json` scripts.
+    #[test]
+    fn nested_package_script_entry_is_not_flagged() {
+        let files: Vec<(&str, &str)> = vec![
+            ("package.json", r#"{"name":"app"}"#),
+            ("src/main.ts", "export const x = 1;\n"),
+            (
+                "kit/package.json",
+                r#"{"name":"kit","private":true,"scripts":{"bundle":"node bundle.mjs"}}"#,
+            ),
+            ("kit/bundle.mjs", "console.log('bundle');\n"),
+            ("kit/stale.mjs", "export const stale = 1;\n"),
+        ];
+        let (_dir, diags) = run_on_project(&files);
+        let flagged: Vec<&str> = diags.iter().filter_map(|d| d.path.to_str()).collect();
+        assert!(
+            flagged.len() == 1 && flagged[0].ends_with("kit/stale.mjs"),
+            "only the file no script runs is dead: {diags:?}"
+        );
+    }
+
+    // A nested package's `scripts/` is a CLI directory too.
+    #[test]
+    fn nested_package_scripts_dir_is_an_entry_dir() {
+        let files: Vec<(&str, &str)> = vec![
+            ("package.json", r#"{"name":"app"}"#),
+            ("src/main.ts", "export const x = 1;\n"),
+            ("kit/package.json", r#"{"name":"kit","private":true}"#),
+            ("kit/scripts/release.mjs", "console.log('release');\n"),
+            ("kit/src/scripts/helper.mjs", "export const helper = 1;\n"),
+            ("loose/scripts/orphan.mjs", "export const orphan = 1;\n"),
+        ];
+        let (_dir, diags) = run_on_project(&files);
+        let mut flagged: Vec<&str> = diags.iter().filter_map(|d| d.path.to_str()).collect();
+        flagged.sort_unstable();
+        assert!(
+            flagged.len() == 2
+                && flagged[0].ends_with("kit/src/scripts/helper.mjs")
+                && flagged[1].ends_with("loose/scripts/orphan.mjs"),
+            "only a package root's `scripts/` is an entry dir: {diags:?}"
+        );
     }
 
     // Regression for #496: unused-file diagnostics must carry absolute paths
