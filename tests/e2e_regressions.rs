@@ -1137,6 +1137,47 @@ fn staged_clippy_findings_point_at_the_repository() {
     assert!(root.join("target/comply-snapshot").is_dir(), "{stderr}");
 }
 
+#[test]
+fn an_older_commit_on_a_reused_cargo_target_gives_its_own_findings() {
+    let clean = "pub fn one() -> u8 {\n    1\n}\n";
+    let flagged = format!("{clean}\n#[cfg(test)]\nmod tests {{\n{LEN_ZERO_IN_TEST}}}\n");
+    let dir = rust_crate(&[("src/lib.rs", &flagged)]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    // Its files get the commit date, older than any build.
+    let old = std::process::Command::new("git")
+        .args(["commit", "-qm", "old"])
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(old.success());
+    fs::write(root.join("src/lib.rs"), clean).unwrap();
+    git(root, &["commit", "-qam", "new"]);
+    // The disk differs from both commits, so each run snapshots.
+    fs::write(root.join("src/lib.rs"), "pub fn two() -> u8 {\n    2\n}\n").unwrap();
+
+    let snapshots_dir = TempDir::new().unwrap();
+    let judge = |commit: &str| {
+        let out = common::comply()
+            .current_dir(root)
+            .env("TMPDIR", snapshots_dir.path())
+            .env_remove("CARGO_TARGET_DIR")
+            .args(["--commit", commit])
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        format!("{}{}", text(&out.stdout), text(&out.stderr))
+    };
+    let new = judge("HEAD");
+    assert!(!new.contains("clippy::len_zero"), "{new}");
+    let old = judge("HEAD~1");
+    assert!(old.contains("clippy::len_zero"), "{old}");
+}
+
 /// Write `content` to `path`, or remove it when `None`.
 fn put(path: &std::path::Path, content: Option<&str>) {
     match content {
