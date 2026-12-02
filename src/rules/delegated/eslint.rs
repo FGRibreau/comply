@@ -633,6 +633,10 @@ fn is_in_top_level_script_dir(
         .project_root
         .as_deref()
         .is_some_and(|root| crate::rules::path_utils::is_top_level_script_dir_path(path, root))
+        // The same directories at a nested package's root.
+        || project
+            .nearest_package_json_dir(path)
+            .is_some_and(|dir| crate::rules::path_utils::is_top_level_script_dir_path(path, &dir))
 }
 
 /// Re-parse `src` and report whether the `console.<member>` expression covering
@@ -1575,6 +1579,27 @@ mod tests {
             ],
             "src/scripts/util.js",
         ));
+    }
+
+    const KIT_FILES: [(&str, &str); 2] = [
+        ("package.json", r#"{"name":"app"}"#),
+        ("kit/package.json", r#"{"name":"kit","private":true}"#),
+    ];
+
+    #[test]
+    fn drops_console_in_a_nested_package_scripts_dir() {
+        let rel = "kit/scripts/release.js";
+        let files = [KIT_FILES[0], KIT_FILES[1], (rel, BENCH_SRC)];
+        assert!(!keep_in_loaded_project(&files, rel));
+    }
+
+    #[test]
+    fn keeps_console_outside_a_nested_package_scripts_dir() {
+        // `loose/` has no manifest: its `scripts/` is not top-level.
+        for rel in ["kit/src/scripts/helper.js", "loose/scripts/orphan.js"] {
+            let files = [KIT_FILES[0], KIT_FILES[1], (rel, BENCH_SRC)];
+            assert!(keep_in_loaded_project(&files, rel), "{rel} must be flagged");
+        }
     }
 
     #[test]
