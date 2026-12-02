@@ -1,5 +1,5 @@
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::oxc_helpers::byte_offset_to_line_col;
+use crate::oxc_helpers::{byte_offset_to_line_col, is_non_string_replace};
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
 use oxc_ast::ast::Expression;
 use std::sync::Arc;
@@ -48,7 +48,7 @@ impl OxcCheck for Check {
             return;
         };
         let method = member.property.name.as_str();
-        if !STRING_METHODS.contains(&method) {
+        if !STRING_METHODS.contains(&method) || is_non_string_replace(method, call) {
             return;
         }
         let (line, column) = byte_offset_to_line_col(ctx.source, expr_stmt.span.start as usize);
