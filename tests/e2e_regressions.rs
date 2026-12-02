@@ -1178,6 +1178,74 @@ fn an_older_commit_on_a_reused_cargo_target_gives_its_own_findings() {
     assert!(old.contains("clippy::len_zero"), "{old}");
 }
 
+/// Links the global typescript-go package into `root/node_modules`.
+#[cfg(unix)]
+fn link_global_typescript_go(root: &std::path::Path) {
+    let out = std::process::Command::new("npm")
+        .args(["root", "-g"])
+        .output()
+        .expect("npm must be on PATH");
+    let global = String::from_utf8(out.stdout).unwrap();
+    let package = std::path::Path::new(global.trim()).join("@typescript/native-preview");
+    assert!(package.is_dir(), "npm install -g @typescript/native-preview");
+    fs::create_dir_all(root.join("node_modules/@typescript")).unwrap();
+    std::os::unix::fs::symlink(package, root.join("node_modules/@typescript/native-preview"))
+        .unwrap();
+}
+
+/// `place [rule]` of each finding line, sorted.
+fn finding_keys(stdout: &str) -> Vec<String> {
+    let mut keys: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| {
+            let (place, rest) = line.split_once(": error [")?;
+            let (rule, _) = rest.split_once(']')?;
+            Some(format!("{place} [{rule}]"))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_oxlint_and_type_aware_findings_match_the_disk_run() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    fs::write(root.join(".gitignore"), "node_modules\n").unwrap();
+    fs::write(root.join("tsconfig.json"), "{\"compilerOptions\":{\"strict\":true}}\n").unwrap();
+    // Run from a subdirectory: paths are relative to it.
+    let src = root.join("src");
+    fs::create_dir(&src).unwrap();
+    let clean = "export const one = 1;\n";
+    fs::write(src.join("a.ts"), clean).unwrap();
+    link_global_typescript_go(root);
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    let flagged = "export async function load(): Promise<number> {\n  return 1;\n}\n\n\
+        export function check(value: any): boolean {\n  debugger;\n  if (load()) {\n    \
+        return \"id\" in value;\n  }\n  return typeof value === \"string\";\n}\n";
+    fs::write(src.join("a.ts"), flagged).unwrap();
+    git(root, &["add", "-A"]);
+
+    let snapshots_dir = TempDir::new().unwrap();
+    let (_, on_disk, _) = run_in(&src, &["--staged"], snapshots_dir.path());
+    let expected = finding_keys(&on_disk);
+    // oxlint, then comply's own type-aware pass.
+    for rule in ["a.ts:6:3 [no-debugger]", "[ts-no-in-operator]"] {
+        assert!(expected.iter().any(|key| key.ends_with(rule)), "{rule}: {on_disk}");
+    }
+    fs::write(src.join("a.ts"), clean).unwrap();
+    let (_, stdout, stderr) = run_in(&src, &["--staged", "--timings"], snapshots_dir.path());
+    assert!(snapshot_timing(&stderr).ends_with("ms"), "{stderr}");
+    assert_eq!(finding_keys(&stdout), expected, "{stdout}");
+    assert!(!stdout.contains("comply-snapshot"), "{stdout}");
+}
+
 /// Write `content` to `path`, or remove it when `None`.
 fn put(path: &std::path::Path, content: Option<&str>) {
     match content {
