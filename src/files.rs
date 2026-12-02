@@ -646,7 +646,7 @@ fn refuse_divergent_configs(
 }
 
 /// Refuses the judged `files` another comply.toml than `applied` governs.
-/// A run applies one comply.toml, found from its first file.
+/// A git run applies its first file's `comply.toml`.
 /// Only a git scope refuses: a path scan is exempt.
 pub fn refuse_foreign_configs(
     mode: &ScanMode,

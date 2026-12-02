@@ -1,14 +1,13 @@
 //! Project configuration loaded from `comply.toml`.
 //!
 //! Lookup order at startup:
-//!   1. Walk up from the current working directory looking for the
-//!      nearest `comply.toml`.
+//!   1. Walk up from a linted file to the nearest `comply.toml`.
 //!   2. If found, parse it and merge the user's overrides on top of
 //!      the hardcoded defaults from `defaults::build_default_config`.
 //!   3. If not found, use defaults verbatim.
 //!
 //! Public API for the rest of the codebase:
-//!   - `Config::load_from_cwd()` — entry point used by `main`
+//!   - `Config::load_from(dir)` — entry point used by `main`
 //!   - `Config::default()` — defaults only, used by tests
 //!   - `Config::is_rule_enabled(rule_id, file_path)` — combine global
 //!     `disabled = true` with per-glob `disable = [...]` overrides
