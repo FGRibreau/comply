@@ -2393,6 +2393,41 @@ fn a_config_above_the_current_directory_does_not_apply_outside_git() {
     assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
 }
 
+/// A crate whose dependency skips the workspace's table.
+const STRAY_MEMBER: &str = "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n";
+
+/// What comply reports for `scanned`, run from `cwd`.
+fn report_from(cwd: &std::path::Path, scanned: &std::path::Path) -> String {
+    let output = common::comply()
+        .current_dir(cwd)
+        .arg(scanned)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    format!("{stdout}{stderr}")
+}
+
+// Outside git, the workspace search stops at the scanned path.
+// Where comply runs from changes nothing.
+#[test]
+fn outside_git_the_workspace_search_stops_at_the_scanned_path() {
+    let outer = TempDir::new().unwrap();
+    let root = "[workspace]\nmembers = []\n";
+    fs::write(outer.path().join("Cargo.toml"), root).unwrap();
+    let member = outer.path().join("archive/member");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(member.join("Cargo.toml"), STRAY_MEMBER).unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let rule = "[rust-workspace-deps-centralized]";
+    // The workspace above the scanned archive is a stranger's.
+    let report = report_from(elsewhere.path(), &outer.path().join("archive"));
+    assert!(!report.contains(rule), "{report}");
+    // Scanning the whole tree sees it, even from below.
+    let report = report_from(&member, outer.path());
+    assert!(report.contains(rule), "{report}");
+}
+
 // The walk skips these directories.
 // A file staged there is still linted.
 #[test]

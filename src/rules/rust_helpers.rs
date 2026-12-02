@@ -11316,7 +11316,7 @@ pub fn is_workspace_manifest(source: &str) -> bool {
 
 /// Whether a `Cargo.toml` above `manifest` declares a workspace.
 /// Cargo searches past the repository root; comply stops there.
-/// A manifest outside the repository is not the repo's.
+/// Outside any repository, it stops at the scanned directory.
 pub fn has_workspace_above(manifest: &Path) -> bool {
     let Ok(manifest) = std::path::absolute(manifest) else {
         return false;
@@ -11324,7 +11324,7 @@ pub fn has_workspace_above(manifest: &Path) -> bool {
     let Some(dir) = manifest.parent() else {
         return false;
     };
-    crate::files::ancestors_in_repo(dir).skip(1).any(|dir| {
+    crate::files::ancestors_in_scan(dir).skip(1).any(|dir| {
         let Ok(file) = std::fs::File::open(dir.join("Cargo.toml")) else {
             return false;
         };

@@ -223,17 +223,58 @@ pub fn is_javascript_source(path: &Path) -> bool {
     JS_EXTENSIONS.contains(&ext) || ext == "jsx"
 }
 
+/// The directory the run's path scan judges.
+/// The first scan of the run sets it.
+static SCAN_ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
 /// `start` and its ancestors, up to its repository's root.
 /// A config above that root is not the repo's.
 /// Outside any repository, up to the current directory.
 pub(crate) fn ancestors_in_repo(start: &Path) -> impl Iterator<Item = &Path> {
+    ancestors_up_to(start, current_dir_among)
+}
+
+/// `start` and its ancestors, up to its repository's root.
+/// Outside any repository, up to the scanned directory.
+/// A start outside it stops at the current directory.
+pub(crate) fn ancestors_in_scan(start: &Path) -> impl Iterator<Item = &Path> {
+    ancestors_up_to(start, |ancestors| {
+        scan_root_among(ancestors).or_else(|| current_dir_among(ancestors))
+    })
+}
+
+/// `start` and its ancestors, up to the first holding `.git`.
+/// Outside any repository, `bound` picks the last one kept.
+fn ancestors_up_to(
+    start: &Path,
+    bound: impl Fn(&[&Path]) -> Option<usize>,
+) -> impl Iterator<Item = &Path> {
     let ancestors: Vec<&Path> = start.ancestors().collect();
     let root = ancestors
         .iter()
         .position(|dir| dir.join(".git").exists())
-        .or_else(|| current_dir_among(&ancestors));
+        .or_else(|| bound(&ancestors));
     let kept = root.map_or(ancestors.len(), |at| at.saturating_add(1));
     ancestors.into_iter().take(kept)
+}
+
+/// Where `ancestors` reach the scanned directory, if they do.
+fn scan_root_among(ancestors: &[&Path]) -> Option<usize> {
+    let root = SCAN_ROOT.get()?.as_deref()?;
+    ancestors
+        .iter()
+        .position(|dir| dir.canonicalize().is_ok_and(|dir| dir == root))
+}
+
+/// The directory a path scan of `path` judges.
+fn scanned_dir(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let dir = if path.is_dir() {
+        path.as_path()
+    } else {
+        path.parent()?
+    };
+    dir.canonicalize().ok()
 }
 
 /// Where `ancestors` reach the current directory, if they do.
@@ -287,7 +328,10 @@ fn commit_of(rev: &str) -> Result<String> {
 #[must_use = "discovered files must be linted or the scan was wasted"]
 pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)> {
     let files = match mode {
-        ScanMode::All(path) => return Ok((walk(path, None)?, None)),
+        ScanMode::All(path) => {
+            SCAN_ROOT.get_or_init(|| scanned_dir(path));
+            return Ok((walk(path, None)?, None));
+        }
         ScanMode::WorkingTree => git_diff_files(&[])?,
         ScanMode::Staged => git_diff_files(&["--cached"])?,
         // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
