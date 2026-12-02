@@ -2372,6 +2372,27 @@ fn a_config_above_the_repository_does_not_apply() {
     assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
 }
 
+// Outside any repository, the walk stops at the current directory.
+// A comply.toml in a shared parent is a stranger's.
+#[test]
+fn a_config_above_the_current_directory_does_not_apply_outside_git() {
+    let outer = TempDir::new().unwrap();
+    let muted = "[rules.sql-no-select-star]\ndisabled = true\n";
+    fs::write(outer.path().join("comply.toml"), muted).unwrap();
+    let root = outer.path().join("archive");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("q.sql"), SELECT_STAR).unwrap();
+    let output = common::comply()
+        .current_dir(&root)
+        .arg(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
+}
+
 // The walk skips these directories.
 // A file staged there is still linted.
 #[test]
@@ -3923,6 +3944,7 @@ fn member_clippy_toml_is_an_error_naming_it() {
 }
 
 // Plain clippy seeks its file up to the filesystem root.
+// comply follows it up to the repository root.
 #[test]
 fn clippy_toml_above_the_workspace_root_reaches_clippy() {
     let dir = rust_crate(&[
@@ -3933,6 +3955,7 @@ fn clippy_toml_above_the_workspace_root_reaches_clippy() {
         ),
         ("app/src/lib.rs", ENV_VAR_AND_THREE_ARGS),
     ]);
+    git(dir.path(), &["init", "-q"]);
 
     common::comply()
         .current_dir(dir.path().join("app"))

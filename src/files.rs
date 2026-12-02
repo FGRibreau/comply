@@ -224,14 +224,24 @@ pub fn is_javascript_source(path: &Path) -> bool {
 
 /// `start` and its ancestors, up to its repository's root.
 /// A config above that root is not the repo's.
-/// Outside any repository, every ancestor.
+/// Outside any repository, up to the current directory.
 pub(crate) fn ancestors_in_repo(start: &Path) -> impl Iterator<Item = &Path> {
-    let mut is_past_root = false;
-    start.ancestors().take_while(move |dir| {
-        let is_inside = !is_past_root;
-        is_past_root = dir.join(".git").exists();
-        is_inside
-    })
+    let ancestors: Vec<&Path> = start.ancestors().collect();
+    let root = ancestors
+        .iter()
+        .position(|dir| dir.join(".git").exists())
+        .or_else(|| current_dir_among(&ancestors));
+    let kept = root.map_or(ancestors.len(), |at| at.saturating_add(1));
+    ancestors.into_iter().take(kept)
+}
+
+/// Where `ancestors` reach the current directory, if they do.
+/// A start elsewhere keeps every ancestor.
+fn current_dir_among(ancestors: &[&Path]) -> Option<usize> {
+    let cwd = std::env::current_dir().ok()?;
+    ancestors
+        .iter()
+        .position(|dir| dir.canonicalize().is_ok_and(|dir| dir == cwd))
 }
 
 /// `mode` with each revision it names resolved to its commit.
