@@ -854,3 +854,80 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// Links the global typescript-go package into `root/node_modules`.
+#[cfg(unix)]
+fn link_global_typescript_go(root: &std::path::Path) {
+    let out = std::process::Command::new("npm")
+        .args(["root", "-g"])
+        .output()
+        .expect("npm must be on PATH");
+    let global = String::from_utf8(out.stdout).unwrap();
+    let package = std::path::Path::new(global.trim()).join("@typescript/native-preview");
+    assert!(
+        package.is_dir(),
+        "npm install -g @typescript/native-preview"
+    );
+    fs::create_dir_all(root.join("node_modules/@typescript")).unwrap();
+    std::os::unix::fs::symlink(
+        package,
+        root.join("node_modules/@typescript/native-preview"),
+    )
+    .unwrap();
+}
+
+/// Git modes keep tsgolint findings in any directory.
+/// oxlint prints their path relative to its working directory.
+#[cfg(unix)]
+#[test]
+fn git_modes_keep_tsgolint_findings_from_any_directory() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+    fs::write(root.join(".gitignore"), "node_modules\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"strict\":true}}\n",
+    )
+    .unwrap();
+    let src = root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.ts"), "export const one = 1;\n").unwrap();
+    link_global_typescript_go(root);
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    let flagged = "export async function load(): Promise<number> {\n  return 1;\n}\n\n\
+        export function check(value: any): boolean {\n  if (load()) {\n    \
+        return \"id\" in value;\n  }\n  return false;\n}\n";
+    fs::write(src.join("a.ts"), flagged).unwrap();
+    git(root, &["add", "-A"]);
+
+    let findings = |cwd: &std::path::Path, args: &[&str]| {
+        let out = common::comply()
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))
+    };
+    // The full scan, then the partial scans.
+    let mut runs = vec![
+        ("full scan", findings(root, &[])),
+        ("--staged at the root", findings(root, &["--staged"])),
+        ("--staged in src/", findings(&src, &["--staged"])),
+    ];
+    git(root, &["reset", "-q"]);
+    runs.push(("--working-tree", findings(root, &["--working-tree"])));
+    for (run, output) in runs {
+        // tsgolint, then comply's own type-aware pass.
+        for rule in ["no-misused-promises", "ts-no-in-operator"] {
+            let finding = output.lines().find(|line| line.contains(rule));
+            let finding = finding.unwrap_or_else(|| panic!("{run}: no {rule} in {output}"));
+            assert!(finding.contains("a.ts:"), "{run}: {finding}");
+        }
+    }
+}

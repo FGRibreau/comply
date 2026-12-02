@@ -109,12 +109,9 @@ pub fn lint_files(
                 let remap = remap::build_table(&standard_tsgolint);
                 let output = invoke_oxlint(&program_ts, Some(oxlint_config.path()), true)?;
                 let all_diags = parse_json_bytes(&output.stdout, &output.stderr, &remap)?;
-                let changed = changed_path_set(&type_aware_ts);
-                all.extend(
-                    all_diags
-                        .into_iter()
-                        .filter(|d| changed.contains(d.path.as_ref())),
-                );
+                let cwd =
+                    std::env::current_dir().context("failed to resolve the working directory")?;
+                all.extend(on_changed_files(all_diags, &type_aware_ts, &cwd));
             }
         } else {
             all.extend(lint_files_with_bindings(
@@ -149,12 +146,9 @@ pub fn lint_files(
                 let remap = remap::build_table(&module_aware_tsgolint);
                 let output = invoke_oxlint(&program_esm, Some(oxlint_config.path()), true)?;
                 let all_diags = parse_json_bytes(&output.stdout, &output.stderr, &remap)?;
-                let changed = changed_path_set(&type_aware_esm);
-                all.extend(
-                    all_diags
-                        .into_iter()
-                        .filter(|d| changed.contains(d.path.as_ref())),
-                );
+                let cwd =
+                    std::env::current_dir().context("failed to resolve the working directory")?;
+                all.extend(on_changed_files(all_diags, &type_aware_esm, &cwd));
             }
         } else {
             all.extend(lint_files_with_bindings(
@@ -251,6 +245,23 @@ fn keep_jest_no_export(diag: &Diagnostic, project: &ProjectCtx) -> bool {
             .any(|usage| usage.importer != canon && is_jest_test_file(&usage.importer))
     });
     !imported_by_another_test_file
+}
+
+/// The diagnostics on `changed` files.
+/// oxlint prints a path relative to `cwd`, its working directory.
+fn on_changed_files(
+    diags: Vec<Diagnostic>,
+    changed: &[&SourceFile],
+    cwd: &Path,
+) -> Vec<Diagnostic> {
+    let changed = changed_path_set(changed);
+    diags
+        .into_iter()
+        .filter(|diag| {
+            let path = cwd.join(&*diag.path);
+            changed.contains(&std::fs::canonicalize(&path).unwrap_or(path))
+        })
+        .collect()
 }
 
 fn changed_path_set(files: &[&SourceFile]) -> FxHashSet<PathBuf> {
@@ -639,31 +650,49 @@ mod tests {
             !set.contains(&std::fs::canonicalize(&unchanged_path).unwrap()),
             "unchanged file must not be in set"
         );
+    }
 
-        // Diagnostics from B.tsx survive; diagnostics from A.ts are dropped.
-        // oxlint canonicalizes paths, so diagnostics carry canonical paths.
-        let make_diag = |path: &std::path::Path| {
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            crate::diagnostic::Diagnostic {
-                path: std::sync::Arc::from(canon.as_path()),
-                line: 1,
-                column: 1,
-                rule_id: std::borrow::Cow::Borrowed("no-unsafe-assignment"),
-                message: "unsafe".into(),
-                severity: crate::diagnostic::Severity::Error,
-                span: None,
-            }
+    #[test]
+    fn diagnostics_on_changed_files_survive_in_every_path_form() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let changed_path = root.join("B.tsx");
+        let unchanged_path = root.join("A.ts");
+        std::fs::write(&changed_path, "").unwrap();
+        std::fs::write(&unchanged_path, "").unwrap();
+        let changed_sf = SourceFile {
+            path: changed_path.clone(),
+            language: crate::files::Language::Tsx,
         };
-        let diags = vec![make_diag(&changed_path), make_diag(&unchanged_path)];
-        let filtered: Vec<_> = diags
-            .into_iter()
-            .filter(|d| set.contains(d.path.as_ref()))
-            .collect();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(
-            filtered[0].path.as_ref(),
-            std::fs::canonicalize(&changed_path).unwrap().as_path()
-        );
+        let make_diag = |path: &str| crate::diagnostic::Diagnostic {
+            path: std::sync::Arc::from(Path::new(path)),
+            line: 1,
+            column: 1,
+            rule_id: std::borrow::Cow::Borrowed("no-unsafe-assignment"),
+            message: "unsafe".into(),
+            severity: crate::diagnostic::Severity::Error,
+            span: None,
+        };
+        let (changed, unchanged) = (changed_path.display(), unchanged_path.display());
+        // oxlint 1.90 prints the path relative to its working directory.
+        let forms = [
+            (root.clone(), "B.tsx".to_owned(), "A.ts".to_owned()),
+            (
+                root.join("sub"),
+                "../B.tsx".to_owned(),
+                "../A.ts".to_owned(),
+            ),
+            (root.clone(), changed.to_string(), unchanged.to_string()),
+        ];
+        for (cwd, changed, unchanged) in forms {
+            let diags = vec![make_diag(&changed), make_diag(&unchanged)];
+            let kept: Vec<PathBuf> = on_changed_files(diags, &[&changed_sf], &cwd)
+                .iter()
+                .map(|diag| diag.path.to_path_buf())
+                .collect();
+            assert_eq!(kept, [PathBuf::from(&changed)], "from {}", cwd.display());
+        }
     }
 
     #[test]
