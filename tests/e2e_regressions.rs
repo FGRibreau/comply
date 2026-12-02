@@ -1094,7 +1094,7 @@ fn staged_fix_is_refused_when_the_disk_differs() {
     let snapshots_dir = TempDir::new().unwrap();
     let (code, _, stderr) = run_in(dir.path(), &["--staged", "--fix"], snapshots_dir.path());
     assert_eq!(code, Some(2), "{stderr}");
-    assert!(stderr.contains("--fix rewrites files on disk"), "{stderr}");
+    assert!(stderr.contains("stage your changes, or drop --fix"), "{stderr}");
     assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("a.ts")).unwrap(),

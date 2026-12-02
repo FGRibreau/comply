@@ -42,10 +42,13 @@ struct Active {
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
     #[error(
-        "--fix rewrites files on disk, but the {what} judged differs from the disk.\n\
-         Make the disk match the {what}, then run --fix again"
+        "--fix rewrites files on disk, but the disk differs from the {what} judged: \
+         {remedy}, or drop --fix"
     )]
-    FixNeedsDisk { what: &'static str },
+    FixNeedsDisk {
+        what: &'static str,
+        remedy: &'static str,
+    },
 
     #[error(
         "the {what} holds {bytes} bytes of tracked files, over the {}-byte snapshot limit.\n\
@@ -172,7 +175,14 @@ pub fn off_disk(mode: &ScanMode) -> Result<Option<Target>> {
 impl Target {
     /// `--fix` edits the disk, which does not hold this content.
     pub fn fix_refused(&self) -> SnapshotError {
-        SnapshotError::FixNeedsDisk { what: self.name() }
+        let remedy = match self {
+            Self::Index => "stage your changes",
+            Self::Commit(_) => "make the disk and the index match the commit",
+        };
+        SnapshotError::FixNeedsDisk {
+            what: self.name(),
+            remedy,
+        }
     }
 }
 
