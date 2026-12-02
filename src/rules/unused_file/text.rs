@@ -6,6 +6,7 @@
 use rustc_hash::FxHashSet;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::Language;
+use crate::project::import_index::vite_public_dir;
 use crate::project::{ImportIndex, ProjectCtx};
 use crate::rules::backend::{CheckCtx, TextCheck};
 use crate::rules::path_utils::{
@@ -123,6 +124,7 @@ fn detect_entry_points<'a>(
 ) -> Vec<&'a Path> {
     let gecko_loaded_module_names = gecko_dynamic_loaded_module_names(index);
     let shell_launched_module_names = shell_launched_module_names(canon_root);
+    let vite_public_dirs = vite_public_dirs(index);
     index
         .indexed_paths()
         .filter(|p| {
@@ -132,6 +134,7 @@ fn detect_entry_points<'a>(
                 || has_js_runtime_shebang(p)
                 || is_typeorm_glob_loaded_file(p)
                 || is_gecko_dynamic_loaded_file(p, &gecko_loaded_module_names)
+                || vite_public_dirs.iter().any(|dir| p.starts_with(dir))
                 || project.entrypoints_contains(p)
                 // The allocation-free fast path for a target that names an
                 // existing file outright; `is_declared_entry_source` reaches the
@@ -334,6 +337,20 @@ fn is_named_in(path: &Path, names: &FxHashSet<String>) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| names.contains(name))
+}
+
+/// Directories Vite copies to the build untouched, one per project.
+/// Their files are loaded by URL, never imported.
+fn vite_public_dirs(index: &ImportIndex) -> Vec<std::path::PathBuf> {
+    let config_dirs: FxHashSet<&Path> = index
+        .indexed_paths()
+        .filter(|p| p.file_stem().and_then(|s| s.to_str()) == Some("vite.config"))
+        .filter_map(Path::parent)
+        .collect();
+    config_dirs
+        .into_iter()
+        .filter_map(|dir| std::fs::canonicalize(dir.join(vite_public_dir(dir)?)).ok())
+        .collect()
 }
 
 /// File basenames referenced by a Gecko/Firefox runtime module loader anywhere
@@ -1399,6 +1416,45 @@ mod tests {
                 && flagged[0].ends_with("kit/src/scripts/helper.mjs")
                 && flagged[1].ends_with("loose/scripts/orphan.mjs"),
             "only a package root's `scripts/` is an entry dir: {diags:?}"
+        );
+    }
+
+    // Vite serves its public dir as-is.
+    #[test]
+    fn vite_public_dir_files_are_not_flagged() {
+        let files: Vec<(&str, &str)> = vec![
+            ("vite.config.ts", "export default {};\n"),
+            ("src/main.ts", "export const x = 1;\n"),
+            ("public/embed.js", "window.embed = 1;\n"),
+            ("src/stale.ts", "export const stale = 1;\n"),
+        ];
+        let (_dir, diags) = run_on_project(&files);
+        let flagged: Vec<&str> = diags.iter().filter_map(|d| d.path.to_str()).collect();
+        assert!(
+            flagged.len() == 1 && flagged[0].ends_with("src/stale.ts"),
+            "only the unimported source is dead: {diags:?}"
+        );
+    }
+
+    // `publicDir` moves the served dir.
+    // A dir without `vite.config.*` serves none.
+    #[test]
+    fn only_the_configured_vite_public_dir_is_served() {
+        let files: Vec<(&str, &str)> = vec![
+            ("vite.config.ts", "export default { publicDir: 'served' };\n"),
+            ("src/main.ts", "export const x = 1;\n"),
+            ("served/embed.js", "window.a = 1;\n"),
+            ("public/embed.js", "window.b = 1;\n"),
+            ("plain/public/embed.js", "window.c = 1;\n"),
+        ];
+        let (_dir, diags) = run_on_project(&files);
+        let mut flagged: Vec<&str> = diags.iter().filter_map(|d| d.path.to_str()).collect();
+        flagged.sort_unstable();
+        assert!(
+            flagged.len() == 2
+                && flagged[0].ends_with("/plain/public/embed.js")
+                && flagged[1].ends_with("/public/embed.js"),
+            "only the served dir is exempt: {diags:?}"
         );
     }
 
