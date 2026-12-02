@@ -2070,16 +2070,24 @@ fn vitepress_snippet_specifier(line: &str) -> Option<String> {
 ///
 /// Only import edges are produced; an HTML file declares no exports.
 fn extract_html(source: &str, path: &Path) -> Option<(PathBuf, FileExtract)> {
-    let imports: Vec<ImportedSymbol> = html_script_specifiers(source)
+    let public_dir = path.parent().and_then(vite_public_dir);
+    let mut specifiers = Vec::new();
+    for (line, specifier) in (1..).zip(html_script_specifiers(source)) {
+        // Vite serves `<publicDir>/x` at `/x`, next to this document.
+        if let (Some(public_dir), Some(served)) = (&public_dir, specifier.strip_prefix("./")) {
+            specifiers.push((line, format!("./{public_dir}/{served}")));
+        }
+        specifiers.push((line, specifier));
+    }
+    let imports: Vec<ImportedSymbol> = specifiers
         .into_iter()
-        .enumerate()
-        .map(|(idx, specifier)| ImportedSymbol {
+        .map(|(line, specifier)| ImportedSymbol {
             local_name: String::new(),
             imported_name: String::new(),
             kind: ImportKind::Namespace,
             specifier,
             source_path: None,
-            line: idx + 1,
+            line,
             is_type_only: false,
             is_runtime_value: true,
             is_dynamic: false,
@@ -5070,6 +5078,49 @@ fn is_vite_dir(dir: &Path) -> bool {
     .any(|f| dir.join(f).is_file())
 }
 
+/// Directory a Vite project at `dir` serves as-is.
+/// `public` unless `vite.config.*` sets `publicDir`, relative to `dir`.
+/// `None`: no config, `false`, or a runtime value.
+pub(crate) fn vite_public_dir(dir: &Path) -> Option<String> {
+    use oxc_allocator::Allocator;
+    use oxc_ast::AstKind;
+    use oxc_ast::ast::Expression;
+    use oxc_parser::Parser as OxcParser;
+
+    let config = ["ts", "js", "mts", "mjs", "cts", "cjs"]
+        .iter()
+        .map(|ext| dir.join(format!("vite.config.{ext}")))
+        .find(|path| path.is_file())?;
+    let source = std::fs::read_to_string(&config).ok()?;
+    let allocator = Allocator::default();
+    let source_type = crate::oxc_helpers::source_type_for_path(&config);
+    let parse_ret = OxcParser::new(&allocator, &source, source_type).parse();
+    let semantic = oxc_semantic::SemanticBuilder::new()
+        .build(&parse_ret.program)
+        .semantic;
+    let public_dirs: Vec<Option<String>> = semantic
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.kind() {
+            AstKind::ObjectProperty(prop)
+                if prop.key.static_name().is_some_and(|key| key == "publicDir") =>
+            {
+                Some(match &prop.value {
+                    Expression::StringLiteral(lit) => Some(lit.value.to_string()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    // A conditional config may repeat it. All values must agree.
+    match public_dirs.split_first() {
+        None => Some("public".to_string()),
+        Some((first, rest)) if rest.iter().all(|other| other == first) => first.clone(),
+        Some(_) => None,
+    }
+}
+
 /// Parse a `package.json`, or `None` when the file is absent or unparseable.
 fn read_package_json(manifest: &Path) -> Option<crate::project::PackageJson> {
     let raw = std::fs::read_to_string(manifest).ok()?;
@@ -6504,6 +6555,96 @@ mod tests {
             reachable.contains(router),
             "modules imported by the entry must be reachable too"
         );
+    }
+
+    // Vite serves `<publicDir>/x` as-is at `/x`.
+    #[test]
+    fn html_script_src_resolves_into_the_vite_public_dir() {
+        let (_dir, index, paths) = build_index(&[
+            (
+                "index.html",
+                "<script src=\"/settings.js\"></script>\n\
+                 <script type=\"module\" src=\"/src/boot.ts\"></script>\n",
+            ),
+            ("vite.config.ts", "export default {};\n"),
+            ("public/settings.js", "window.settings = {};\n"),
+            ("src/boot.ts", "export const boot = 1;\n"),
+        ]);
+        let reachable = index.reachable_from(&[paths[0].as_path()]);
+        assert!(
+            reachable.contains(&paths[2]),
+            "`/settings.js` is the public file"
+        );
+        assert!(
+            reachable.contains(&paths[3]),
+            "`/src/boot.ts` still resolves"
+        );
+    }
+
+    // `publicDir` moves the served directory; no `vite.config.*`, no public dir.
+    #[test]
+    fn html_script_src_follows_the_configured_vite_public_dir() {
+        let (_dir, index, paths) = build_index(&[
+            ("index.html", "<script src=\"/settings.js\"></script>\n"),
+            (
+                "vite.config.ts",
+                "export default { publicDir: 'served' };\n",
+            ),
+            ("served/settings.js", "window.a = 1;\n"),
+            ("public/settings.js", "window.b = 1;\n"),
+            (
+                "plain/index.html",
+                "<script src=\"/settings.js\"></script>\n",
+            ),
+            ("plain/public/settings.js", "window.c = 1;\n"),
+        ]);
+        let reachable = index.reachable_from(&[paths[0].as_path(), paths[4].as_path()]);
+        assert!(
+            reachable.contains(&paths[2]),
+            "the configured dir is served"
+        );
+        assert!(
+            !reachable.contains(&paths[3]),
+            "`public/` is no longer served"
+        );
+        assert!(!reachable.contains(&paths[5]), "not a Vite project");
+    }
+
+    #[test]
+    fn vite_public_dir_reads_the_literal_public_dir_option() {
+        let cases = [
+            ("vite.config.ts", "export default {};", Some("public")),
+            (
+                "vite.config.mjs",
+                "export default f({ publicDir: 'served' });",
+                Some("served"),
+            ),
+            (
+                "vite.config.ts",
+                "export default { publicDir: false };",
+                None,
+            ),
+            (
+                "vite.config.ts",
+                "export default { publicDir: join(a, 'b') };",
+                None,
+            ),
+            (
+                "vite.config.ts",
+                "export default m ? { publicDir: 'a' } : { publicDir: 'b' };",
+                None,
+            ),
+            ("vitest.config.ts", "export default {};", None),
+        ];
+        for (name, config, expected) in cases {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join(name), config).unwrap();
+            assert_eq!(
+                vite_public_dir(dir.path()).as_deref(),
+                expected,
+                "{name}: {config}"
+            );
+        }
     }
 
     // Regression for #7436: a dynamic `import()` is a deferred, code-split load
