@@ -93,6 +93,12 @@ impl TextCheck for Check {
             .as_deref()
             .map(dts_dependency_refs)
             .unwrap_or_default();
+        let css_refs = ctx
+            .project
+            .project_root
+            .as_deref()
+            .map(css_dependency_refs)
+            .unwrap_or_default();
         for dep in pkg.dependencies.keys() {
             if is_skipped(dep, &extra_tooling) {
                 continue;
@@ -119,6 +125,10 @@ impl TextCheck for Check {
             // ESLint `extends`/`plugins`, …), so the import index never records
             // them. A config string naming the package counts as usage.
             if config_refs.contains(dep) {
+                continue;
+            }
+            // A stylesheet `@import "pkg/400.css"` loads the package.
+            if css_refs.contains(dep) {
                 continue;
             }
             diagnostics.push(Diagnostic {
@@ -160,6 +170,40 @@ fn dts_dependency_refs(root: &std::path::Path) -> FxHashSet<String> {
         refs.extend(crate::project::import_index::declaration_file_dependency_specifiers(&path));
     }
     refs
+}
+
+/// Package names the project's stylesheets load through `@import`.
+fn css_dependency_refs(root: &std::path::Path) -> FxHashSet<String> {
+    let mut refs = FxHashSet::default();
+    for path in crate::files::discover_stylesheets(root) {
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        refs.extend(css_import_targets(&source).filter_map(package_name_of));
+    }
+    refs
+}
+
+/// Target of each `@import`, quoted or in `url()`.
+/// A webpack `~` prefix is dropped.
+fn css_import_targets(source: &str) -> impl Iterator<Item = &str> {
+    source.split("@import").skip(1).filter_map(|rule| {
+        let rule = rule.trim_start();
+        let (rule, in_url) = match rule.strip_prefix("url(") {
+            Some(inner) => (inner.trim_start(), true),
+            None => (rule, false),
+        };
+        let target = if let Some(quoted) = rule.strip_prefix('"') {
+            quoted.split('"').next()
+        } else if let Some(quoted) = rule.strip_prefix('\'') {
+            quoted.split('\'').next()
+        } else if in_url {
+            rule.split(')').next().map(str::trim_end)
+        } else {
+            None
+        }?;
+        Some(target.strip_prefix('~').unwrap_or(target))
+    })
 }
 
 /// Package names referenced by a string literal anywhere in the project's
@@ -746,5 +790,56 @@ mod tests {
             "message should name the genuinely unused dep, got: {}",
             diags[0].message
         );
+    }
+
+    /// A stylesheet `@import` loads its package: that package is used.
+    /// A package no script nor stylesheet loads stays flagged.
+    #[test]
+    fn allows_dep_loaded_only_by_a_stylesheet_import() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"demo","dependencies":{
+                "type-face":"1.0.0","reset-sheet":"1.0.0","@ui/grid-kit":"1.0.0",
+                "local":"1.0.0","cdn":"1.0.0","stale-widget":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.css"),
+            "@import \"type-face/400.css\";\n\
+             @import url('~reset-sheet');\n\
+             @import url(@ui/grid-kit/base.css) layer(base);\n\
+             @import \"./local/theme.css\";\n\
+             @import url(https://cdn/sheet.css);\n",
+        )
+        .unwrap();
+        fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
+
+        let source_files =
+            crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
+        let refs: Vec<&SourceFile> = source_files.iter().collect();
+        let config = Config::default();
+        let project = ProjectCtx::load(&refs, &config);
+        let anchor = project.anchor_path().expect("anchor path");
+        let source = fs::read_to_string(&anchor).unwrap();
+        let file_ctx = FileCtx::build(&anchor, &source, Language::TypeScript, &project);
+        let ctx = CheckCtx {
+            path: &anchor,
+            path_arc: Arc::from(anchor.as_path()),
+            source: &source,
+            config: &config,
+            project: &project,
+            file: &file_ctx,
+            lang: Language::TypeScript,
+        };
+        let mut flagged: Vec<String> = Check
+            .check(&ctx)
+            .iter()
+            .map(|d| d.message.split('`').nth(1).unwrap_or_default().to_string())
+            .collect();
+        flagged.sort();
+
+        assert_eq!(flagged, ["cdn", "local", "stale-widget"]);
     }
 }
