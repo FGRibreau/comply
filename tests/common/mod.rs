@@ -57,5 +57,7 @@ pub fn comply() -> assert_cmd::Command {
         "XDG_CACHE_HOME",
         concat!(env!("CARGO_TARGET_TMPDIR"), "/cache"),
     );
+    // Same-named fixtures in one target dir share artifacts.
+    command.env_remove("CARGO_TARGET_DIR");
     command
 }
