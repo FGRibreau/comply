@@ -3561,21 +3561,36 @@ const SLEEPING_BUILD: &str = "fn main() {\n    \
     std::thread::sleep(std::time::Duration::from_secs(60));\n}\n";
 
 /// Whether process `pid` still runs after `wait`.
+/// A zombie has stopped: it only awaits its reaper.
 #[cfg(unix)]
 fn outlives(pid: &str, wait: std::time::Duration) -> bool {
     let started = std::time::Instant::now();
     while started.elapsed() < wait {
-        let probe = std::process::Command::new("kill")
-            .args(["-0", pid])
+        let probe = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
             .stderr(std::process::Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        if !probe.success() {
+        let state = String::from_utf8_lossy(&probe.stdout);
+        let state = state.trim();
+        if state.is_empty() || state.starts_with('Z') {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     true
+}
+
+// A container without init leaves zombies unreaped.
+// Such a process has stopped all the same.
+#[cfg(unix)]
+#[test]
+fn a_zombie_does_not_outlive() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id().to_string();
+    let is_alive = outlives(&pid, std::time::Duration::from_secs(2));
+    child.wait().unwrap();
+    assert!(!is_alive, "zombie {pid} counted as running");
 }
 
 /// The text of `file`, once something wrote it.
