@@ -224,8 +224,9 @@ pub fn run_rule_in_crate(check: &dyn RunRule, cargo_toml: &str, source: &str) ->
     run_rule(check, source, &src_path)
 }
 
-/// Runs a manifest check on `foo/Cargo.toml` of a scratch directory.
+/// Runs a manifest check on `foo/Cargo.toml` of a scratch repository.
 /// `is_member` writes a workspace root above it.
+/// Its `.git` keeps out any workspace around it.
 #[must_use]
 pub fn run_manifest_check(
     check: &dyn crate::rules::backend::TextCheck,
@@ -233,6 +234,7 @@ pub fn run_manifest_check(
     is_member: bool,
 ) -> Vec<Diagnostic> {
     let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     if is_member {
         let root = "[workspace]\nmembers = [\"foo\"]\n";
         std::fs::write(dir.path().join("Cargo.toml"), root).unwrap();

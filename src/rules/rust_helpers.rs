@@ -11315,12 +11315,16 @@ pub fn is_workspace_manifest(source: &str) -> bool {
 }
 
 /// Whether a `Cargo.toml` above `manifest` declares a workspace.
-/// Cargo searches for the workspace root the same way.
+/// Cargo searches past the repository root; comply stops there.
+/// A manifest outside the repository is not the repo's.
 pub fn has_workspace_above(manifest: &Path) -> bool {
     let Ok(manifest) = std::path::absolute(manifest) else {
         return false;
     };
-    manifest.ancestors().skip(2).any(|dir| {
+    let Some(dir) = manifest.parent() else {
+        return false;
+    };
+    crate::files::ancestors_in_repo(dir).skip(1).any(|dir| {
         let Ok(file) = std::fs::File::open(dir.join("Cargo.toml")) else {
             return false;
         };
@@ -15559,5 +15563,18 @@ mod tests {
                 "cfg_gates_compilation mismatch for `{src}`"
             );
         }
+    }
+
+    // A workspace above the repository root is another project's.
+    #[test]
+    fn a_workspace_above_the_repository_is_not_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("foo")).unwrap();
+        assert!(!has_workspace_above(&repo.join("foo/Cargo.toml")));
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert!(has_workspace_above(&repo.join("foo/Cargo.toml")));
     }
 }
