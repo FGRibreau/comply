@@ -755,45 +755,41 @@ fn lint_with_rules(
         return Ok(false);
     }
 
-    let config_anchor = discovered
-        .first()
-        .and_then(|f| f.path.parent())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let config = Config::load_from(&config_anchor)?;
+    let groups = config_groups(&mode, discovered)?;
+    let is_full_pipeline = filter.iter().any(|id| rule_requires_subprocess(id));
+    let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
+    let mut after_suppressions = Vec::new();
+    let mut unanalyzed = Vec::new();
+    for (config, files) in &groups {
+        let (diagnostics, project) = if is_full_pipeline {
+            let mut timings = Timings::default();
+            let divergence = divergence.as_ref();
+            collect_all_diagnostics(files, divergence, config, &mut timings, type_aware, false)?
+        } else {
+            let all_refs: Vec<&SourceFile> = files.iter().collect();
+            let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, config));
+            let mut diags =
+                engine::lint_files_with_project(&all_refs, config, &project, Some(filter))?;
+            diags.extend(run_cross_file_rules(filter, &all_refs, config));
+            report_unlinted(&project);
+            (diags, project)
+        };
+        unanalyzed.extend(project.unanalyzed_snapshot());
 
-    let (diagnostics, project) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
-        let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
-        let mut timings = Timings::default();
-        collect_all_diagnostics(
-            &discovered,
-            divergence.as_ref(),
-            &config,
-            &mut timings,
-            type_aware,
-            false,
-        )?
-    } else {
-        let all_refs: Vec<&SourceFile> = discovered.iter().collect();
-        let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
-        let mut diags =
-            engine::lint_files_with_project(&all_refs, &config, &project, Some(filter))?;
-        diags.extend(run_cross_file_rules(filter, &all_refs, &config));
-        report_unlinted(&project);
-        (diags, project)
-    };
-    let clean_files = project.clean_files_snapshot();
-    let unanalyzed = project.unanalyzed_snapshot();
+        // The full pipeline emits every rule; keep the requested ones.
+        let requested: Vec<Diagnostic> = diagnostics
+            .into_iter()
+            .filter(|d| filter.iter().any(|id| id.as_str() == d.rule_id.as_ref()))
+            .collect();
 
-    // The full-pipeline branch emits every rule; narrow to what was requested.
-    let requested: Vec<Diagnostic> = diagnostics
-        .into_iter()
-        .filter(|d| filter.iter().any(|id| id.as_str() == d.rule_id.as_ref()))
-        .collect();
-
-    let after_overrides = apply_config_filters(requested, &config);
-    let after_suppressions =
-        ignore_comments::apply_to_all(after_overrides, &discovered, &clean_files);
+        let after_overrides = apply_config_filters(requested, config);
+        let clean_files = project.clean_files_snapshot();
+        after_suppressions.extend(ignore_comments::apply_to_all(
+            after_overrides,
+            files,
+            &clean_files,
+        ));
+    }
     let has_violations = !after_suppressions.is_empty();
 
     if should_emit_json {
@@ -828,18 +824,11 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         return Ok(false);
     }
 
-    // Look for `comply.toml` starting from the first discovered file's
-    // directory rather than from `cwd`. This makes `comply some/path/x.ts`
-    // pick up `some/path/comply.toml` (or a parent's) without requiring
-    // the user to `cd` into the project first.
+    // Each file's `comply.toml` is the nearest one above it.
+    // So `comply some/path/x.ts` reads `some/path/comply.toml`.
+    // No `cd` into the project is needed.
     let t_config = Instant::now();
-    let config_anchor = discovered
-        .first()
-        .and_then(|f| f.path.parent())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let config = Config::load_from(&config_anchor)?;
-    files::refuse_foreign_configs(&mode, &discovered, config.dir())?;
+    let groups = config_groups(&mode, discovered)?;
     timings.config = t_config.elapsed();
 
     // --fix runs the upstream fixers (oxlint --fix, cargo clippy
@@ -849,26 +838,37 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     // architectural diagnostics no fixer can address.
     if cli.fix {
         let t_fix = Instant::now();
-        let runs = fix::apply_fixes(&discovered, &config, divergence.as_ref())?;
+        let mut runs = 0_usize;
+        for (config, files) in &groups {
+            runs = runs.saturating_add(fix::apply_fixes(files, config, divergence.as_ref())?);
+        }
         timings.fix = t_fix.elapsed();
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
 
-    let (diagnostics, project) = collect_all_diagnostics(
-        &discovered,
-        divergence.as_ref(),
-        &config,
-        &mut timings,
-        type_aware_rules_active(&discovered, &config),
-        cli.is_partial_scan(),
-    )?;
-    let clean_files = project.clean_files_snapshot();
-    let unanalyzed = project.unanalyzed_snapshot();
+    let mut after_suppressions = Vec::new();
+    let mut unanalyzed = Vec::new();
+    for (config, files) in &groups {
+        let (diagnostics, project) = collect_all_diagnostics(
+            files,
+            divergence.as_ref(),
+            config,
+            &mut timings,
+            type_aware_rules_active(files, config),
+            cli.is_partial_scan(),
+        )?;
+        unanalyzed.extend(project.unanalyzed_snapshot());
+        let after_overrides = apply_config_filters(diagnostics, config);
+        let clean_files = project.clean_files_snapshot();
+        after_suppressions.extend(ignore_comments::apply_to_all(
+            after_overrides,
+            files,
+            &clean_files,
+        ));
+    }
+    let discovered: Vec<&SourceFile> = groups.iter().flat_map(|(_, files)| files).collect();
 
     let t_post = Instant::now();
-    let after_overrides = apply_config_filters(diagnostics, &config);
-    let mut after_suppressions =
-        ignore_comments::apply_to_all(after_overrides, &discovered, &clean_files);
     // Paths stay as discovered unless `--diff-only` makes them repo-relative.
     let mut paths_root = std::path::PathBuf::new();
     if cli.diff_only {
@@ -933,7 +933,8 @@ fn lint_project(cli: &Cli) -> Result<bool> {
                 }
                 _ => std::env::current_dir().unwrap_or_default(),
             };
-            tui::run(after_suppressions, sources, display_root, config.theme())?;
+            let theme = groups.first().and_then(|(config, _)| config.theme());
+            tui::run(after_suppressions, sources, display_root, theme)?;
         } else {
             report_diagnostics(&after_suppressions, &unanalyzed);
         }
@@ -965,6 +966,43 @@ fn is_exempt_barrel_entry_point(
     }
     diagnostic.path.file_stem().and_then(|s| s.to_str()) == Some("index")
         || project.is_declared_entry_barrel(diagnostic.path.as_ref())
+}
+
+/// The discovered files, grouped by the `comply.toml` above them.
+/// A path scan judges each group with its own.
+/// A git scope keeps one group and refuses foreign files.
+fn config_groups(
+    mode: &ScanMode,
+    discovered: Vec<SourceFile>,
+) -> Result<Vec<(Config, Vec<SourceFile>)>> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let anchor = |file: &SourceFile| {
+        file.path
+            .parent()
+            .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf)
+    };
+    if !matches!(mode, ScanMode::All(_)) {
+        let first = discovered.first().map_or_else(|| cwd.clone(), anchor);
+        let config = Config::load_from(&first)?;
+        files::refuse_foreign_configs(mode, &discovered, config.dir())?;
+        return Ok(vec![(config, discovered)]);
+    }
+    let mut governing: FxHashMap<std::path::PathBuf, Option<std::path::PathBuf>> =
+        FxHashMap::default();
+    let mut groups: Vec<(Option<std::path::PathBuf>, Config, Vec<SourceFile>)> = Vec::new();
+    for file in discovered {
+        let dir = anchor(&file);
+        let home = governing
+            .entry(dir.clone())
+            .or_insert_with(|| config::find_comply_toml(&dir).map(|path| canonical(&path)))
+            .clone();
+        match groups.iter_mut().find(|(seen, _, _)| *seen == home) {
+            Some((_, _, files)) => files.push(file),
+            None => groups.push((home, Config::load_from(&dir)?, vec![file])),
+        }
+    }
+    let groups = groups.into_iter().map(|(_, config, files)| (config, files));
+    Ok(groups.collect())
 }
 
 /// The directory a walk up from `file` starts in.
@@ -1181,7 +1219,7 @@ fn collect_all_diagnostics(
                 let t = Instant::now();
                 let vue_diags =
                     engine::lint_files_with_project(&by_lang.vue, config, &project, None)?;
-                timings.engine_vue = t.elapsed();
+                timings.engine_vue = timings.engine_vue.saturating_add(t.elapsed());
                 diags.extend(vue_diags);
             }
             if !by_lang.json.is_empty() {
@@ -1254,7 +1292,8 @@ fn collect_all_diagnostics(
             .chain(func_dup_diags)
             .filter(|d| scanned.contains(&*d.path)),
     );
-    timings.clones = clones_elapsed;
+    // Each `comply.toml` group adds its own time.
+    timings.clones = timings.clones.saturating_add(clones_elapsed);
 
     if project.has_framework("drizzle") {
         diagnostics.retain(|d| {
@@ -1390,15 +1429,15 @@ fn lint_rust(
     let mut diagnostics = Vec::new();
 
     let (clippy_res, clippy_dur) = clippy_out;
-    timings.clippy = clippy_dur;
+    timings.clippy = timings.clippy.saturating_add(clippy_dur);
     diagnostics.extend(clippy_res?);
 
     let (shear_res, shear_dur) = shear_out;
-    timings.cargo_shear = shear_dur;
+    timings.cargo_shear = timings.cargo_shear.saturating_add(shear_dur);
     diagnostics.extend(shear_res?);
 
     let (engine_res, engine_dur) = engine_out;
-    timings.engine_rs = engine_dur;
+    timings.engine_rs = timings.engine_rs.saturating_add(engine_dur);
     diagnostics.extend(engine_res?);
 
     Ok(diagnostics)
@@ -1485,11 +1524,11 @@ fn lint_typescript(
     let mut diagnostics = Vec::new();
 
     let (oxlint_res, oxlint_dur) = oxlint_out;
-    timings.oxlint = oxlint_dur;
+    timings.oxlint = timings.oxlint.saturating_add(oxlint_dur);
     diagnostics.extend(oxlint_res?);
 
     let (engine_res, engine_dur) = engine_out;
-    timings.engine_ts = engine_dur;
+    timings.engine_ts = timings.engine_ts.saturating_add(engine_dur);
     diagnostics.extend(engine_res?);
 
     // Type-aware sidecar phase: only when a rule still needs it. Drives a
@@ -1498,7 +1537,7 @@ fn lint_typescript(
     if type_aware {
         let t = Instant::now();
         let res = typeaware::lint_files(ts_files, config);
-        timings.type_aware = t.elapsed();
+        timings.type_aware = timings.type_aware.saturating_add(t.elapsed());
         diagnostics.extend(res?);
     }
 

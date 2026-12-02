@@ -2458,6 +2458,34 @@ fn a_crate_in_a_submodule_sees_the_superproject_workspace() {
     assert!(!report.contains("[cargo-release-profile-lto]"), "{report}");
 }
 
+// A path scan judges each file with its directory's comply.toml.
+// Override globs start from that comply.toml's directory.
+#[test]
+fn a_path_scan_judges_each_file_with_its_own_comply_toml() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let members = ["kept", "sub/muted", "sub/spared"];
+    let workspace = format!("[workspace]\nmembers = {members:?}\n");
+    fs::write(root.join("Cargo.toml"), workspace).unwrap();
+    for member in members {
+        fs::create_dir_all(root.join(member)).unwrap();
+        fs::write(root.join(member).join("Cargo.toml"), STRAY_MEMBER).unwrap();
+    }
+    let muted = "[overrides.\"muted/**\"]\ndisable = [\"rust-workspace-deps-centralized\"]\n";
+    fs::write(root.join("sub/comply.toml"), muted).unwrap();
+    let report = report_from(root, std::path::Path::new("."));
+    let flagged = |member: &str| {
+        let manifest = format!("{member}/Cargo.toml:");
+        let rule = "[rust-workspace-deps-centralized]";
+        report
+            .lines()
+            .any(|line| line.contains(&manifest) && line.contains(rule))
+    };
+    assert!(flagged("kept"), "{report}");
+    assert!(flagged("sub/spared"), "{report}");
+    assert!(!flagged("sub/muted"), "{report}");
+}
+
 // The walk skips these directories.
 // A file staged there is still linted.
 #[test]

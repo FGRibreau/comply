@@ -62,6 +62,9 @@ pub struct Config {
     lang_config: LangConfigMap,
     /// Directory of the loaded `comply.toml`, `None` on defaults.
     dir: Option<PathBuf>,
+    /// Canonical `dir`, then the current directory, when they differ.
+    /// Override globs start from `dir`.
+    glob_anchor: Option<(PathBuf, PathBuf)>,
 }
 
 impl Config {
@@ -89,6 +92,7 @@ impl Config {
         let merged = merge(defaults::build_default_config(), user);
         let mut config = Self::from_raw(merged)?;
         config.dir = path.parent().map(Path::to_path_buf);
+        config.glob_anchor = config.dir.as_deref().and_then(glob_anchor);
         Ok(config)
     }
 
@@ -147,19 +151,24 @@ impl Config {
         //   - `./src/foo.ts`  from the engine walker  → strip leading `./`
         //   - `/abs/path/src/foo.ts` from cross-file rules (unused-file)
         //     that store canonicalized absolute paths in the import index
-        //     → relativize against CWD (comply is always invoked from the
-        //     project root, which is where comply.toml and the override
-        //     globs are anchored).
-        let abs_relative: Option<PathBuf> = if file_path.is_absolute() {
+        //     → relativize against CWD.
+        // A comply.toml outside the current directory anchors them itself.
+        let plain = file_path.strip_prefix("./").unwrap_or(file_path);
+        let anchored: Option<PathBuf> = self.glob_anchor.as_ref().and_then(|(dir, cwd)| {
+            let absolute = cwd.join(plain);
+            absolute.strip_prefix(dir).ok().map(Path::to_path_buf)
+        });
+        let abs_relative: Option<PathBuf> = if anchored.is_none() && file_path.is_absolute() {
             std::env::current_dir()
                 .ok()
                 .and_then(|cwd| file_path.strip_prefix(&cwd).ok().map(|r| r.to_path_buf()))
         } else {
             None
         };
-        let relative: &Path = abs_relative
+        let relative: &Path = anchored
             .as_deref()
-            .unwrap_or_else(|| file_path.strip_prefix("./").unwrap_or(file_path));
+            .or(abs_relative.as_deref())
+            .unwrap_or(plain);
         for idx in self.glob_matcher.matches(relative) {
             if self.disable_lists[idx].iter().any(|d| d == rule_id) {
                 return false;
@@ -381,6 +390,7 @@ impl Config {
             disable_lists,
             lang_config,
             dir: None,
+            glob_anchor: None,
         })
     }
 }
@@ -442,6 +452,19 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
     }
 
     Ok(lang_config)
+}
+
+/// `dir` and the current directory, canonical, when they differ.
+/// An unresolvable directory leaves globs at the current one.
+fn glob_anchor(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir = dir.canonicalize().ok()?;
+    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+    (dir != cwd).then_some((dir, cwd))
 }
 
 /// Walk up from `start` looking for `comply.toml`.

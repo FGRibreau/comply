@@ -204,7 +204,9 @@ comply --working-tree --diff-only   # restrict findings to changed lines only
 
 A file comply never reads, such as one in a hidden directory or in another package, does not count. The message says how to set the rest aside.
 
-A run applies one `comply.toml`: the nearest one above its first file. In any of these git modes, `--working-tree` included, a judged file under another `comply.toml` is refused: the message names that `comply.toml`, its files, and the directory to run comply from.
+A git run applies one `comply.toml`: the nearest one above its first file. In any of these git modes, `--working-tree` included, a judged file under another `comply.toml` is refused: the message names that `comply.toml`, its files, and the directory to run comply from.
+
+A path scan (`comply <path>`) judges each file with the nearest `comply.toml` above it, as if comply ran from that file's `comply.toml` directory: its rules, thresholds, `[overrides]` globs (read from that directory) and `[clippy]` table. Rules that compare files (clones, duplicates, unused files) or run a tool over a whole workspace (clippy, cargo-shear, oxlint) run once per `comply.toml`, with its settings, over the files under it only.
 
 ### Common flags
 
