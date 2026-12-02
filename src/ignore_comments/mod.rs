@@ -335,7 +335,7 @@ pub fn apply_to_all(
                 Err(e) => {
                     crate::output::warn(&format!(
                         "skipping ignore-scan for {}: {e}",
-                        file.path.display()
+                        crate::output::path_line(&file.path)
                     ));
                     file_diags
                 }

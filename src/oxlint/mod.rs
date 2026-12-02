@@ -538,12 +538,12 @@ fn ignore_remedy(cwd: &Path) -> String {
     if ignore.is_file() {
         return format!(
             "It reads {}: drop the pattern that matches them, or list them in .complyignore",
-            ignore.display()
+            crate::output::path_line(&ignore)
         );
     }
     format!(
         "It found no {}, the one ignore file it reads. List them in .complyignore",
-        ignore.display()
+        crate::output::path_line(&ignore)
     )
 }
 
@@ -1063,6 +1063,21 @@ mod tests {
             "{present}"
         );
         assert!(present.contains(".complyignore"), "{present}");
+    }
+
+    // A newline in the directory name would forge a line.
+    #[test]
+    fn the_left_out_remedy_keeps_the_ignore_path_on_one_line() {
+        let outer = tempfile::TempDir::new().unwrap();
+        let dir = outer.path().join("ws\nerror: forged");
+        std::fs::create_dir(&dir).unwrap();
+        let absent = ignore_remedy(&dir);
+        std::fs::write(dir.join(".eslintignore"), "gen.ts\n").unwrap();
+        let present = ignore_remedy(&dir);
+        for remedy in [absent, present] {
+            assert!(!remedy.contains("\nerror: forged"), "{remedy}");
+            assert!(remedy.contains("ws\\nerror: forged"), "{remedy}");
+        }
     }
 
     #[test]

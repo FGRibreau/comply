@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::files::{Language, SourceFile};
-use crate::output::warn;
+use crate::output::{path_line, warn};
 use crate::rules::{
     copy_apostrophe_style, french_nbsp_before_punctuation, no_raw_invisible_character,
 };
@@ -75,7 +75,7 @@ pub fn rewrite_copy(diagnostics: &mut Vec<Diagnostic>, root: &Path) -> usize {
         let findings: Vec<&Diagnostic> = indices.iter().map(|&i| &diagnostics[i]).collect();
         match rewrite_file(&file, &findings) {
             Ok(()) => rewritten.extend(indices),
-            Err(e) => warn(&format!("left {} untouched: {e:#}", file.display())),
+            Err(e) => warn(&format!("left {} untouched: {e:#}", path_line(&file))),
         }
     }
     let kept = std::mem::take(diagnostics)
@@ -193,7 +193,7 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
                 if let Err(e) = invoke_clippy_fix(&root, &packages, config, &files_in_ws) {
                     warn(&format!(
                         "clippy --fix failed for {}: {e:#}",
-                        root.display()
+                        path_line(&root)
                     ));
                 } else {
                     runs += 1;

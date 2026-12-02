@@ -376,7 +376,9 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(err) => return Err(err).context(format!("failed to read {}", path.display())),
+                Err(err) => {
+                    return Err(err).context(format!("failed to read {}", path_line(&path)));
+                }
             };
             // Cargo itself refuses a config it cannot parse.
             let flags = text
@@ -514,13 +516,13 @@ fn invoke_clippy(
     use_sqlx_query_cache(&mut cmd, workspace);
     drop_inherited_rustflags(&mut cmd);
 
-    let tool = format!("`cargo clippy` for {}", manifest.display());
+    let tool = format!("`cargo clippy` for {}", path_line(&manifest));
     let Some(output) = crate::runner_helpers::run_bounded(&mut cmd, CLIPPY_TIMEOUT, &tool)? else {
         return Err(crate::toolchain::ToolchainError::Unusable {
             what: format!(
                 "cargo ran past {}s on {}; no Rust file there was linted",
                 CLIPPY_TIMEOUT.as_secs(),
-                manifest.display()
+                path_line(&manifest)
             ),
         }
         .into());
@@ -833,7 +835,7 @@ fn dep_info_files(artifact: &Path) -> Vec<PathBuf> {
 /// The sources one dep-info file lists, resolved against `workspace`.
 /// rustc writes each on a `path:` line of its own.
 fn dep_info_sources(workspace: &Path, file: &Path) -> Result<Vec<PathBuf>> {
-    let unreadable = || format!("failed to read the dep-info file {}", file.display());
+    let unreadable = || format!("failed to read the dep-info file {}", path_line(file));
     let reader = std::fs::File::open(file).with_context(unreadable)?;
     let size = reader.metadata().with_context(unreadable)?.len();
     if size > DEP_INFO_BYTES {
@@ -842,7 +844,7 @@ fn dep_info_sources(workspace: &Path, file: &Path) -> Result<Vec<PathBuf>> {
                 "the dep-info file {} holds {size} bytes, past the {} MiB comply reads. \
                  If it is stale, run `cargo clean -p` on its package; \
                  a crate that embeds a whole tree can leave the cargo workspace",
-                file.display(),
+                path_line(file),
                 DEP_INFO_BYTES / (1024 * 1024)
             ),
         }
@@ -925,7 +927,7 @@ fn refuse_unreadable_lines(stdout: &[u8], manifest: &Path) -> Result<()> {
             "cargo wrote line {} of its output for {} in a form comply cannot read, \
              so a finding on it would be lost: {}",
             index.saturating_add(1),
-            manifest.display(),
+            path_line(manifest),
             crate::runner_helpers::excerpt(line)
         ),
     }
@@ -1465,6 +1467,22 @@ mod tests {
             let message = err.to_string();
             assert!(message.contains("line 2 "), "{message}");
             assert!(message.contains("/abs/Cargo.toml"), "{message}");
+        }
+    }
+
+    // Newlines in manifest or dep-info paths forge lines.
+    #[test]
+    fn the_cargo_refusals_keep_each_path_on_one_line() {
+        let forged = Path::new("/ws\nerror: forged/Cargo.toml");
+        let drifted: &[u8] = br#"{"reason":"compiler-message","message":{"level":3}}"#;
+        let unreadable = refuse_unreadable_lines(drifted, forged).unwrap_err();
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("ws\nerror: forged.d");
+        let unopened = dep_info_sources(dir.path(), &missing).unwrap_err();
+        for err in [unreadable, unopened] {
+            let message = format!("{err:#}");
+            assert!(!message.contains("\nerror: forged"), "{message}");
+            assert!(message.contains("ws\\nerror: forged"), "{message}");
         }
     }
 

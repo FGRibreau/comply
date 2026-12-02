@@ -87,8 +87,8 @@ fn project_clippy_file(
             what: format!(
                 "{} and {} both configure clippy: clippy reads the first and ignores the second.\n\
                  Merge them into one file",
-                read.display(),
-                ignored.display()
+                crate::output::path_line(read),
+                crate::output::path_line(ignored)
             ),
         });
     }
@@ -106,10 +106,10 @@ fn project_clippy_file(
                  then delete the member file",
                 members
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| crate::output::path_line(path))
                     .collect::<Vec<_>>()
                     .join(", "),
-                root.display()
+                crate::output::path_line(root)
             ),
         });
     }
@@ -163,7 +163,7 @@ impl Base {
     fn source(&self) -> String {
         match self {
             Self::Table(_) => "[clippy] of comply.toml".to_owned(),
-            Self::File { path, .. } => path.display().to_string(),
+            Self::File { path, .. } => crate::output::path_line(path),
         }
     }
 }
@@ -184,14 +184,17 @@ fn base(config: &Config, root: &Path, files: &[&SourceFile]) -> Result<Base, Too
         (Ok((_, keys)), true) => format!(
             "{} is not read: [clippy] of comply.toml is the single source of clippy's config.\n\
              Move its keys ({}) under [clippy] in comply.toml, then delete the file",
-            path.display(),
+            crate::output::path_line(&path),
             keys.keys().cloned().collect::<Vec<_>>().join(", ")
         ),
-        (Err(e), false) => format!("{} cannot be read or parsed: {e}", path.display()),
+        (Err(e), false) => format!(
+            "{} cannot be read or parsed: {e}",
+            crate::output::path_line(&path)
+        ),
         (Err(e), true) => format!(
             "{} cannot be read or parsed: {e}\n\
              Move its content under [clippy] in comply.toml, then delete the file",
-            path.display()
+            crate::output::path_line(&path)
         ),
     };
     Err(ToolchainError::Unusable { what })
@@ -675,6 +678,27 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("Move its keys"), "{err}");
+    }
+
+    // A newline in the workspace path forges a refusal line.
+    #[test]
+    fn the_clippy_toml_refusals_keep_each_path_on_one_line() {
+        let outer = TempDir::new().unwrap();
+        let root = outer.path().join("ws\nerror: forged");
+        fs::create_dir(&root).unwrap();
+        let threshold = "[rules.\"clippy::too_many_lines\"]\nthreshold = 50\n";
+        fs::write(root.join("clippy.toml"), "too-many-lines-threshold = 9\n").unwrap();
+        let set_twice = render_project(&config_with(threshold), &root);
+        let not_read = render_project(&config_with("[clippy]\n"), &root);
+        fs::write(root.join("clippy.toml"), "msrv = \n").unwrap();
+        let unparsable = render_project(&config_with(""), &root);
+        fs::write(root.join(".clippy.toml"), "msrv = \"1.80\"\n").unwrap();
+        let both = render_project(&config_with(""), &root);
+        for refused in [set_twice, not_read, unparsable, both] {
+            let err = refused.unwrap_err().to_string();
+            assert!(!err.contains("\nerror: forged"), "{err}");
+            assert!(err.contains("ws\\nerror: forged"), "{err}");
+        }
     }
 
     #[test]
