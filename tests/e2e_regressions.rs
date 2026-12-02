@@ -854,3 +854,35 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+#[test]
+fn e2e_comply_keeps_the_real_rustup_and_cargo_homes() {
+    // The fake `$HOME` must not hide comply's toolchain.
+    let command = common::comply();
+    let envs: Vec<_> = command.get_envs().collect();
+    let fake_home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for var in ["RUSTUP_HOME", "CARGO_HOME"] {
+        let home = envs
+            .iter()
+            .find(|(key, _)| *key == var)
+            .and_then(|(_, value)| *value);
+        let real = home.is_some_and(|home| !std::path::Path::new(home).starts_with(fake_home));
+        assert!(
+            real,
+            "{var} must name the real home, not the fake one: {home:?}"
+        );
+    }
+    let mut cargo = std::process::Command::new("cargo");
+    cargo.arg("--version");
+    for (key, value) in envs {
+        match value {
+            Some(value) => cargo.env(key, value),
+            None => cargo.env_remove(key),
+        };
+    }
+    let status = cargo.status();
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "cargo must run under the env comply gets: {status:?}"
+    );
+}
