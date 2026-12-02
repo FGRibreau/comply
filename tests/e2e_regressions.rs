@@ -2486,6 +2486,23 @@ fn a_path_scan_judges_each_file_with_its_own_comply_toml() {
     assert!(!flagged("sub/muted"), "{report}");
 }
 
+// Every finding names its file as the scan found it.
+// Clippy names the file in full; the engine does not.
+#[test]
+fn a_path_scan_names_each_file_one_way() {
+    let lib = "pub fn shout() {\n    println!(\"hi\");\n}\n";
+    let dir = rust_crate(&[("src/lib.rs", lib)]);
+    let report = report_from(dir.path(), std::path::Path::new("."));
+    let findings: Vec<&str> = report
+        .lines()
+        .filter(|line| line.contains(": error ["))
+        .collect();
+    let is_clippy_found = report.contains("[rust-no-print-macros]");
+    assert!(is_clippy_found, "{report}");
+    let is_shown_as_found = |line: &&str| line.starts_with("./");
+    assert!(findings.iter().all(is_shown_as_found), "{report}");
+}
+
 // The walk skips these directories.
 // A file staged there is still linted.
 #[test]

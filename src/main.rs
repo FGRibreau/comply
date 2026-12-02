@@ -761,7 +761,7 @@ fn lint_with_rules(
     let mut after_suppressions = Vec::new();
     let mut unanalyzed = Vec::new();
     for (config, files) in &groups {
-        let (diagnostics, project) = if is_full_pipeline {
+        let (mut diagnostics, project) = if is_full_pipeline {
             let mut timings = Timings::default();
             let divergence = divergence.as_ref();
             collect_all_diagnostics(files, divergence, config, &mut timings, type_aware, false)?
@@ -774,6 +774,7 @@ fn lint_with_rules(
             report_unlinted(&project);
             (diags, project)
         };
+        name_as_discovered(&mut diagnostics, files);
         unanalyzed.extend(project.unanalyzed_snapshot());
 
         // The full pipeline emits every rule; keep the requested ones.
@@ -849,7 +850,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let mut after_suppressions = Vec::new();
     let mut unanalyzed = Vec::new();
     for (config, files) in &groups {
-        let (diagnostics, project) = collect_all_diagnostics(
+        let (mut diagnostics, project) = collect_all_diagnostics(
             files,
             divergence.as_ref(),
             config,
@@ -857,6 +858,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             type_aware_rules_active(files, config),
             cli.is_partial_scan(),
         )?;
+        name_as_discovered(&mut diagnostics, files);
         unanalyzed.extend(project.unanalyzed_snapshot());
         let after_overrides = apply_config_filters(diagnostics, config);
         let clean_files = project.clean_files_snapshot();
@@ -1003,6 +1005,26 @@ fn config_groups(
     }
     let groups = groups.into_iter().map(|(_, config, files)| (config, files));
     Ok(groups.collect())
+}
+
+/// Names each finding's file as the scan found it.
+/// Tools such as clippy name it in full instead.
+fn name_as_discovered(diagnostics: &mut [Diagnostic], files: &[SourceFile]) {
+    let shown: FxHashSet<&std::path::Path> = files.iter().map(|f| f.path.as_path()).collect();
+    let is_renamed = |diag: &&mut Diagnostic| !shown.contains(diag.path.as_ref());
+    let mut renamed = diagnostics.iter_mut().filter(is_renamed).peekable();
+    if renamed.peek().is_none() {
+        return;
+    }
+    let found: FxHashMap<std::path::PathBuf, &std::path::Path> = files
+        .iter()
+        .map(|file| (canonical(&file.path), file.path.as_path()))
+        .collect();
+    for diag in renamed {
+        if let Some(path) = found.get(&canonical(&diag.path)) {
+            diag.path = std::sync::Arc::from(*path);
+        }
+    }
 }
 
 /// The directory a walk up from `file` starts in.
