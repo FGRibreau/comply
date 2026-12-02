@@ -854,3 +854,109 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// A package with one used and one unused dependency.
+/// Only `lib/price.ts` imports `price-format`.
+/// Nothing imports `stale-widget`, nor `PRICE_SCALE`.
+fn store_with_one_unused_dependency() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"store","private":true,"dependencies":{"price-format":"1.0.0","stale-widget":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("lib/price.ts"),
+        "import { format } from \"price-format\";\n\
+         export const PRICE_SCALE = 100;\n\
+         export function price(cents: number): string {\n  return format(cents);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/checkout.ts"),
+        "import { price } from \"../lib/price\";\n\
+         export function total(cents: number): string {\n  return price(cents);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { total } from \"./checkout\";\n\
+         export const receipt = total(250);\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// Scan targets: the package, a sub-directory, one file.
+/// None of the narrow ones imports `price-format` itself.
+const STORE_SCAN_TARGETS: [&str; 3] = [".", "src", "src/checkout.ts"];
+
+#[test]
+fn narrow_path_scan_judges_cross_file_rules_on_the_whole_package() {
+    let dir = store_with_one_unused_dependency();
+    for target in STORE_SCAN_TARGETS {
+        common::comply()
+            .current_dir(dir.path())
+            .arg(target)
+            .assert()
+            .stdout(predicate::str::contains("dependency `stale-widget`"))
+            .stdout(predicate::str::contains("dependency `price-format`").not());
+    }
+    // `src/checkout.ts` imports `price`, outside the scanned file.
+    common::comply()
+        .current_dir(dir.path())
+        .arg("lib/price.ts")
+        .assert()
+        .stdout(predicate::str::contains("export `PRICE_SCALE`"))
+        .stdout(predicate::str::contains("export `price`").not());
+}
+
+#[test]
+fn narrow_rules_scan_judges_cross_file_rules_on_the_whole_package() {
+    let dir = store_with_one_unused_dependency();
+    for target in STORE_SCAN_TARGETS {
+        common::comply()
+            .current_dir(dir.path())
+            .args(["rules", "unused-dependency", target])
+            .assert()
+            .stdout(predicate::str::contains("dependency `stale-widget`"))
+            .stdout(predicate::str::contains("dependency `price-format`").not());
+    }
+    common::comply()
+        .current_dir(dir.path())
+        .args(["rules", "dead-export", "lib/price.ts"])
+        .assert()
+        .stdout(predicate::str::contains("export `PRICE_SCALE`"))
+        .stdout(predicate::str::contains("export `price`").not());
+}
+
+#[test]
+fn narrow_path_scan_compares_its_file_with_the_whole_package() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"copies","private":true}"#,
+    )
+    .unwrap();
+    fs::write(root.join("a.ts"), duplicated_module_8611()).unwrap();
+    fs::write(root.join("b.ts"), duplicated_module_8611()).unwrap();
+
+    let rules = "no-duplicate-function,no-clones,no-duplicate-comments";
+    for args in [vec!["b.ts"], vec!["rules", rules, "b.ts"]] {
+        let run = common::comply().current_dir(root).args(&args).assert();
+        let stdout = String::from_utf8_lossy(&run.get_output().stdout).into_owned();
+        for rule in rules.split(',') {
+            let on_b_naming_a = format!(r"b\.ts:\d+:\d+: error \[{rule}\][^\n]*a\.ts");
+            assert!(
+                predicate::str::is_match(on_b_naming_a)
+                    .unwrap()
+                    .eval(&stdout),
+                "comply {args:?} misses {rule}: {stdout}"
+            );
+        }
+    }
+}
