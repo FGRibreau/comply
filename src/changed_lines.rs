@@ -322,11 +322,11 @@ fn parse_destination_path(rest: &[u8]) -> Option<PathBuf> {
         );
         return None;
     };
-    // An unquoted name can end on a tab git adds.
+    // Git appends a tab to a name holding a space.
     let raw = if is_quoted {
         text.as_str()
     } else {
-        text.split('\t').next()?.trim()
+        text.split('\t').next()?
     };
     if raw == "/dev/null" {
         return None;
@@ -656,6 +656,15 @@ diff --git a/x.rs b/x.rs
         let lines = |path: &str| got.get(&PathBuf::from(path)).map(|set| set.len());
         assert_eq!(lines("café.ts"), Some(1), "{got:?}");
         assert_eq!(lines("a\tb\"c\\d.ts"), Some(1), "{got:?}");
+    }
+
+    // Only the tab git adds is dropped, never a space.
+    #[test]
+    fn an_unquoted_name_keeps_its_spaces() {
+        let diff = b"+++ b/a b.ts\t\n@@ -0,0 +1 @@\n+x\n+++ b/c.ts \t\n@@ -0,0 +2 @@\n+y\n";
+        let got = parse_unified_diff(diff);
+        assert!(got.contains_key(&PathBuf::from("a b.ts")), "{got:?}");
+        assert!(got.contains_key(&PathBuf::from("c.ts ")), "{got:?}");
     }
 
     #[test]
