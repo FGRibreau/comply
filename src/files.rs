@@ -245,11 +245,19 @@ pub(crate) fn resolve_revisions(mode: ScanMode) -> Result<ScanMode> {
 }
 
 /// The full sha of the commit `rev` names.
-/// A leading dash stays part of the revision.
+/// A leading dash is refused: git would read an option.
 /// A tree, a blob or an unknown name is refused.
 fn commit_of(rev: &str) -> Result<String> {
+    if rev.starts_with('-') {
+        let what = format!(
+            "{} starts with a dash, as no branch or tag name does, so comply judged nothing. \
+             Name the commit by its sha",
+            crate::output::one_line(rev)
+        );
+        return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+    }
     let mut cmd = Command::new("git");
-    cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+    cmd.args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("{rev}^{{commit}}"));
     let output = run_git(&mut cmd, "git rev-parse --verify")?;
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();

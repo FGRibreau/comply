@@ -2693,6 +2693,7 @@ fn a_merge_commit_is_refused_with_diff_only() {
 }
 
 // A revision is never read as an option.
+// A dash-led one is refused as such, on any git.
 // One that names no commit is refused.
 #[test]
 fn a_revision_that_names_no_commit_is_refused() {
@@ -2700,17 +2701,27 @@ fn a_revision_that_names_no_commit_is_refused() {
     let root = dir.path();
     let planted = root.join("planted");
     let option = format!("--output={}", planted.display());
+    let no_commit = "names no commit";
     let cases = [
-        vec![format!("--commit={option}")],
-        vec!["--commit".to_owned(), "HEAD^{tree}".to_owned()],
-        vec!["--commit".to_owned(), "HEAD:q.sql".to_owned()],
-        vec![
-            "--range".to_owned(),
-            "HEAD~1".to_owned(),
-            "HEAD:".to_owned(),
-        ],
+        (vec![format!("--commit={option}")], "starts with a dash"),
+        (
+            vec!["--commit".to_owned(), "HEAD^{tree}".to_owned()],
+            no_commit,
+        ),
+        (
+            vec!["--commit".to_owned(), "HEAD:q.sql".to_owned()],
+            no_commit,
+        ),
+        (
+            vec![
+                "--range".to_owned(),
+                "HEAD~1".to_owned(),
+                "HEAD:".to_owned(),
+            ],
+            no_commit,
+        ),
     ];
-    for args in cases {
+    for (args, why) in cases {
         for scope in [&[][..], &["--diff-only"][..]] {
             let output = common::comply()
                 .current_dir(root)
@@ -2726,7 +2737,7 @@ fn a_revision_that_names_no_commit_is_refused() {
                 planted.display()
             );
             assert_eq!(output.status.code(), Some(2), "{args:?}: {stdout}{stderr}");
-            assert!(stderr.contains("names no commit"), "{args:?}: {stderr}");
+            assert!(stderr.contains(why), "{args:?}: {stderr}");
         }
     }
 }
