@@ -9393,6 +9393,17 @@ fn member_key_name<'a>(key: &'a oxc_ast::ast::PropertyKey<'a>) -> Option<&'a str
     }
 }
 
+/// `replace`/`replaceAll` without two arguments is not the `String` method.
+/// That method takes a pattern and a replacement.
+/// Examples: `location.replace(url)`, `router.replace(href)`.
+/// A spread may hold both, so it never matches.
+#[must_use]
+pub fn is_non_string_replace(method: &str, call: &oxc_ast::ast::CallExpression) -> bool {
+    matches!(method, "replace" | "replaceAll")
+        && call.arguments.len() < 2
+        && !call.arguments.iter().any(oxc_ast::ast::Argument::is_spread)
+}
+
 #[cfg(test)]
 mod oxc_helpers_tests {
     use super::{byte_offset_to_line_col, mask_comments, reset_file_caches, source_contains};
@@ -10115,5 +10126,47 @@ mod oxc_helpers_tests {
         assert!(!use_imported_from_react("import { use } from 'preact';"));
         assert!(!use_imported_from_react("function use(p) {}"));
         assert!(!use_imported_from_react("const x = 1;"));
+    }
+
+    /// Finding counts of the two rules that judge an ignored `String` result.
+    fn ignored_string_result_findings(src: &str, path: &str) -> [usize; 2] {
+        ["no-ignored-return", "useless-string-operation"]
+            .map(|id| crate::rules::test_helpers::run_rule_by_id(id, src, path).len())
+    }
+
+    #[test]
+    fn location_replace_redirect_is_not_an_ignored_string_result() {
+        let src = r#"function Redirect({ target }: { target: string }): ReactElement {
+  useEffect(() => {
+    window.location.replace(target)
+  }, [target])
+  return <Fallback />
+}
+"#;
+        assert_eq!(ignored_string_result_findings(src, "t.tsx"), [0, 0]);
+    }
+
+    #[test]
+    fn one_argument_replace_navigates_on_any_receiver() {
+        let src = "document.location.replace(url);\nrouter.replace(href);\n";
+        assert_eq!(ignored_string_result_findings(src, "t.ts"), [0, 0]);
+    }
+
+    #[test]
+    fn ignored_string_replace_still_flags() {
+        let src = "const s = \"a\";\ns.replace(\"a\", \"b\");\n";
+        assert_eq!(ignored_string_result_findings(src, "t.ts"), [1, 1]);
+    }
+
+    #[test]
+    fn string_named_location_with_two_arguments_still_flags() {
+        let src = "const location = \"a\";\nlocation.replace(\"a\", \"b\");\n";
+        assert_eq!(ignored_string_result_findings(src, "t.ts"), [1, 1]);
+    }
+
+    #[test]
+    fn spread_arguments_may_hold_a_string_replacement() {
+        let src = "const s = \"a\";\ns.replace(...pair);\n";
+        assert_eq!(ignored_string_result_findings(src, "t.ts"), [1, 1]);
     }
 }

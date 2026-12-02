@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::oxc_helpers::byte_offset_to_line_col;
+use crate::oxc_helpers::{byte_offset_to_line_col, is_non_string_replace};
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
 use oxc_ast::ast::{Expression, IdentifierReference};
 
@@ -54,7 +54,7 @@ impl OxcCheck for Check {
             return;
         };
         let method_name = member.property.name.as_str();
-        if !PURE_METHODS.contains(&method_name) {
+        if !PURE_METHODS.contains(&method_name) || is_non_string_replace(method_name, call) {
             return;
         }
         // Skip when the (possibly chained) receiver resolves to a `new
