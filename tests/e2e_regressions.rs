@@ -5628,22 +5628,23 @@ fn a_staged_scan_keeps_the_type_aware_findings() {
     assert!(stdout.contains(finding), "{stdout}{stderr}");
 }
 
-// `pkg-b` gains 3000 files of about 760 bytes of path.
-// One oxlint call for them passes ARG_MAX (2 MiB).
+// 900 long paths pass ARG_MAX (2 MiB) in one call.
 // Batches keep it under, and the finding stays.
+// Under 1,000 files, the engine has no time budget.
 #[test]
 fn a_change_past_the_batch_bound_is_split() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     two_package_repo(root);
-    let name = "y".repeat(245);
+    let name = "y".repeat(200);
+    let deep = vec!["z".repeat(250); 9].join("/");
     for group in 0..6 {
         let sub = root
             .join("pkg-b")
-            .join(format!("{group}{}", "x".repeat(250)))
-            .join("z".repeat(250));
+            .join(format!("{group}{}", "x".repeat(249)))
+            .join(&deep);
         fs::create_dir_all(&sub).unwrap();
-        for index in 0..500 {
+        for index in 0..150 {
             let source = format!("export const V{index} = {group};\n");
             fs::write(sub.join(format!("{index}{name}.ts")), source).unwrap();
         }
