@@ -1062,14 +1062,20 @@ fn start_token(pid: u32) -> String {
         .unwrap();
     assert!(out.status.success(), "ps -p {pid}");
     let text = String::from_utf8(out.stdout).unwrap();
-    text.split_whitespace().collect::<Vec<_>>().join("_").replace(':', "")
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .replace(':', "")
 }
 
 #[cfg(unix)]
 #[test]
 fn a_snapshot_whose_pid_was_reused_is_removed() {
     let snapshots_dir = TempDir::new().unwrap();
-    let mut sleeper = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
     let pid = sleeper.id();
     let reused = snapshots_dir
         .path()
@@ -1094,7 +1100,10 @@ fn staged_fix_is_refused_when_the_disk_differs() {
     let snapshots_dir = TempDir::new().unwrap();
     let (code, _, stderr) = run_in(dir.path(), &["--staged", "--fix"], snapshots_dir.path());
     assert_eq!(code, Some(2), "{stderr}");
-    assert!(stderr.contains("stage your changes, or drop --fix"), "{stderr}");
+    assert!(
+        stderr.contains("stage your changes, or drop --fix"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("a.ts")).unwrap(),
@@ -1187,10 +1196,16 @@ fn link_global_typescript_go(root: &std::path::Path) {
         .expect("npm must be on PATH");
     let global = String::from_utf8(out.stdout).unwrap();
     let package = std::path::Path::new(global.trim()).join("@typescript/native-preview");
-    assert!(package.is_dir(), "npm install -g @typescript/native-preview");
+    assert!(
+        package.is_dir(),
+        "npm install -g @typescript/native-preview"
+    );
     fs::create_dir_all(root.join("node_modules/@typescript")).unwrap();
-    std::os::unix::fs::symlink(package, root.join("node_modules/@typescript/native-preview"))
-        .unwrap();
+    std::os::unix::fs::symlink(
+        package,
+        root.join("node_modules/@typescript/native-preview"),
+    )
+    .unwrap();
 }
 
 /// `place [rule]` of each finding line, sorted.
@@ -1214,7 +1229,11 @@ fn staged_oxlint_and_type_aware_findings_match_the_disk_run() {
     let root = dir.path();
     fs::write(root.join("package.json"), "{\"name\":\"t\"}\n").unwrap();
     fs::write(root.join(".gitignore"), "node_modules\n").unwrap();
-    fs::write(root.join("tsconfig.json"), "{\"compilerOptions\":{\"strict\":true}}\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"strict\":true}}\n",
+    )
+    .unwrap();
     // Run from a subdirectory: paths are relative to it.
     let src = root.join("src");
     fs::create_dir(&src).unwrap();
@@ -1237,7 +1256,10 @@ fn staged_oxlint_and_type_aware_findings_match_the_disk_run() {
     let expected = finding_keys(&on_disk);
     // oxlint, then comply's own type-aware pass.
     for rule in ["a.ts:6:3 [no-debugger]", "[ts-no-in-operator]"] {
-        assert!(expected.iter().any(|key| key.ends_with(rule)), "{rule}: {on_disk}");
+        assert!(
+            expected.iter().any(|key| key.ends_with(rule)),
+            "{rule}: {on_disk}"
+        );
     }
     fs::write(src.join("a.ts"), clean).unwrap();
     let (_, stdout, stderr) = run_in(&src, &["--staged", "--timings"], snapshots_dir.path());

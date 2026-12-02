@@ -461,7 +461,9 @@ fn is_stale(path: &Path, own: &Path) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(PREFIX));
-    let fields: Vec<&str> = rest.map(|rest| rest.split('-').collect()).unwrap_or_default();
+    let fields: Vec<&str> = rest
+        .map(|rest| rest.split('-').collect())
+        .unwrap_or_default();
     // Older names hold no start time.
     let (pid, start) = match fields.as_slice() {
         [pid, start, _] => (*pid, Some(*start)),
