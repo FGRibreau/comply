@@ -56,6 +56,16 @@ pub fn write_ts_file(name: &str, content: &str) -> (TempDir, PathBuf) {
 /// E2E fixtures must never pollute real stats.
 pub fn comply() -> assert_cmd::Command {
     let mut command = assert_cmd::Command::cargo_bin("comply").expect("comply binary");
+    // rustup derives unset homes from `$HOME`: pin the real ones.
+    let real_home = std::env::var_os("HOME").map(PathBuf::from);
+    for (var, default_dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        let home = std::env::var_os(var)
+            .map(PathBuf::from)
+            .or_else(|| real_home.as_ref().map(|home| home.join(default_dir)));
+        if let Some(home) = home {
+            command.env(var, home);
+        }
+    }
     command.env("HOME", env!("CARGO_TARGET_TMPDIR"));
     command
 }
