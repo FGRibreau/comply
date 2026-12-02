@@ -19,6 +19,7 @@ use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -231,31 +232,70 @@ static SCAN_ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::ne
 /// A config above that root is not the repo's.
 /// Outside any repository, up to the current directory.
 pub(crate) fn ancestors_in_repo(start: &Path) -> impl Iterator<Item = &Path> {
-    ancestors_up_to(start, current_dir_among)
+    ancestors_up_to(start, |ancestors| {
+        repo_root_among(ancestors).or_else(|| current_dir_among(ancestors))
+    })
 }
 
-/// `start` and its ancestors, up to its repository's root.
+/// `start` and its ancestors, up to its superproject's root.
 /// Outside any repository, up to the scanned directory.
 /// A start outside it stops at the current directory.
 pub(crate) fn ancestors_in_scan(start: &Path) -> impl Iterator<Item = &Path> {
     ancestors_up_to(start, |ancestors| {
-        scan_root_among(ancestors).or_else(|| current_dir_among(ancestors))
+        superproject_root_among(ancestors)
+            .or_else(|| scan_root_among(ancestors))
+            .or_else(|| current_dir_among(ancestors))
     })
 }
 
-/// `start` and its ancestors, up to the first holding `.git`.
-/// Outside any repository, `bound` picks the last one kept.
+/// `start` and its ancestors, up to the one `root_among` picks.
+/// Without one, every ancestor.
 fn ancestors_up_to(
     start: &Path,
-    bound: impl Fn(&[&Path]) -> Option<usize>,
+    root_among: impl Fn(&[&Path]) -> Option<usize>,
 ) -> impl Iterator<Item = &Path> {
     let ancestors: Vec<&Path> = start.ancestors().collect();
-    let root = ancestors
-        .iter()
-        .position(|dir| dir.join(".git").exists())
-        .or_else(|| bound(&ancestors));
-    let kept = root.map_or(ancestors.len(), |at| at.saturating_add(1));
+    let kept = root_among(&ancestors).map_or(ancestors.len(), |at| at.saturating_add(1));
     ancestors.into_iter().take(kept)
+}
+
+/// Where `ancestors` reach their repository's root, if they do.
+fn repo_root_among(ancestors: &[&Path]) -> Option<usize> {
+    ancestors.iter().position(|dir| dir.join(".git").exists())
+}
+
+/// Where `ancestors` reach their superproject's root, if they do.
+/// A submodule's root gives way to its superproject's.
+/// Any other repository is its own superproject.
+fn superproject_root_among(ancestors: &[&Path]) -> Option<usize> {
+    let at = repo_root_among(ancestors)?;
+    let superproject = ancestors.get(at).and_then(|root| superproject_of(root));
+    let found = superproject.and_then(|superproject| {
+        ancestors
+            .iter()
+            .position(|dir| dir.canonicalize().is_ok_and(|dir| dir == superproject))
+    });
+    Some(found.unwrap_or(at))
+}
+
+/// Read cap for a `.git` link file, one line long.
+const GIT_LINK_CAP: u64 = 4096;
+
+/// The superproject whose `.git/modules` hold `root`'s repository.
+/// A linked worktree's link names `.git/worktrees` instead.
+fn superproject_of(root: &Path) -> Option<PathBuf> {
+    let mut link = String::new();
+    std::fs::File::open(root.join(".git"))
+        .ok()?
+        .take(GIT_LINK_CAP)
+        .read_to_string(&mut link)
+        .ok()?;
+    let gitdir = root.join(link.strip_prefix("gitdir:")?.trim());
+    let gitdir = gitdir.canonicalize().ok()?;
+    let modules = gitdir
+        .ancestors()
+        .find(|dir| dir.ends_with(".git/modules"))?;
+    modules.parent()?.parent().map(Path::to_path_buf)
 }
 
 /// Where `ancestors` reach the scanned directory, if they do.
@@ -1183,6 +1223,22 @@ fn classify(path: &Path) -> Option<SourceFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A linked worktree's link names `.git/worktrees`.
+    // The workspace search stops at the worktree.
+    #[test]
+    fn the_workspace_search_stops_at_a_linked_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().canonicalize().unwrap().join("main");
+        std::fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        std::fs::create_dir_all(main.join("wt/member")).unwrap();
+        let gitdir = main.join(".git/worktrees/wt");
+        let link = format!("gitdir: {}\n", gitdir.display());
+        std::fs::write(main.join("wt/.git"), link).unwrap();
+        let member = main.join("wt/member");
+        let last = ancestors_in_scan(&member).last();
+        assert_eq!(last, Some(main.join("wt").as_path()));
+    }
 
     // Scopes of one process share no divergence.
     #[test]

@@ -2428,6 +2428,36 @@ fn outside_git_the_workspace_search_stops_at_the_scanned_path() {
     assert!(report.contains(rule), "{report}");
 }
 
+// A crate in a submodule belongs to the superproject's workspace.
+// The search crosses the submodule's `.git` link file.
+#[test]
+fn a_crate_in_a_submodule_sees_the_superproject_workspace() {
+    let dir = TempDir::new().unwrap();
+    let member = dir.path().join("member");
+    let parent = dir.path().join("parent");
+    for repo in [&member, &parent] {
+        fs::create_dir(repo).unwrap();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.email", "t@example.com"]);
+        git(repo, &["config", "user.name", "t"]);
+    }
+    fs::write(member.join("Cargo.toml"), STRAY_MEMBER).unwrap();
+    git(&member, &["add", "-A"]);
+    git(&member, &["commit", "-qm", "init"]);
+    let root = "[workspace]\nmembers = [\"sub\"]\n";
+    fs::write(parent.join("Cargo.toml"), root).unwrap();
+    let source = member.to_str().unwrap();
+    let file_protocol = "protocol.file.allow=always";
+    let add = ["-c", file_protocol, "submodule", "add", "-q", source, "sub"];
+    git(&parent, &add);
+    assert!(parent.join("sub/.git").is_file());
+    let report = report_from(&parent, &parent.join("sub/Cargo.toml"));
+    let rule = "[rust-workspace-deps-centralized]";
+    assert!(report.contains(rule), "{report}");
+    // Cargo reads the release profile from the superproject's root.
+    assert!(!report.contains("[cargo-release-profile-lto]"), "{report}");
+}
+
 // The walk skips these directories.
 // A file staged there is still linted.
 #[test]
