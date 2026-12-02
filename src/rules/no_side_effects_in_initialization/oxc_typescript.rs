@@ -193,13 +193,13 @@
 //!   of the published `dist/`, so its top-level build steps are intentional and
 //!   the tree-shaking concern does not apply. An ordinary library module the
 //!   scripts never invoke is still flagged;
-//! - files under a top-level CLI/automation entry directory reported by
-//!   `is_top_level_script_dir_path` (`scripts/`, `bin/`, `tools/`, `examples/`,
-//!   `example-apps/`, `benchmark/`, `benchmarks/` at the project root). These
-//!   are build tools and automation scripts run directly by Node or a build
-//!   runner, never `import`-ed as library modules, so their top-level inline
-//!   execution is the entry point's purpose. A nested `src/scripts/` library
-//!   module is still flagged;
+//! - files under a top-level script directory, per `is_top_level_script_dir_path`.
+//!   These are `scripts/`, `bin/`, `tools/`, `examples/` and `example-apps/`.
+//!   `benchmark/` and `benchmarks/` are two more.
+//!   Top-level means at the project root or a package root.
+//!   Node or a build runner runs such files directly.
+//!   Nothing imports them, so their top-level execution is their purpose.
+//!   A nested `src/scripts/` library module is still flagged.
 //! - framework entry points reported by `is_framework_entry_point`;
 //! - TanStack Start entry files (`app/{client,router,server}.{ts,tsx}` or
 //!   `src/app/…`) when the `tanstack-router` framework is detected;
@@ -2662,6 +2662,11 @@ impl OxcCheck for Check {
                 .project_root
                 .as_deref()
                 .is_some_and(|root| is_top_level_script_dir_path(ctx.path, root))
+            // The same directories at a nested package's root.
+            || ctx
+                .project
+                .nearest_package_json_dir(ctx.path)
+                .is_some_and(|dir| is_top_level_script_dir_path(ctx.path, &dir))
             || is_config_file(ctx.path)
             || is_browser_asset_dir_path(ctx.path)
         {
@@ -5544,6 +5549,43 @@ export {};
             1,
             "a nested src/scripts/ library module must still be flagged, got {diags:?}"
         );
+    }
+
+    const REGISTER_GLOBALS_SRC: &str =
+        "import { registerGlobals } from './globals';\nregisterGlobals();\n";
+
+    /// Findings on `rel`, next to a nested `kit` package.
+    fn diags_next_to_a_nested_package(rel: &str) -> usize {
+        let (_dir, project, paths) = project_rooted_at_tempdir(&[
+            ("package.json", r#"{"name":"app"}"#),
+            ("kit/package.json", r#"{"name":"kit","private":true}"#),
+            (rel, REGISTER_GLOBALS_SRC),
+        ]);
+        crate::rules::test_helpers::run_rule_with_ctx(
+            &Check,
+            REGISTER_GLOBALS_SRC,
+            &paths[2],
+            &project,
+            crate::rules::file_ctx::default_static_file_ctx(),
+        )
+        .len()
+    }
+
+    #[test]
+    fn allows_a_script_in_a_nested_package_scripts_dir() {
+        assert_eq!(diags_next_to_a_nested_package("kit/scripts/release.ts"), 0);
+    }
+
+    #[test]
+    fn still_flags_a_module_outside_a_nested_package_scripts_dir() {
+        // `loose/` has no manifest: its `scripts/` is not top-level.
+        for rel in ["kit/src/scripts/loader.ts", "loose/scripts/loader.ts"] {
+            assert_eq!(
+                diags_next_to_a_nested_package(rel),
+                1,
+                "{rel} must be flagged"
+            );
+        }
     }
 
     // --- Application root entry point (Closes #5735) ----------------------
