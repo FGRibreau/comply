@@ -437,6 +437,181 @@ fn diff_only_drops_a_block_when_only_the_next_line_changes() {
 }
 
 #[test]
+fn diff_only_drops_a_block_touched_without_growing() {
+    let same_count = "// Two lines of a comment block that keeps moving on and on.";
+    assert_eq!(block_findings_after_editing_line(3, same_count), 0);
+}
+
+#[test]
+fn diff_only_stops_when_the_base_is_not_utf8() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let latin1 = LONG_COMMENT_BLOCK.replace("on and on.\n// Three", "on and caf\u{e9}.\n// Three");
+    let bytes: Vec<u8> = latin1
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap())
+        .collect();
+    fs::write(root.join("a.ts"), bytes).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(root.join("a.ts"), latin1).unwrap();
+    git(root, &["add", "-A"]);
+
+    common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "comply: --diff-only cannot read a.ts at HEAD: content is not UTF-8",
+        ));
+}
+
+/// The comment block of `LONG_COMMENT_BLOCK`, without its code lines.
+const OLD_BLOCK: &str = "\
+// One line of a comment block that keeps going on and on.
+// Two lines of a comment block that keeps going on and on.
+// Three lines of a comment block that keeps going on and on.
+// Four lines of a comment block that keeps going on and on.
+";
+
+/// Lines inserted or deleted above the old block.
+/// A code line ends each comment: no two comments merge.
+const FILLERS: [&str; 5] = [
+    "export const filler = 0;\n",
+    "\n",
+    "// A short note.\nexport const noted = 0;\n",
+    "function f() {\n  return 1;\n}\n",
+    // A copy git may pair with the old block.
+    concat!(
+        "// One line of a comment block that keeps going on and on.\n",
+        "// Two lines of a comment block that keeps going on and on.\n",
+        "// Three lines of a comment block that keeps going on and on.\n",
+        "// Four lines of a comment block that keeps going on and on.\n",
+        "export const copied = 0;\n",
+    ),
+];
+
+/// One generated change around the old block, and its findings.
+#[derive(Debug)]
+struct BlockCase {
+    /// `path:line` of the old block in the head.
+    anchor: String,
+    /// Copies of the old block the change inserts.
+    copies_added: usize,
+    /// `path:line` of every `comment-max-block-words` finding.
+    findings: Vec<String>,
+}
+
+/// `seed` picks an insertion, a deletion, or a rename.
+/// `third` replaces the file's third line, inside the old block.
+fn old_block_case(seed: u64, third: &str) -> BlockCase {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state.wrapping_shr(33).checked_rem(bound).unwrap_or(0)
+    };
+    let change = next(3);
+    let fill: String = (0..next(6))
+        .map(|_| FILLERS[usize::try_from(next(5)).unwrap()])
+        .collect();
+    let (base_fill, head_fill) = match change {
+        0 => (String::new(), String::new()),
+        1 => (String::new(), fill),
+        _ => (fill, String::new()),
+    };
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(
+        root.join("a.ts"),
+        format!("{base_fill}{LONG_COMMENT_BLOCK}"),
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let path = if change == 0 {
+        git(root, &["mv", "a.ts", "z.ts"]);
+        "z.ts"
+    } else {
+        "a.ts"
+    };
+    let mut lines: Vec<&str> = LONG_COMMENT_BLOCK.lines().collect();
+    lines[2] = third;
+    fs::write(
+        root.join(path),
+        format!("{head_fill}{}\n", lines.join("\n")),
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+
+    let copies = |fill: &str| fill.matches(OLD_BLOCK).count();
+    BlockCase {
+        anchor: format!("{path}:{}", head_fill.lines().count().saturating_add(2)),
+        copies_added: copies(&head_fill).saturating_sub(copies(&base_fill)),
+        findings: staged_findings(root, "comment-max-block-words"),
+    }
+}
+
+#[test]
+fn diff_only_never_reports_old_debt_touched_without_growing() {
+    let same_count = "// Two lines of a comment block that keeps moving on and on.";
+    for seed in 0..16 {
+        let case = old_block_case(seed, same_count);
+        // Each copy is new. Git may report the old block instead.
+        assert_eq!(
+            case.findings.len(),
+            case.copies_added,
+            "seed {seed}: {case:?}"
+        );
+    }
+}
+
+#[test]
+fn diff_only_always_reports_old_debt_that_grew() {
+    let longer = "// Two lines of a comment block that keeps going on and on again.";
+    for seed in 0..16 {
+        let case = old_block_case(seed, longer);
+        assert!(
+            case.findings.contains(&case.anchor),
+            "seed {seed}: {case:?}"
+        );
+    }
+}
+
+/// Counter-example: git pairs an inserted copy with the old block.
+/// The old block then looks added: it is reported once.
+#[test]
+fn diff_only_reports_the_old_block_when_git_pairs_a_copy_with_it() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.ts"), LONG_COMMENT_BLOCK).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    let same_count = "// Two lines of a comment block that keeps moving on and on.";
+    let mut lines: Vec<&str> = LONG_COMMENT_BLOCK.lines().collect();
+    lines[2] = same_count;
+    fs::write(
+        root.join("a.ts"),
+        format!("{OLD_BLOCK}{}\n", lines.join("\n")),
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    assert_eq!(staged_findings(root, "comment-max-block-words"), ["a.ts:6"]);
+}
+
+#[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     // A TypeScript project with a tsconfig.json but no typescript-go API package
     // in its node_modules is every repo you clone. comply diagnoses that gap
@@ -762,6 +937,99 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
         assert_eq!(files.len(), 1, "{rule}: {stdout}");
         assert!(files[0].ends_with("b.ts"), "{rule}: {stdout}");
     }
+}
+
+/// `path:line` of each `rule` finding in a staged `--diff-only` run.
+fn staged_findings(root: &std::path::Path, rule: &str) -> Vec<String> {
+    let out = common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let findings: Vec<serde_json::Value> =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    findings
+        .iter()
+        .filter(|f| f["ruleId"] == rule)
+        .map(|f| format!("{}:{}", f["path"].as_str().unwrap_or_default(), f["line"]))
+        .collect()
+}
+
+/// Commits `b.ts` as `before`, then stages it as `after`.
+fn stage_b_over(before: &str, after: &str) -> TempDir {
+    let dir = repo_with_committed_original_8611();
+    let root = dir.path();
+    fs::write(root.join("b.ts"), before).unwrap();
+    git(root, &["add", "b.ts"]);
+    git(root, &["commit", "-qm", "b"]);
+    fs::write(root.join("b.ts"), after).unwrap();
+    git(root, &["add", "b.ts"]);
+    dir
+}
+
+#[test]
+fn diff_only_drops_an_old_copy_touched_inside() {
+    let copy = duplicated_module_8611();
+    let reindented = copy.replacen("  const value_3 ", "    const value_3 ", 1);
+    let dir = stage_b_over(&copy, &reindented);
+    assert_eq!(
+        staged_findings(dir.path(), "no-duplicate-function"),
+        [""; 0]
+    );
+}
+
+#[test]
+fn diff_only_keeps_a_copy_made_inside_an_old_function() {
+    let copy = duplicated_module_8611();
+    let different = copy.replacen("value_0 + value_24", "value_0 - value_24", 1);
+    let dir = stage_b_over(&different, &copy);
+    assert_eq!(
+        staged_findings(dir.path(), "no-duplicate-function").len(),
+        1
+    );
+}
+
+#[test]
+fn diff_only_follows_a_renamed_copy_to_its_base() {
+    let copy = duplicated_module_8611();
+    let dir = stage_b_over(&copy, &copy);
+    let root = dir.path();
+    git(root, &["mv", "b.ts", "c.ts"]);
+    let reindented = copy.replacen("  const value_3 ", "    const value_3 ", 1);
+    fs::write(root.join("c.ts"), reindented).unwrap();
+    git(root, &["add", "c.ts"]);
+    assert_eq!(staged_findings(root, "no-duplicate-function"), [""; 0]);
+}
+
+/// A two-line comment; `tail` ends its second line.
+fn retry_note(tail: &str) -> String {
+    format!(
+        "// Retry budget reasoning: the upstream billing gateway throttles bursts above forty\n\
+         // requests, so invoices travel in windows of eight {tail}\n\
+         export const windowSize = 8;\n"
+    )
+}
+
+#[test]
+fn diff_only_drops_an_old_comment_copy_touched_on_its_tail() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let note = retry_note("with a pause between them.");
+    fs::write(root.join("a.ts"), &note).unwrap();
+    fs::write(root.join("b.ts"), &note).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(
+        root.join("b.ts"),
+        retry_note("with a long pause between them."),
+    )
+    .unwrap();
+    git(root, &["add", "b.ts"]);
+    assert_eq!(staged_findings(root, "no-duplicate-comments"), [""; 0]);
 }
 
 /// A one-crate workspace holding `files` (path, content).

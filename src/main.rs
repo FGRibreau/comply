@@ -23,6 +23,7 @@ mod clone_detection;
 mod comment_duplicate_detection;
 mod config;
 mod diagnostic;
+mod diff_baseline;
 mod engine;
 mod explain;
 mod files;
@@ -88,6 +89,12 @@ fn main() -> ExitCode {
 /// purpose and knows the remedy for, so it gets that remedy. Anything else is
 /// unexpected and asks for a bug report.
 fn failure_message(e: &anyhow::Error) -> String {
+    let unreadable = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<diff_baseline::BaseUnreadable>());
+    if let Some(unreadable) = unreadable {
+        return format!("comply: {unreadable}");
+    }
     match e
         .chain()
         .find_map(|cause| cause.downcast_ref::<toolchain::ToolchainError>())
@@ -637,7 +644,9 @@ fn lint_with_rules(
     let (diagnostics, clean_files) = if filter.iter().any(|id| rule_requires_subprocess(id)) {
         let type_aware = filter.iter().any(|id| rule_requires_type_aware(id));
         let mut timings = Timings::default();
-        collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?
+        let (diags, clean, _project) =
+            collect_all_diagnostics(&discovered, &config, &mut timings, type_aware, false)?;
+        (diags, clean)
     } else {
         let all_refs: Vec<&SourceFile> = discovered.iter().collect();
         let project = std::sync::Arc::new(crate::project::ProjectCtx::load(&all_refs, &config));
@@ -714,7 +723,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
 
-    let (diagnostics, clean_files) = collect_all_diagnostics(
+    let (diagnostics, clean_files, project) = collect_all_diagnostics(
         &discovered,
         &config,
         &mut timings,
@@ -736,6 +745,14 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             diag.path = std::sync::Arc::from(normalised);
         }
         changed_lines::retain_in_diff(&mut after_suppressions, &changed, &paths_root);
+        let scope = diff_baseline::Scope {
+            mode: &mode,
+            changed: &changed,
+            root: &paths_root,
+            config: &config,
+            project: &project,
+        };
+        diff_baseline::drop_old_debt(&mut after_suppressions, &scope)?;
     }
     if cli.fix {
         let rewritten = fix::rewrite_copy(&mut after_suppressions, &paths_root);
@@ -811,6 +828,13 @@ fn is_exempt_barrel_entry_point(
         || project.is_declared_entry_barrel(diagnostic.path.as_ref())
 }
 
+/// Findings, the files found clean, and the project linted.
+type Collected = (
+    Vec<Diagnostic>,
+    FxHashSet<std::path::PathBuf>,
+    std::sync::Arc<crate::project::ProjectCtx>,
+);
+
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
 fn collect_all_diagnostics(
     discovered: &[SourceFile],
@@ -818,7 +842,7 @@ fn collect_all_diagnostics(
     timings: &mut Timings,
     type_aware: bool,
     is_partial: bool,
-) -> Result<(Vec<Diagnostic>, FxHashSet<std::path::PathBuf>)> {
+) -> Result<Collected> {
     let by_lang = partition_by_language(discovered);
     let mut diagnostics = Vec::with_capacity(discovered.len());
 
@@ -1008,7 +1032,7 @@ fn collect_all_diagnostics(
     diagnostics.retain(|d| !is_exempt_barrel_entry_point(d, &project));
 
     let clean_files = project.clean_files_snapshot();
-    Ok((diagnostics, clean_files))
+    Ok((diagnostics, clean_files, project))
 }
 
 /// Drop subprocess diagnostics (oxlint, clippy) the user disabled: the
