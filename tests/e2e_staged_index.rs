@@ -604,6 +604,24 @@ fn s1b_an_empty_git_file_keeps_the_root_config() {
     gate(root).assert_finding("must be >= 5");
 }
 
+// A `.git` file naming no repository is no root.
+#[test]
+fn a_forged_git_file_keeps_the_root_config() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("comply.toml", STRICT_HPA_TOML)]);
+    stage(
+        root,
+        &[(
+            "sub/hpa.yaml",
+            &hpa("kind: HorizontalPodAutoscaler", "  minReplicas: 3"),
+        )],
+    );
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    write(root, "sub/.git", "gitdir: ../elsewhere\n");
+    gate(root).assert_finding("must be >= 5");
+}
+
 // Only an index submodule may cut the config search.
 #[test]
 fn a_judged_file_under_a_nested_repository_is_refused() {

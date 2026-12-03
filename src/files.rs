@@ -266,9 +266,12 @@ fn ancestors_up_to(
 
 /// Where `ancestors` reach their repository's root, if they do.
 fn repo_root_among(ancestors: &[&Path]) -> Option<usize> {
-    ancestors
-        .iter()
-        .position(|dir| dir.join(".git").exists() && is_repo_root(dir))
+    ancestors.iter().position(|dir| cuts_search(dir))
+}
+
+/// Whether a config search stops at `dir`, a repository root.
+fn cuts_search(dir: &Path) -> bool {
+    dir.join(".git").exists() && is_repo_root(dir)
 }
 
 /// Makes `dir` a git repository, for tests.
@@ -884,7 +887,7 @@ impl Divergence {
         Ok(policy)
     }
 
-    /// Refuses judged files under a nested, non-submodule `.git`.
+    /// Refuses judged files under a nested repository, no submodule.
     /// git commits them, but comply's searches would stop there.
     /// Only the index's submodules bound a staged run.
     fn refuse_nested(&self) -> Result<()> {
@@ -896,10 +899,11 @@ impl Divergence {
             .iter()
             .filter_map(|path| {
                 let inside = self.inside(path)?;
-                let nested = inside.ancestors().skip(1).find(|dir| {
-                    let has_git = self.top.join(dir).join(".git").symlink_metadata().is_ok();
-                    !dir.as_os_str().is_empty() && has_git
-                })?;
+                let nested = inside
+                    .ancestors()
+                    .skip(1)
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .find(|dir| cuts_search(&self.top.join(dir)))?;
                 let is_submodule = self
                     .judged
                     .get(nested)
