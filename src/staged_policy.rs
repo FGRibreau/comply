@@ -838,6 +838,13 @@ impl DiskClosure {
         &self.named_dirs
     }
 
+    /// Whether the member `inside` is a tsconfig.
+    pub(crate) fn is_tsconfig(&self, inside: &Path) -> bool {
+        self.members
+            .get(&self.real_top.join(inside))
+            .is_some_and(|member| member.format == Format::Tsconfig)
+    }
+
     /// Why the untracked member `inside` may not set the policy.
     /// `None` when it neither narrows nor loosens what is tracked.
     /// `unindexed` holds every untracked member; `judged`, absolute paths.

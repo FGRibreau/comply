@@ -5929,6 +5929,8 @@ fn refuses_the_untracked(root: &std::path::Path, args: &[&str], path: &str) {
         stderr.contains("git does not track it"),
         "{args:?}: {stderr}"
     );
+    // `generated` vouches for tsconfigs only. The remedy omits it.
+    assert!(!stderr.contains("generated"), "{args:?}: {stderr}");
 }
 
 /// A nested ternary, which `no-nested-ternary` reports.

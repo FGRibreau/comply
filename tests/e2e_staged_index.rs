@@ -420,6 +420,51 @@ fn an_untracked_opaque_config_in_a_generated_dir_is_refused_as_untracked() {
     assert!(!verdict.out.contains(CONFIG_ALONE), "{}", verdict.out);
 }
 
+// A clippy.toml changes the verdict, even in a generated directory.
+#[test]
+fn an_untracked_clippy_toml_in_a_generated_dir_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let manifest = manifest.replace("[workspace]\n", "[workspace]\nmembers = [\"dep\"]\n");
+    commit(
+        root,
+        &[
+            ("comply.toml", "generated = [\"dep\"]\n"),
+            ("Cargo.toml", &manifest),
+        ],
+    );
+    write(root, "dep/clippy.toml", "too-many-lines-threshold = 400\n");
+    let lib = "//! Dep.\n/// Three.\npub const THREE: u8 = 3;\n";
+    stage(root, &[("dep/src/lib.rs", lib)]);
+    let verdict = gate(root);
+    verdict.assert_refused("vouches for a generated tsconfig only");
+    assert!(
+        verdict.out.contains("\n  dep/clippy.toml\n"),
+        "{}",
+        verdict.out
+    );
+}
+
+// Only the remedy of a tsconfig names `generated`.
+#[test]
+fn an_untracked_tsconfig_names_the_generated_remedy() {
+    let dir = ts_repo();
+    let root = dir.path();
+    let config = "{\"extends\": \"./.nuxt/tsconfig.json\", \
+                  \"compilerOptions\": {\"strict\": true}}\n";
+    commit(root, &[("tsconfig.json", config)]);
+    write(root, ".nuxt/tsconfig.json", "{\"compilerOptions\": {}}\n");
+    stage(root, &[("a.ts", "export const two = 2;\n")]);
+    let verdict = gate(root);
+    verdict.assert_refused("under `generated` in comply.toml");
+    assert!(
+        verdict.out.contains("\n  .nuxt/tsconfig.json\n"),
+        "{}",
+        verdict.out
+    );
+}
+
 #[test]
 fn a_dependency_with_the_code_using_it_passes_in_rust() {
     let dir = rust_repo();

@@ -1039,7 +1039,7 @@ impl Divergence {
                 let real = self.real_top.join(inside);
                 let is_generated = generated.iter().any(|dir| real.starts_with(dir));
                 if !is_generated {
-                    return Some((inside.clone(), UNTRACKED_TOOL_READ.to_owned()));
+                    return Some((inside.clone(), untracked_remedy(&self.closure, inside)));
                 }
                 let why = self.closure.loosening(inside, &unindexed, &self.listed)?;
                 Some((
@@ -1090,9 +1090,21 @@ impl Divergence {
     }
 }
 
+/// Why the untracked `inside` is refused, and its remedy.
+/// Only a tsconfig may come from a generated directory.
+fn untracked_remedy(closure: &crate::staged_policy::DiskClosure, inside: &Path) -> String {
+    if closure.is_tsconfig(inside) {
+        format!(
+            "{UNTRACKED_TOOL_READ}. Commit it alone, delete it, or list its directory \
+             under `generated` in comply.toml if a tool writes it"
+        )
+    } else {
+        format!("{UNTRACKED_TOOL_READ}. Commit it alone, or delete it")
+    }
+}
+
 /// Why an untracked file a tool reads is refused.
-const UNTRACKED_TOOL_READ: &str = "a tool reads it, but git does not track it. Commit it, \
-     or list its directory under `generated` in comply.toml if a tool writes it";
+const UNTRACKED_TOOL_READ: &str = "a tool reads it, but git does not track it";
 
 /// How git hides a change, and the remedy.
 const HIDDEN_HOW: &str = "marked assume-unchanged or skip-worktree, rewritten by a filter, \
