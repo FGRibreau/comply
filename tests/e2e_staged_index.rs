@@ -765,6 +765,60 @@ fn a_staged_fix_is_refused() {
 
 // F6: cargo runs no wrapper and no other rustc.
 
+/// A wrapper that leaves `marker`, then runs the real command.
+#[cfg(unix)]
+fn wrapper(dir: &Path, marker: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("wrapper.sh");
+    let script = format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", marker.display());
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inherited_rustc_wrapper_never_runs() {
+    let dir = rust_repo();
+    let root = dir.path();
+    let outside = TempDir::new().unwrap();
+    let marker = outside.path().join("ran");
+    let script = wrapper(outside.path(), &marker);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    let env = [
+        ("RUSTC_WRAPPER", script.as_str()),
+        ("CARGO_BUILD_RUSTC_WRAPPER", script.as_str()),
+        ("RUSTC_WORKSPACE_WRAPPER", script.as_str()),
+    ];
+    gate_with(root, &[], &env).assert_finding("clippy::len_zero");
+    assert!(!marker.exists(), "the wrapper ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rustc_wrapper_in_cargo_config_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    let outside = TempDir::new().unwrap();
+    let marker = outside.path().join("ran");
+    let script = wrapper(outside.path(), &marker);
+    let config = format!("[build]\nrustc-wrapper = \"{script}\"\n");
+    commit(root, &[(".cargo/config.toml", &config)]);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused("build.rustc-wrapper");
+    assert!(!marker.exists(), "the wrapper ran");
+}
+
+#[test]
+fn a_toolchain_path_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    let pinned = "[toolchain]\npath = \"/nonexistent/toolchain\"\n";
+    commit(root, &[("rust-toolchain.toml", pinned)]);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused("toolchain.path");
+}
+
 #[test]
 fn a_toolchain_file_staged_with_code_is_refused() {
     let dir = rust_repo();

@@ -7,6 +7,7 @@ mod all_lints;
 pub(crate) mod config_writer;
 mod provenance;
 mod remap;
+mod rustup;
 mod schema;
 
 use anyhow::{Context, Result};
@@ -36,8 +37,7 @@ const CLIPPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600)
 /// Whether `cargo clippy` runs, probed once per process.
 pub fn is_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE
-        .get_or_init(|| crate::runner_helpers::probe_binary("cargo", &["clippy", "--version"]))
+    *AVAILABLE.get_or_init(|| probe_cargo_tool("cargo-clippy", &["--version"]))
 }
 
 /// Clippy findings on `files`, remapped to comply rules.
@@ -55,7 +55,7 @@ pub fn lint_files(
     if files.is_empty() {
         return Ok(vec![]);
     }
-    refuse_lint_level_rustflags()?;
+    refuse_hiding_cargo_configs()?;
     let bindings = crate::rules::collect_clippy_bindings();
     let remap = remap::build_table(&bindings);
     let lint_args = lint_args(&bindings, config);
@@ -344,32 +344,137 @@ pub(crate) fn use_sqlx_query_cache(cmd: &mut Command, workspace: &Path) {
     }
 }
 
-/// The variables through which cargo hands rustc extra flags.
-const RUSTFLAGS_VARS: [&str; 3] = [
+/// The variables that change what cargo builds with.
+/// Rustc flags may hide findings.
+/// Wrappers, compilers and toolchains may skip clippy.
+const BUILD_ENV_VARS: [&str; 11] = [
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO",
+    "RUSTC",
+    "CARGO_BUILD_RUSTC",
 ];
 
-/// Drops the rustc flags the caller's environment sets.
-/// A `-Awarnings` there would hide every finding.
-pub(crate) fn drop_inherited_rustflags(cmd: &mut Command) {
-    let per_target = std::env::vars_os()
+/// Clears the wrappers a cargo config sets.
+/// cargo-clippy sets its own workspace wrapper through the environment.
+/// That one wins over a config.
+pub(crate) const NO_WRAPPERS: [&str; 4] = [
+    "--config",
+    "build.rustc-wrapper=\"\"",
+    "--config",
+    "build.rustc-workspace-wrapper=\"\"",
+];
+
+/// Drops what the caller's environment sets for cargo's builds.
+/// Per-target rustflags and aliases go too.
+fn drop_inherited_build_env(cmd: &mut Command) {
+    let inherited = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
-        .filter(|key| key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
-    for key in RUSTFLAGS_VARS
+        .filter(|key| {
+            let is_per_target = key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS");
+            is_per_target || key.starts_with("CARGO_ALIAS_")
+        });
+    for key in BUILD_ENV_VARS
         .map(str::to_owned)
         .into_iter()
-        .chain(per_target)
+        .chain(inherited)
     {
         cmd.env_remove(key);
     }
 }
 
-/// Refuses the cargo configs whose rustflags hide findings.
+/// `program args` for `workspace`, deaf to the caller's cargo setup.
+/// `program` is the tool itself, never an alias cargo resolves.
+/// The toolchain is the one `workspace` pins.
+pub(crate) fn cargo_command(
+    program: &str,
+    args: &[&str],
+    workspace: &Path,
+) -> Result<Command, crate::toolchain::ToolchainError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    drop_inherited_build_env(&mut cmd);
+    rustup::pin_toolchain(&mut cmd, workspace)?;
+    Ok(cmd)
+}
+
+/// Whether `program args` succeeds, run as for the current directory.
+/// A toolchain comply refuses counts as present.
+/// The run then names why it refuses.
+pub(crate) fn probe_cargo_tool(program: &str, args: &[&str]) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Ok(mut cmd) = cargo_command(program, args, &cwd) else {
+        return true;
+    };
+    let probe = crate::runner_helpers::PROBE_TIMEOUT;
+    crate::runner_helpers::run_bounded(&mut cmd, probe, program)
+        .ok()
+        .flatten()
+        .is_some_and(|out| out.status.success())
+}
+
+/// Refuses the cargo configs that could hide findings.
+/// Their rustflags may allow lints; their compiler may skip clippy.
+pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
+    let found = hiding_configs()?;
+    let mut remedies = Vec::new();
+    if !found.project.is_empty() {
+        remedies.push(format!(
+            "{}: set lint levels in the [lints] table of Cargo.toml instead",
+            found.project.join(", ")
+        ));
+    }
+    if !found.global.is_empty() {
+        remedies.push(format!(
+            "{}: this global config reaches every project, so drop these flags from it",
+            found.global.join(", ")
+        ));
+    }
+    let mut reasons = Vec::new();
+    if !remedies.is_empty() {
+        reasons.push(format!(
+            "these cargo configs allow or cap lints in rustflags, so clippy would hide \
+             findings. {}",
+            remedies.join(". ")
+        ));
+    }
+    if !found.swapping.is_empty() {
+        reasons.push(format!(
+            "these cargo configs swap or wrap the compiler, so clippy could be skipped: {}. \
+             Drop these keys, since comply runs cargo's own compiler",
+            found.swapping.join(", ")
+        ));
+    }
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(crate::toolchain::ToolchainError::Unusable {
+        what: reasons.join(". "),
+    }
+    .into())
+}
+
+/// What cargo's configs set that could hide findings.
+#[derive(Default)]
+struct HidingConfigs {
+    /// Repository configs whose rustflags allow or cap lints.
+    project: Vec<String>,
+    /// The global config, when its rustflags do.
+    global: Vec<String>,
+    /// Configs that swap or wrap the compiler.
+    swapping: Vec<String>,
+}
+
+/// Reads the cargo configs cargo would read.
 /// Cargo reads one in each directory above its cwd.
 /// It then reads the one in `CARGO_HOME`, the global one.
-pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
+fn hiding_configs() -> Result<HidingConfigs> {
     let cwd = std::env::current_dir().context("failed to read the current directory")?;
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -382,13 +487,9 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
         .map(|dir| dir.join(".cargo"))
         .chain(home.clone())
         .filter(|dir| seen.insert(dir.clone()));
-    let (mut project, mut global) = (Vec::new(), Vec::new());
+    let mut found = HidingConfigs::default();
     for dir in dirs {
-        let found = if home.as_ref() == Some(&dir) {
-            &mut global
-        } else {
-            &mut project
-        };
+        let is_global = home.as_ref() == Some(&dir);
         for path in [dir.join("config"), dir.join("config.toml")] {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
@@ -398,39 +499,50 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
                 }
             };
             // Cargo itself refuses a config it cannot parse.
-            let flags = text
-                .parse::<toml::Table>()
-                .map(|config| hiding_flags(&config))
-                .unwrap_or_default();
-            if !flags.is_empty() {
-                found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
+            if let Ok(config) = text.parse::<toml::Table>() {
+                found.note(&path, &config, is_global);
             }
         }
     }
-    let mut remedies = Vec::new();
-    if !project.is_empty() {
-        remedies.push(format!(
-            "{}: set lint levels in the [lints] table of Cargo.toml instead",
-            project.join(", ")
-        ));
+    Ok(found)
+}
+
+impl HidingConfigs {
+    /// Notes the settings of `config` that could hide findings.
+    fn note(&mut self, path: &Path, config: &toml::Table, is_global: bool) {
+        let flags = hiding_flags(config);
+        let listed = if is_global {
+            &mut self.global
+        } else {
+            &mut self.project
+        };
+        if !flags.is_empty() {
+            listed.push(format!("{} ({})", path_line(path), flags.join(" ")));
+        }
+        let keys = swapping_keys(config);
+        if !keys.is_empty() {
+            let named = format!("{} ({})", path_line(path), keys.join(", "));
+            self.swapping.push(named);
+        }
     }
-    if !global.is_empty() {
-        remedies.push(format!(
-            "{}: this global config reaches every project, so drop these flags from it",
-            global.join(", ")
-        ));
-    }
-    if remedies.is_empty() {
-        return Ok(());
-    }
-    Err(crate::toolchain::ToolchainError::Unusable {
-        what: format!(
-            "these cargo configs allow or cap lints in rustflags, so clippy would hide \
-             findings. {}",
-            remedies.join(". ")
-        ),
-    }
-    .into())
+}
+
+/// The `build` keys that swap or wrap cargo's compiler.
+/// A wrapper may skip clippy-driver. A compiler may be any binary.
+const SWAPPING_KEYS: [&str; 3] = ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"];
+
+/// The swapping keys a cargo config sets.
+/// An empty string sets nothing.
+fn swapping_keys(config: &toml::Table) -> Vec<String> {
+    let build = config.get("build").and_then(toml::Value::as_table);
+    SWAPPING_KEYS
+        .iter()
+        .filter(|key| {
+            let setting = build.and_then(|build| build.get(**key));
+            setting.is_some_and(|setting| setting.as_str() != Some(""))
+        })
+        .map(|key| format!("build.{key}"))
+        .collect()
 }
 
 /// The flags in a cargo config's rustflags that hide findings.
@@ -501,13 +613,13 @@ fn invoke_clippy(
     pass: Pass,
 ) -> Result<std::process::Output> {
     let manifest = workspace.join(MANIFEST);
-    let mut cmd = Command::new("cargo");
-    cmd.arg(if pass == Pass::Check {
-        "check"
+    // Cargo's own `check` wins over any alias of that name.
+    let mut cmd = if pass == Pass::Check {
+        cargo_command("cargo", &["check"], workspace)?
     } else {
-        "clippy"
-    });
-    cmd.args(packages);
+        cargo_command("cargo-clippy", &["clippy"], workspace)?
+    };
+    cmd.args(packages).args(NO_WRAPPERS);
     cmd.args([
         "--all-targets",
         // One failed crate must not hide an unrelated one.
@@ -531,7 +643,6 @@ fn invoke_clippy(
     let (key, val) = config_writer::env_var_for_dir(clippy_conf_dir);
     cmd.env(key, val);
     use_sqlx_query_cache(&mut cmd, workspace);
-    drop_inherited_rustflags(&mut cmd);
 
     let tool = format!("`cargo clippy` for {}", path_line(&manifest));
     let Some(output) = crate::runner_helpers::run_bounded(&mut cmd, CLIPPY_TIMEOUT, &tool)? else {
@@ -664,14 +775,9 @@ struct Layout {
 /// The members of `workspace`, and where cargo builds them.
 fn workspace_layout(workspace: &Path) -> Result<Layout> {
     let manifest = workspace.join(MANIFEST);
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "metadata",
-        "--no-deps",
-        "--format-version=1",
-        "--manifest-path",
-    ])
-    .arg(&manifest);
+    let mut cmd = cargo_command("cargo", &["metadata"], workspace)?;
+    cmd.args(["--no-deps", "--format-version=1", "--manifest-path"])
+        .arg(&manifest);
     let output = crate::runner_helpers::run_bounded(&mut cmd, METADATA_TIMEOUT, "cargo metadata")?;
     let unusable = |detail: String| crate::toolchain::ToolchainError::Unusable {
         what: format!(
@@ -1094,6 +1200,21 @@ mod tests {
             ["-Aunused", "--cap-lints=warn", "--allow=dead_code"],
             "{flags:?}"
         );
+    }
+
+    // A compiler or a wrapper there could skip clippy.
+    #[test]
+    fn swapping_keys_are_the_compiler_and_its_wrappers() {
+        let config: toml::Table = "[build]\nrustc = \"r\"\nrustc-wrapper = \"w\"\n\
+             rustc-workspace-wrapper = \"\"\njobs = 2\nrustdoc = \"d\"\n\
+             [target.x]\nrustc-wrapper = \"w\"\n"
+            .parse()
+            .unwrap();
+        let keys = swapping_keys(&config);
+        assert_eq!(keys, ["build.rustc", "build.rustc-wrapper"], "{keys:?}");
+        let workspace: toml::Table = "build.rustc-workspace-wrapper = \"w\"\n".parse().unwrap();
+        let keys = swapping_keys(&workspace);
+        assert_eq!(keys, ["build.rustc-workspace-wrapper"], "{keys:?}");
     }
 
     #[test]

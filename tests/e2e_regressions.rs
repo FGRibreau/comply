@@ -5378,14 +5378,14 @@ fn a_batch_tsgolint_panicked_on_is_unanalyzed() {
 }
 
 // oxlint says it linted none of the batch.
-// An ignore file it read left the file out.
+// No ignore file explains it, under `--no-ignore`.
 #[cfg(unix)]
 #[test]
 fn a_batch_oxlint_left_out_is_unanalyzed() {
     let none = "echo '{\"diagnostics\": [], \"number_of_files\": 0}'";
     let why = [
         "oxlint linted only 0 of the 1 file(s)",
-        "/.eslintignore",
+        "--no-ignore",
         ".complyignore",
     ];
     assert_unanalyzed_batch(none, &[], &why);
@@ -6225,18 +6225,18 @@ fn a_copy_sharing_a_target_is_judged_on_its_own_sources() {
 struct LoggedPass {
     real: std::path::PathBuf,
     log: std::path::PathBuf,
-    /// `PATH` with the logging cargo first.
+    /// `PATH` with the logging cargo-clippy first.
     path: std::ffi::OsString,
 }
 
-/// A cargo in `bin` that logs comply's first clippy pass.
+/// A cargo-clippy in `bin` that logs comply's first clippy pass.
 #[cfg(unix)]
 fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let real = std::env::split_paths(&path)
-        .map(|dir| dir.join("cargo"))
-        .find(|cargo| cargo.is_file())
+        .map(|dir| dir.join("cargo-clippy"))
+        .find(|tool| tool.is_file())
         .unwrap();
     let log = bin.join("log");
     let script = format!(
@@ -6246,9 +6246,9 @@ fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
         log = log.display(),
         real = real.display()
     );
-    let cargo = bin.join("cargo");
-    fs::write(&cargo, script).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let clippy = bin.join("cargo-clippy");
+    fs::write(&clippy, script).unwrap();
+    fs::set_permissions(&clippy, fs::Permissions::from_mode(0o755)).unwrap();
     let mut dirs = vec![bin.to_path_buf()];
     dirs.extend(std::env::split_paths(&path));
     let path = std::env::join_paths(dirs).unwrap();

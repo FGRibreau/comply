@@ -9,7 +9,7 @@
 //!
 //! The runners still own their availability `OnceLock` because each
 //! tool needs its own cached probe — but the BODY of that probe is
-//! now `runner_helpers::probe_binary("cargo", &["shear", "--version"])`,
+//! now `runner_helpers::probe_binary("oxlint", &["--version"])`,
 //! which is one line.
 
 use std::io::{Read, Write};

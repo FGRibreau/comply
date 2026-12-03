@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 use super::schema::CargoMessage;
@@ -365,9 +365,9 @@ fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
 
 /// Has cargo remove `packages`' units for the next pass.
 fn clean(manifest: &Path, packages: &BTreeSet<String>) -> Result<()> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["clean", "--quiet", "--manifest-path"])
-        .arg(manifest);
+    let workspace = manifest.parent().unwrap_or(manifest);
+    let mut cmd = super::cargo_command("cargo", &["clean"], workspace)?;
+    cmd.args(["--quiet", "--manifest-path"]).arg(manifest);
     for package in packages {
         cmd.args(["-p", package]);
     }

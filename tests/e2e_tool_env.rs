@@ -1,0 +1,349 @@
+//! The caller's cargo, rustup or oxlint setup hides no finding.
+//! Each case once skipped a pass, or ran another tool.
+
+mod common;
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+const LEN_ZERO: &str = "pub fn is_none(v: &[u8]) -> bool {\n    v.len() == 0\n}\n";
+
+const MANIFEST: &str =
+    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
+
+/// A `no-useless-rename` finding, which `oxlint --fix` rewrites.
+const USELESS_RENAME: &str =
+    "export function f(o: { a: number }) { const { a: a } = o; return a; }\n";
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git must be on PATH");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A repository at `root`: a `LEN_ZERO` crate, plus `files`.
+/// Everything is staged.
+fn staged_crate(root: &Path, files: &[(&str, &str)]) {
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q"]);
+    let all = [("Cargo.toml", MANIFEST), ("src/lib.rs", LEN_ZERO)];
+    for (path, content) in all.iter().chain(files) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    git(root, &["add", "-A"]);
+}
+
+/// `comply --staged` in `root`, with `envs` set.
+/// Cargo builds beside `root`, so the repository stays clean.
+/// The rustup proxy of `cargo test` sets `RUSTUP_TOOLCHAIN`.
+/// A commit hook's shell does not.
+fn comply_staged(root: &Path, envs: &[(&str, &OsStr)]) -> (Option<i32>, String, String) {
+    let mut cmd = common::comply();
+    cmd.current_dir(root)
+        .env("CARGO_TARGET_DIR", root.with_file_name("target"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .arg("--staged");
+    for (name, value) in envs {
+        cmd.env(name, value);
+    }
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), stdout, stderr)
+}
+
+/// Asserts the run reported the `LEN_ZERO` finding, and only it.
+fn assert_len_zero_found(case: &str, (code, stdout, stderr): &(Option<i32>, String, String)) {
+    assert_eq!(*code, Some(1), "{case}: {stdout}{stderr}");
+    let findings = stdout.matches("clippy::len_zero").count();
+    assert_eq!(findings, 1, "{case}: {stdout}{stderr}");
+}
+
+/// One case: its name, files and variables.
+type Case<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    &'a [(&'a str, &'a OsStr)],
+);
+
+/// An executable shell script at `path`.
+#[cfg(unix)]
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A rustc wrapper that drops clippy-driver, so plain rustc runs.
+const SKIP_CLIPPY: &str = "case \"$1\" in *clippy-driver) shift;; esac\nexec \"$@\"";
+
+// A wrapper that drops clippy-driver once hid every finding.
+#[cfg(unix)]
+#[test]
+fn a_wrapper_from_the_environment_skips_no_finding() {
+    for var in [
+        "RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let wrapper = dir.path().join("skip-clippy");
+        script(&wrapper, SKIP_CLIPPY);
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[]);
+        let run = comply_staged(&repo, &[(var, wrapper.as_os_str())]);
+        assert_len_zero_found(var, &run);
+    }
+}
+
+// An alias once ran another command under a tool's name.
+#[test]
+fn a_cargo_alias_stands_in_for_no_tool() {
+    let cases: [Case<'_>; 4] = [
+        (
+            "clippy alias in config",
+            &[(".cargo/config.toml", "[alias]\nclippy = \"check\"\n")],
+            &[],
+        ),
+        (
+            "CARGO_ALIAS_CLIPPY",
+            &[],
+            &[("CARGO_ALIAS_CLIPPY", OsStr::new("check"))],
+        ),
+        (
+            "shear alias in config",
+            &[(".cargo/config.toml", "[alias]\nshear = \"help\"\n")],
+            &[],
+        ),
+        (
+            "CARGO_ALIAS_SHEAR",
+            &[],
+            &[("CARGO_ALIAS_SHEAR", OsStr::new("help"))],
+        ),
+    ];
+    for (case, files, envs) in cases {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, files);
+        assert_len_zero_found(case, &comply_staged(&repo, envs));
+    }
+}
+
+// Cargo's own `check` wins over an alias of that name.
+// A denied lint makes comply run that pass.
+#[test]
+fn a_check_alias_is_shadowed_by_cargo_check() {
+    let denied = format!("#![deny(clippy::len_zero)]\n{LEN_ZERO}");
+    let check = OsStr::new("metadata --no-deps --format-version=1");
+    let cases: [Case<'_>; 2] = [
+        (
+            "check alias in config",
+            &[
+                ("src/lib.rs", denied.as_str()),
+                (
+                    ".cargo/config.toml",
+                    "[alias]\ncheck = \"metadata --no-deps --format-version=1\"\n",
+                ),
+            ],
+            &[],
+        ),
+        (
+            "CARGO_ALIAS_CHECK",
+            &[("src/lib.rs", denied.as_str())],
+            &[("CARGO_ALIAS_CHECK", check)],
+        ),
+    ];
+    for (case, files, envs) in cases {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, files);
+        assert_len_zero_found(case, &comply_staged(&repo, envs));
+    }
+}
+
+// The caller's compiler or cargo may be any binary.
+// It never runs, even one that passes through.
+#[cfg(unix)]
+#[test]
+fn a_compiler_from_the_environment_never_runs() {
+    for (var, real) in [
+        ("RUSTC", "rustc"),
+        ("CARGO_BUILD_RUSTC", "rustc"),
+        ("CARGO", "cargo"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let ran = dir.path().join("ran");
+        let impostor = dir.path().join("impostor");
+        script(
+            &impostor,
+            &format!("touch '{}'\nexec {real} \"$@\"", ran.display()),
+        );
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[]);
+        let run = comply_staged(&repo, &[(var, impostor.as_os_str())]);
+        assert_len_zero_found(var, &run);
+        assert!(!ran.exists(), "{var} ran the impostor");
+    }
+}
+
+// The caller's toolchain may be a directory of fakes.
+#[cfg(unix)]
+#[test]
+fn a_toolchain_from_the_environment_does_not_apply() {
+    let dir = TempDir::new().unwrap();
+    let toolchain = dir.path().join("toolchain");
+    for tool in ["cargo", "cargo-clippy", "clippy-driver", "rustc"] {
+        script(&toolchain.join("bin").join(tool), "exit 0");
+    }
+    let repo = dir.path().join("repo");
+    staged_crate(&repo, &[]);
+    let run = comply_staged(&repo, &[("RUSTUP_TOOLCHAIN", toolchain.as_os_str())]);
+    assert_len_zero_found("RUSTUP_TOOLCHAIN", &run);
+}
+
+// A cargo config's compiler or wrapper is refused by key.
+// cargo-shear once ran it before that refusal.
+#[cfg(unix)]
+#[test]
+fn a_compiler_in_the_cargo_config_is_refused_by_its_key() {
+    for key in ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"] {
+        let dir = TempDir::new().unwrap();
+        let ran = dir.path().join("ran");
+        let tool = dir.path().join("bin/tool");
+        script(&tool, &format!("touch '{}'\nexit 1", ran.display()));
+        let config = format!("[build]\n{key} = \"{}\"\n", tool.display());
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[(".cargo/config.toml", &config)]);
+        let (code, stdout, stderr) = comply_staged(&repo, &[]);
+        assert!(!ran.exists(), "{key} ran: {stdout}{stderr}");
+        assert_eq!(code, Some(2), "{key}: {stdout}{stderr}");
+        assert!(
+            stderr.contains(&format!("(build.{key})")),
+            "{key}: {stderr}"
+        );
+        assert!(stderr.contains(".cargo/config.toml"), "{key}: {stderr}");
+        assert!(!stdout.contains("clippy::len_zero"), "{key}: {stdout}");
+    }
+}
+
+// A toolchain file above the repository is not its own.
+// Its path once broke, or swapped, the whole toolchain.
+#[test]
+fn a_toolchain_file_above_the_repository_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let above = "[toolchain]\npath = \"/nonexistent/toolchain\"\n";
+    fs::write(dir.path().join("rust-toolchain.toml"), above).unwrap();
+    let repo = dir.path().join("repo");
+    staged_crate(&repo, &[]);
+    assert_len_zero_found("above", &comply_staged(&repo, &[]));
+}
+
+/// The toolchain `rustup default` names.
+fn rustup_default() -> String {
+    let output = std::process::Command::new("rustup")
+        .arg("default")
+        .output()
+        .expect("rustup must be on PATH");
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.split_whitespace().next().unwrap().to_owned()
+}
+
+// The repository's toolchain file wins over the caller's choice.
+#[test]
+fn the_repository_toolchain_file_pins_the_channel() {
+    let channel = rustup_default();
+    let legacy = format!("{channel}\n");
+    let toml = format!("[toolchain]\nchannel = \"{channel}\"\n");
+    for (name, text) in [("rust-toolchain", legacy), ("rust-toolchain.toml", toml)] {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[(name, text.as_str())]);
+        let caller = OsStr::new("/nonexistent/toolchain");
+        let run = comply_staged(&repo, &[("RUSTUP_TOOLCHAIN", caller)]);
+        assert_len_zero_found(name, &run);
+    }
+}
+
+// A toolchain named by path runs whatever binaries sit there.
+#[test]
+fn a_toolchain_named_by_path_in_the_repository_is_refused() {
+    for (name, text) in [
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\npath = \"/nonexistent/tc\"\n",
+        ),
+        ("rust-toolchain", "/nonexistent/tc\n"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[(name, text)]);
+        let (code, stdout, stderr) = comply_staged(&repo, &[]);
+        assert_eq!(code, Some(2), "{name}: {stdout}{stderr}");
+        assert!(stderr.contains("toolchain.path"), "{name}: {stderr}");
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+// oxlint --fix reached none of its files.
+// comply names the gap instead of counting a fixer run.
+#[cfg(unix)]
+#[test]
+fn an_oxlint_fix_run_that_left_files_out_is_named() {
+    let (root, _) = common::write_ts_file("a.ts", "export const A = 1;\n");
+    let bin = TempDir::new().unwrap();
+    script(
+        &bin.path().join("oxlint"),
+        "case \"$*\" in\n\
+         *--version*) echo 'Version: 1.90.0';;\n\
+         *--fix*) echo '{\"diagnostics\": [], \"number_of_files\": 0}';;\n\
+         *) echo '{\"diagnostics\": [], \"number_of_files\": 1}';;\n\
+         esac",
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path));
+    let output = common::comply()
+        .current_dir(root.path())
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .args(["--fix", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let gap = "oxlint --fix reached 0 of the 1 file(s)";
+    assert!(stderr.contains(gap), "{stderr}");
+}
+
+// oxlint once read the cwd's .eslintignore, unknown to comply.
+// Its fixer then skipped the file in silence.
+#[test]
+fn oxlint_reads_no_ignore_file_of_its_own() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    common::without_type_aware_rules(root);
+    fs::write(root.join(".eslintignore"), "sub/a.ts\n").unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/.eslintignore"), "other.ts\n").unwrap();
+    fs::write(root.join("sub/a.ts"), USELESS_RENAME).unwrap();
+    let output = common::comply()
+        .current_dir(root)
+        .args(["--fix", "sub"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let fixed = fs::read_to_string(root.join("sub/a.ts")).unwrap();
+    assert!(fixed.contains("const { a } = o"), "{fixed}\n{stderr}");
+    assert!(!stderr.contains("linted only"), "{stderr}");
+}

@@ -9,7 +9,7 @@
 //! raises, so `main` can answer with the remedy instead of a bug-report banner.
 
 /// A toolchain comply requires but cannot use.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ToolchainError {
     /// Absent, and one command installs it.
     #[error("{what}.\nInstall it with: {install_cmd}")]

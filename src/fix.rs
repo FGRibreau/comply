@@ -167,7 +167,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
         .context("failed to generate oxlintrc for --fix run")?;
 
     let mut cmd = Command::new("oxlint");
-    cmd.arg("--fix");
+    cmd.args(["--fix", "--format", "json", crate::oxlint::NO_IGNORE]);
     cmd.arg("-c").arg(config_file.path());
     cmd.arg("--");
     for f in files {
@@ -180,6 +180,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
         // which is the normal case — don't treat it as an error.
         return Err(failed("oxlint --fix", &output).into());
     }
+    crate::oxlint::ensure_all_fixed(&output.stdout, &output.stderr, files.len())?;
     // `config_file` keeps the temp file alive until here so oxlint
     // could read it; dropping it now removes the file from disk.
     drop(config_file);
@@ -204,7 +205,7 @@ fn refuse_divergent_crates(files: &[&SourceFile], divergence: Option<&Divergence
 /// distinct workspace touched by the input files, on the packages that
 /// own them. Returns the successful invocation count.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
-    crate::clippy::refuse_lint_level_rustflags()?;
+    crate::clippy::refuse_hiding_cargo_configs()?;
     let mut runs = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<&Path> = Vec::new();
@@ -252,8 +253,8 @@ fn invoke_clippy_fix(
     files: &[&SourceFile],
 ) -> Result<()> {
     let manifest = workspace.join("Cargo.toml");
-    let mut cmd = Command::new("cargo");
-    cmd.arg("clippy").args(packages);
+    let mut cmd = crate::clippy::cargo_command("cargo-clippy", &["clippy"], workspace)?;
+    cmd.args(packages).args(crate::clippy::NO_WRAPPERS);
     cmd.args([
         "--fix",
         // clippy refuses dirty or staged trees without these.
@@ -268,7 +269,6 @@ fn invoke_clippy_fix(
     let (key, val) = crate::clippy::config_writer::env_var_for_dir(&clippy_conf.dir);
     cmd.env(key, val);
     crate::clippy::use_sqlx_query_cache(&mut cmd, workspace);
-    crate::clippy::drop_inherited_rustflags(&mut cmd);
     cmd.arg("--");
     let bindings = crate::rules::collect_clippy_bindings();
     cmd.args(crate::clippy::lint_args(&bindings, config));

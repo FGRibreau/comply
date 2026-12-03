@@ -359,11 +359,10 @@ fn lint_batch(
             Ok(Vec::new())
         }
         Parsed::Linted(diagnostics, Some(linted)) if linted < batch.len() => {
-            let cwd = std::env::current_dir().unwrap_or_default();
             let why = format!(
-                "oxlint linted only {linted} of the {} file(s) of a batch, without naming them. {}",
-                batch.len(),
-                ignore_remedy(&cwd)
+                "oxlint linted only {linted} of the {} file(s) of a batch, without naming them. \
+                 {LEFT_OUT_REMEDY}",
+                batch.len()
             );
             report_unanalyzed(&why, batch, unanalyzed)?;
             Ok(diagnostics)
@@ -397,20 +396,31 @@ fn budget_remedy(is_type_aware: bool) -> &'static str {
     }
 }
 
-/// The ignore file oxlint reads from `cwd`, and its remedy.
-/// oxlint runs in comply's directory, and reads only that file.
-fn ignore_remedy(cwd: &Path) -> String {
-    let ignore = cwd.join(".eslintignore");
-    if ignore.is_file() {
-        return format!(
-            "It reads {}: drop the pattern that matches them, or list them in .complyignore",
-            crate::output::path_line(&ignore)
-        );
+/// What to do when oxlint leaves files out.
+/// comply passes `--no-ignore`, so no ignore file explains it.
+const LEFT_OUT_REMEDY: &str = "It read no ignore file, under --no-ignore. \
+     List them in .complyignore, or pin another oxlint";
+
+/// The flag that keeps oxlint off every ignore file.
+/// Its `.eslintignore` would drop files comply passed.
+pub(crate) const NO_IGNORE: &str = "--no-ignore";
+
+/// Refuses a `--fix` run that reached fewer than its `files`.
+/// `stdout` holds oxlint's `--format json` report.
+pub(crate) fn ensure_all_fixed(stdout: &[u8], stderr: &[u8], files: usize) -> Result<()> {
+    let parsed = parse_oxlint_output(stdout, stderr, &FxHashMap::default())?;
+    let reached = match parsed {
+        Parsed::Linted(_, reached) => reached,
+        Parsed::Panicked(_) => None,
+    };
+    if reached.is_some_and(|reached| reached >= files) {
+        return Ok(());
     }
-    format!(
-        "It found no {}, the one ignore file it reads. List them in .complyignore",
-        crate::output::path_line(&ignore)
-    )
+    let reached = reached.map_or_else(|| "an unknown number".to_owned(), |n| n.to_string());
+    let what = format!(
+        "oxlint --fix reached {reached} of the {files} file(s) it was given. {LEFT_OUT_REMEDY}"
+    );
+    Err(crate::toolchain::ToolchainError::Unusable { what }.into())
 }
 
 /// The version of the tsgolint oxlint runs, from its `package.json`.
@@ -474,7 +484,7 @@ fn invoke_oxlint(
     type_aware: bool,
 ) -> Result<Option<std::process::Output>> {
     let mut cmd = Command::new("oxlint");
-    cmd.args(["--format", "json"]);
+    cmd.args(["--format", "json", NO_IGNORE]);
     if type_aware {
         cmd.arg("--type-aware");
     }
@@ -840,36 +850,19 @@ mod tests {
         }
     }
 
+    // A fix run must reach every file it was given.
     #[test]
-    fn the_left_out_remedy_names_the_ignore_file_oxlint_reads() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let ignore = dir.path().join(".eslintignore");
-        let absent = ignore_remedy(dir.path());
-        assert!(
-            absent.contains(&format!("no {}", ignore.display())),
-            "{absent}"
-        );
-        std::fs::write(&ignore, "gen.ts\n").unwrap();
-        let present = ignore_remedy(dir.path());
-        assert!(
-            present.contains(&format!("reads {}", ignore.display())),
-            "{present}"
-        );
-        assert!(present.contains(".complyignore"), "{present}");
-    }
-
-    // A newline in the directory name would forge a line.
-    #[test]
-    fn the_left_out_remedy_keeps_the_ignore_path_on_one_line() {
-        let outer = tempfile::TempDir::new().unwrap();
-        let dir = outer.path().join("ws\nerror: forged");
-        std::fs::create_dir(&dir).unwrap();
-        let absent = ignore_remedy(&dir);
-        std::fs::write(dir.join(".eslintignore"), "gen.ts\n").unwrap();
-        let present = ignore_remedy(&dir);
-        for remedy in [absent, present] {
-            assert!(!remedy.contains("\nerror: forged"), "{remedy}");
-            assert!(remedy.contains("ws\\nerror: forged"), "{remedy}");
+    fn a_fix_run_that_left_files_out_is_refused() {
+        let report = |count: &str| format!("{{\"diagnostics\": []{count}}}");
+        assert!(ensure_all_fixed(report(", \"number_of_files\": 2").as_bytes(), b"", 2).is_ok());
+        for (count, reached) in [(", \"number_of_files\": 1", "1"), ("", "an unknown number")] {
+            let refusal = ensure_all_fixed(report(count).as_bytes(), b"", 2).unwrap_err();
+            let message = refusal.to_string();
+            assert!(
+                message.contains(&format!("reached {reached} of the 2")),
+                "{message}"
+            );
+            assert!(message.contains("--no-ignore"), "{message}");
         }
     }
 

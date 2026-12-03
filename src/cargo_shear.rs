@@ -7,12 +7,12 @@
 //! the `[dependencies]` table.
 //!
 //! How it works:
-//! 1. `is_available()` probes `cargo shear --version`. Cached in a
+//! 1. `is_available()` probes `cargo-shear shear --version`. Cached in a
 //!    `OnceLock`.
 //! 2. `lint_files()` finds the workspace root for any `.rs` file in the
 //!    input set (the nearest `Cargo.toml` ancestor) and runs:
 //!
-//!        cargo shear --format=json <workspace>
+//!        cargo-shear shear --format=json <workspace>
 //!
 //! 3. The JSON output is parsed; each "finding" of `code = shear/unused_dependency`
 //!    becomes one comply diagnostic on the offending `Cargo.toml`. The
@@ -27,7 +27,6 @@ use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::diagnostic::{Diagnostic, Severity};
@@ -41,7 +40,8 @@ pub const RULE_ID: &str = "rust-unused-dep";
 /// Cached availability probe for `cargo shear`.
 pub fn is_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| runner_helpers::probe_binary("cargo", &["shear", "--version"]))
+    *AVAILABLE
+        .get_or_init(|| crate::clippy::probe_cargo_tool("cargo-shear", &["shear", "--version"]))
 }
 
 /// Run `cargo shear` on every workspace touched by `files` and return the
@@ -56,6 +56,8 @@ pub fn lint_files(
     if files.is_empty() {
         return Ok(vec![]);
     }
+    // cargo-shear runs cargo, which runs a configured compiler.
+    crate::clippy::refuse_hiding_cargo_configs()?;
     let mut diagnostics = Vec::new();
     let mut roots = FxHashSet::default();
     for f in files {
@@ -81,8 +83,9 @@ fn lint_workspace(
     let is_rust = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
     let how = "had cargo-shear read them";
     crate::files::refuse_divergent_under(divergence, workspace, is_rust, how)?;
-    let mut cmd = Command::new("cargo");
-    cmd.args(["shear", "--format=json"]).current_dir(workspace);
+    // cargo-shear itself, so no alias stands in for it.
+    let mut cmd = crate::clippy::cargo_command("cargo-shear", &["shear"], workspace)?;
+    cmd.arg("--format=json").current_dir(workspace);
     let tool = format!("`cargo shear` in {}", crate::output::path_line(workspace));
     let unusable = |failure: String| crate::toolchain::ToolchainError::Unusable {
         what: format!(
