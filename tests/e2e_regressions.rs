@@ -5917,6 +5917,21 @@ fn refuses_the_divergent(root: &std::path::Path, args: &[&str], path: &str, why:
     assert!(stderr.contains(why), "{args:?}: {stderr}");
 }
 
+/// comply refuses `args`, naming the untracked `path` a tool reads.
+fn refuses_the_untracked(root: &std::path::Path, args: &[&str], path: &str) {
+    let (code, stdout, stderr) = comply_in(root, args);
+    assert_eq!(code, Some(2), "{args:?}: {stdout}{stderr}");
+    assert!(!stdout.contains("all clear"), "{args:?}: {stdout}");
+    assert!(
+        stderr.contains(&format!("\n  {path}\n")),
+        "{args:?}: {stderr}"
+    );
+    assert!(
+        stderr.contains("git does not track it"),
+        "{args:?}: {stderr}"
+    );
+}
+
 /// A nested ternary, which `no-nested-ternary` reports.
 const NESTED_TERNARY: &str = "export const two = a ? b ? 1 : 2 : 3;\n";
 
@@ -5978,7 +5993,7 @@ fn an_untracked_clippy_toml_is_refused() {
     let dir = crate_with_a_staged_change();
     let root = dir.path();
     fs::write(root.join("clippy.toml"), "too-many-lines-threshold = 400\n").unwrap();
-    refuses_the_divergent(root, &["--staged"], "clippy.toml", TO_DECIDE);
+    refuses_the_untracked(root, &["--staged"], "clippy.toml");
 }
 
 // cargo reads an untracked `.cargo/config.toml` for its flags.
@@ -5989,7 +6004,7 @@ fn an_untracked_cargo_config_is_refused() {
     fs::create_dir(root.join(".cargo")).unwrap();
     let config = "[build]\nrustflags = [\"--cfg\", \"fixture\"]\n";
     fs::write(root.join(".cargo/config.toml"), config).unwrap();
-    refuses_the_divergent(root, &["--staged"], ".cargo/config.toml", TO_DECIDE);
+    refuses_the_untracked(root, &["--staged"], ".cargo/config.toml");
 }
 
 // The staged `src/lib.rs` declares the untracked `src/m.rs`.

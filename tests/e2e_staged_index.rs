@@ -400,6 +400,26 @@ fn rust_repo() -> TempDir {
     dir
 }
 
+// An untracked config is no policy change of the commit.
+// It is refused as untracked, from a generated directory.
+#[test]
+fn an_untracked_opaque_config_in_a_generated_dir_is_refused_as_untracked() {
+    let dir = rust_repo();
+    let root = dir.path();
+    commit(root, &[("comply.toml", "generated = [\".cargo\"]\n")]);
+    write(root, ".cargo/config.toml", "[build]\nrustflags = []\n");
+    stage(
+        root,
+        &[(
+            "src/lib.rs",
+            &CLEAN_LIB.replace("ONE: u8 = 1", "ONE: u8 = 2"),
+        )],
+    );
+    let verdict = gate(root);
+    verdict.assert_refused("vouches for a generated tsconfig only");
+    assert!(!verdict.out.contains(CONFIG_ALONE), "{}", verdict.out);
+}
+
 #[test]
 fn a_dependency_with_the_code_using_it_passes_in_rust() {
     let dir = rust_repo();

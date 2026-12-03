@@ -1234,10 +1234,14 @@ impl Tree<'_> {
 /// `sides` holds the index, then the base.
 fn differs(top: &Path, path: &Path, format: Format, sides: [&Tree<'_>; 2]) -> bool {
     let [staged, committed] = sides;
-    let entries = (staged.entries.get(path), committed.entries.get(path));
-    if let (Some(after), Some(before)) = entries
-        && after.is_same(before)
-    {
+    let is_unchanged = match (staged.entries.get(path), committed.entries.get(path)) {
+        (Some(after), Some(before)) => after.is_same(before),
+        // Absent from both sides, it changes nothing.
+        (None, None) => true,
+        // One side alone holds it.
+        _ => false,
+    };
+    if is_unchanged {
         return false;
     }
     if format == Format::Ignore {
