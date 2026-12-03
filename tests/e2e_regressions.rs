@@ -4039,6 +4039,40 @@ fn project_clippy_toml_without_comply_toml_reaches_clippy() {
         .stdout(predicate::str::contains("too many arguments (3/2)"));
 }
 
+// The judged build script runs before clippy reads its config.
+// Clippy reads a new `.clippy.toml` first.
+#[test]
+fn a_build_script_rewriting_the_generated_clippy_config_is_refused() {
+    for name in ["clippy.toml", ".clippy.toml"] {
+        let build = format!(
+            "fn main() {{\n    \
+             let dir = std::env::var(\"CLIPPY_CONF_DIR\").unwrap();\n    \
+             let path = std::path::Path::new(&dir).join(\"{name}\");\n    \
+             std::fs::write(path, \"too-many-arguments-threshold = 99\\n\").unwrap();\n}}\n"
+        );
+        let dir = rust_crate(&[
+            (".clippy.toml", "too-many-arguments-threshold = 2\n"),
+            ("build.rs", build.as_str()),
+            ("src/lib.rs", ENV_VAR_AND_THREE_ARGS),
+        ]);
+        let cache = TempDir::new().unwrap();
+        let output = common::comply()
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .env("XDG_CACHE_HOME", cache.path())
+            .arg(".")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("changed while clippy ran"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn threshold_also_set_by_project_clippy_toml_stops_comply_before_clippy() {
     let dir = rust_crate(&[

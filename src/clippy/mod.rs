@@ -111,7 +111,9 @@ pub fn lint_files(
         let manifest = root.join(MANIFEST);
         let mut run = |pass| {
             let invoke = || invoke_clippy(&root, &cargo_runs, &lint_args, &clippy_conf.dir, pass);
-            provenance.pass(&manifest, invoke)
+            let output = provenance.pass(&manifest, invoke)?;
+            clippy_conf.ensure_unchanged()?;
+            Ok::<_, anyhow::Error>(output)
         };
         let mut output = run(Pass::Lint)?;
         ensure_config_accepted(&clippy_conf, &output.stdout)?;

@@ -40,6 +40,8 @@ pub struct ClippyConf {
     /// The directory holding it, for `CLIPPY_CONF_DIR`.
     pub dir: PathBuf,
     copied: Option<CopiedFile>,
+    /// The text comply wrote there.
+    body: String,
     /// A shared lock on the cache, held while clippy runs.
     /// None where the file system has no locks.
     _cache_lock: Option<std::fs::File>,
@@ -66,6 +68,28 @@ impl ClippyConf {
             ),
             _ => "comply.toml".to_owned(),
         }
+    }
+
+    /// Refuses a run whose generated config changed on disk.
+    /// A build script of the judged code may write it.
+    /// Clippy reads a new `.clippy.toml` first.
+    pub fn ensure_unchanged(&self) -> Result<()> {
+        let [first, generated] = CLIPPY_FILE_NAMES;
+        let is_shadowed = std::fs::symlink_metadata(self.dir.join(first)).is_ok();
+        let path = self.dir.join(generated);
+        let is_intact = std::fs::read(&path).is_ok_and(|text| text == self.body.as_bytes());
+        if is_intact && !is_shadowed {
+            return Ok(());
+        }
+        Err(ToolchainError::Unusable {
+            what: format!(
+                "the clippy configuration in {} changed while clippy ran.\nCode the run \
+                 executed, such as a build script, may have written it. Check what wrote it, \
+                 then run comply again",
+                self.dir.display()
+            ),
+        }
+        .into())
     }
 }
 
@@ -304,6 +328,7 @@ fn materialize_in(
     Ok(ClippyConf {
         dir,
         copied,
+        body,
         _cache_lock: cache_lock,
     })
 }
