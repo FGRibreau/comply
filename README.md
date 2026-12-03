@@ -128,7 +128,7 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
 ## How it works
 
 - **In-process AST rules** powered by [tree-sitter](https://tree-sitter.github.io/) — no Node runtime required for most checks.
-- **Delegation to best-in-class tools**: [oxlint](https://oxc.rs/) for TypeScript/JS, [clippy](https://doc.rust-lang.org/clippy/) plus [cargo-shear](https://github.com/Boshen/cargo-shear) for Rust. These back part of the rule set and are **not optional** — if comply finds code in a language whose linter isn't on your `PATH`, it exits with an error rather than silently under-reporting.
+- **Delegation to best-in-class tools**: [oxlint](https://oxc.rs/) for TypeScript/JS, [clippy](https://doc.rust-lang.org/clippy/) plus [cargo-shear](https://github.com/Boshen/cargo-shear) for Rust. These back part of the rule set and are **not optional** — if comply finds code in a language whose linter it cannot run, it exits with an error rather than silently under-reporting.
 - **Framework-aware** — comply detects your stack from `package.json` and project files, then unlocks the matching rules automatically.
 
 ## Features
@@ -139,22 +139,21 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
 - **Interactive TUI** — browse and triage diagnostics in your terminal.
 - **Editor integration** — built-in Language Server (LSP) for inline diagnostics as you type.
 - **Inline suppressions with mandatory justification** — `// comply-ignore:` requires a reason, so silenced rules stay accountable. Your project's own `eslint-disable-line` directives are honored too.
-- **Type-aware analysis** — rules that query a real TypeScript checker for deeper correctness checks; always on and requires a TypeScript toolchain (Node + `typescript` >= 7, `@typescript/native` or `@typescript/native-preview`). The checker is taken from the project, or failing that from a machine-wide install (`npm root -g`, a volta image, the tree a `tsgo` on your `PATH` lives in); set `COMPLY_TYPESCRIPT_GO_ROOTS` to the `node_modules` directories to use instead, or to an empty value to keep resolution strictly project-local.
+- **Type-aware analysis** — rules that query a real TypeScript checker for deeper correctness checks; always on. The checker is the `@typescript/native-preview` build comply pins, with the pinned `oxlint-tsgolint`: neither the project nor the machine picks it.
 
 ## Getting started
 
 ### Prerequisites
 
 - A recent **Rust toolchain** (edition 2024) — install via [rustup](https://rustup.rs/).
-- The delegated linters comply depends on. **oxlint** is required to lint TypeScript/JS; **clippy** and **cargo-shear** are required to lint Rust. comply errors out if it needs one that isn't on your `PATH`. Install them all at once:
+- **Node**, to lint TypeScript/JS. comply runs Volta's default node, else the first of `/opt/homebrew/bin/node`, `/usr/local/bin/node` and `/usr/bin/node`. It never takes node from your `PATH`, and refuses one inside the project.
+- **clippy** and **cargo-shear**, to lint Rust:
   ```bash
-  # TypeScript/JS
-  npm install -g oxlint oxlint-tsgolint
-
-  # Rust
   rustup component add clippy
   cargo install cargo-shear
   ```
+
+comply fetches oxlint, oxlint-tsgolint and the typescript-go checker itself, from the npm registry, at the versions it pins (oxlint 1.90.0 by default). It checks each archive and every extracted file against the hashes it carries, on every run, and keeps them under `comply/js-tools` in your user cache directory. The first run after an install or upgrade needs the network. A lockfile that names an oxlint or oxlint-tsgolint version comply does not pin is refused. Builds are pinned for macOS and glibc Linux, on x64 and arm64.
 
 ### Build
 

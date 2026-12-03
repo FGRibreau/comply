@@ -2,32 +2,20 @@
 //
 // Driven by comply's Rust process, once per run. Reads a single
 // JSON request on stdin, builds the TypeScript program once via typescript-go
-// (typescript >= 7, its side-by-side alias @typescript/native, or
-// @typescript/native-preview), runs the enabled type-aware
-// rules against it, and writes a single JSON response on stdout.
+// (the @typescript/native-preview build comply pins), runs the enabled
+// type-aware rules against it, and writes a single JSON response on stdout.
 //
 // Request:  { "tsconfig": string, "files": string[], "rules": string[],
 //             "config"?: { [ruleId: string]: { [key: string]: number } },
-//             "globalRoots"?: string[] }
+//             "api": string, "ast": string, "tsgo": string }
 // Response: { "diagnostics": Diag[], "error"?: string, "files"?: string[] }
 //   Diag:   { "file": string, "line": number, "column": number,
 //             "rule": string, "message": string }
 //
-// The typescript-go API is resolved from the linted project's node_modules
-// (comply spawns this script with cwd = project root): `typescript/unstable/*`
-// first, which only typescript >= 7 exports, then `@typescript/native/unstable/*`
-// (the alias Microsoft documents for running TypeScript 7 beside
-// `typescript` 6), then the frozen `@typescript/native-preview/unstable/*`.
-// `globalRoots` hold a machine-wide install, if comply found one.
-// They are tried after the project, never before it.
-// So the project always decides its own TypeScript.
-// When nothing resolves anywhere, the sidecar yields
-// { error: "package-not-found" }.
-// comply reports that as a toolchain gap.
-// It names the install command and aborts the run.
-// Under-reporting the type-aware rules is not an option.
+// `api`, `ast` and `tsgo` are files comply checked by hash.
+// Nothing resolves from the project or the machine.
+// The API runs `tsgo`, never one it looks up.
 
-import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
@@ -56,41 +44,17 @@ async function readStdin() {
 }
 
 const req = JSON.parse(await readStdin());
-const { tsconfig, files = [], rules = [], config = {}, globalRoots = [] } = req;
+const { tsconfig, files = [], rules = [], config = {}, api: apiFile, ast: astFile, tsgo } = req;
 const enabled = new Set(rules);
 
-// Resolve the typescript-go API from the project's node_modules.
-// Then from each root of a machine-wide install.
-let apiMod, ast, TypeFlags;
-for (const dir of [process.cwd(), ...globalRoots]) {
-  const require = createRequire(path.join(dir, "comply-typeaware-resolver.js"));
-  for (const pkg of [
-    "typescript",
-    "@typescript/native",
-    "@typescript/native-preview",
-  ]) {
-    // comply-ignore: no-try-statements — require.resolve reports absence by throwing.
-    try {
-      const apiPath = require.resolve(`${pkg}/unstable/sync`);
-      const astPath = require.resolve(`${pkg}/unstable/ast`);
-      apiMod = await import(pathToFileURL(apiPath).href);
-      ast = await import(pathToFileURL(astPath).href);
-      TypeFlags = apiMod.TypeFlags;
-      break;
-    } catch {
-      apiMod = undefined; // typescript 5 or 6 has no such subpath: try the next one.
-    }
-  }
-  if (apiMod) break;
-}
-if (!apiMod) await fail("package-not-found");
-
-const { API } = apiMod;
+const apiMod = await import(pathToFileURL(apiFile).href);
+const ast = await import(pathToFileURL(astFile).href);
+const { API, TypeFlags } = apiMod;
 const { SyntaxKind, computeLineStarts, getTokenPosOfNode } = ast;
 
 let session;
 try {
-  session = new API({ cwd: path.dirname(tsconfig) });
+  session = new API({ cwd: path.dirname(tsconfig), tsserverPath: tsgo });
 } catch (e) {
   await fail(`api-init-failed: ${e?.message ?? e}`);
 }
@@ -527,6 +491,7 @@ function nearestTsconfig(file) {
 function openInferred() {
   const api = new API({
     cwd: path.dirname(tsconfig),
+    tsserverPath: tsgo,
     fs: {
       readFile: (file) => served.get(file),
       fileExists: (file) => (served.has(file) ? true : undefined),

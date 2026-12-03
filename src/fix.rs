@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -166,7 +166,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
     let config_file = crate::oxlint_config::generate(&rule_entries)
         .context("failed to generate oxlintrc for --fix run")?;
 
-    let mut cmd = Command::new("oxlint");
+    let mut cmd = crate::oxlint::pinned::tools(files)?.oxlint();
     cmd.args(["--fix", "--format", "json", crate::oxlint::NO_IGNORE]);
     cmd.arg("-c").arg(config_file.path());
     cmd.arg("--");

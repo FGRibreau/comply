@@ -2923,10 +2923,9 @@ fn a_branch_named_like_a_file_is_judged() {
 
 #[test]
 fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
-    // A TypeScript project with a tsconfig.json but no typescript-go API package
-    // in its node_modules is every repo you clone. comply diagnoses that gap
-    // itself and knows the remedy, so it must answer like `rustup component add
-    // clippy` does — never "crashed unexpectedly" with a bug-report URL.
+    // A machine without node lacks the type-aware toolchain.
+    // comply names the remedy, as rustup does for clippy.
+    // It never reports a crash with a bug-report URL.
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
     fs::write(
@@ -2937,21 +2936,17 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
 
-    // Whether `node` itself or the package is what's absent decides which
-    // sentence comply prints; both are toolchain gaps and both must exit 2
-    // through the actionable path.
-    // NODE_PATH or a machine-wide install could answer the lookup.
-    // Both are cleared: the gap stays genuine.
     common::comply()
-        .env_remove("NODE_PATH")
-        .env("COMPLY_TYPESCRIPT_GO_ROOTS", "")
+        .env("COMPLY_TEST_NODE", "/nonexistent/node")
         .arg(dir.path())
         .assert()
         .code(2)
         .stderr(predicate::str::contains(
-            "comply: type-aware analysis needs",
+            "comply runs oxlint with node, and found none",
         ))
-        .stderr(predicate::str::contains("no global node_modules was found"))
+        .stderr(predicate::str::contains(
+            "Install it with: volta install node",
+        ))
         .stderr(predicate::str::contains("crashed unexpectedly").not())
         .stderr(predicate::str::contains("github.com/rbaumier/comply/issues").not());
 }
@@ -2961,7 +2956,6 @@ const SNIFFS_ANY: &str = "export function size(value: any): number {\n  \
     return typeof value === \"string\" ? value.length : 0;\n}\n";
 
 /// Run `ts-no-typeof-operator` over `tree`, written to a temp dir.
-/// It needs typescript-go, or comply refuses the run.
 fn typeof_findings(tree: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let dir = TempDir::new().unwrap();
     for (rel, text) in tree {
@@ -2974,17 +2968,10 @@ fn typeof_findings(tree: &[(&str, &str)]) -> (Option<i32>, String, String) {
         .args(["rules", "ts-no-typeof-operator", "."])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    // A missing checker fails the test, never skips it.
-    assert!(
-        !stderr.contains("needs the typescript-go API"),
-        "this test needs typescript-go: install @typescript/native-preview globally, \
-         or name its node_modules in COMPLY_TYPESCRIPT_GO_ROOTS.\n{stderr}"
-    );
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
     )
 }
 
@@ -3082,74 +3069,51 @@ fn type_aware_refuses_a_file_no_program_holds() {
     assert!(!err.contains("x.ts"), "{err}");
 }
 
-/// Write a typescript-go stand-in under `node_modules`.
-/// It resolves as `<pkg>/unstable/sync` and `<pkg>/unstable/ast`.
-/// Its API refuses to start, on purpose.
-/// So a run that reaches it ends on `api-init-failed`.
-fn write_typescript_go_stub(node_modules: &std::path::Path, pkg: &str) {
-    let dir = node_modules.join(pkg);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("package.json"),
-        format!(
-            "{{\"name\":\"{pkg}\",\"version\":\"7.0.0\",\"exports\":{{\
-             \"./unstable/sync\":\"./sync.mjs\",\"./unstable/ast\":\"./ast.mjs\"}}}}\n"
-        ),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("sync.mjs"),
-        "export const TypeFlags = {};\n\
-         export class API {\n\
-         constructor() { throw new Error(\"stub typescript-go\"); }\n\
-         }\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("ast.mjs"),
-        "export const SyntaxKind = {};\n\
-         export const computeLineStarts = () => [0];\n\
-         export const getTokenPosOfNode = () => 0;\n",
-    )
-    .unwrap();
+/// A node in `dir` running the real one after `preload`.
+/// comply clears the caller's `NODE_OPTIONS`, so tests name it.
+#[cfg(unix)]
+fn preloading_node(dir: &std::path::Path, preload: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let found = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("node must be on PATH");
+    let real = String::from_utf8(found.stdout).unwrap();
+    let script = dir.join("preload.cjs");
+    fs::write(&script, preload).unwrap();
+    let node = dir.join("node");
+    let body = format!(
+        "#!/bin/sh\nexec '{}' --require '{}' \"$@\"\n",
+        real.trim(),
+        script.display()
+    );
+    fs::write(&node, body).unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    node
 }
 
-#[test]
-fn type_aware_falls_back_to_a_machine_wide_typescript_go() {
-    // A repo on TypeScript 5 carries no typescript-go.
-    // A per-repo install is not the only kind.
-    // Refusing such repos earned each a symlink.
-    let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
-    fs::write(
-        dir.path().join("tsconfig.json"),
-        "{\"compilerOptions\":{\"strict\":true},\"include\":[\"src\"]}\n",
+/// A preload failing the sidecar's read of `file` with `message`.
+#[cfg(unix)]
+fn failing_read(file: &str, message: &str) -> String {
+    format!(
+        "if (/\\.mjs$/.test(process.argv[1] || \"\")) {{\n  \
+         const fs = require(\"fs\");\n  \
+         const read = fs.readFileSync;\n  \
+         fs.readFileSync = function (file, ...rest) {{\n    \
+         if (String(file).endsWith({file:?})) throw new Error({message});\n    \
+         return read.call(this, file, ...rest);\n  \
+         }};\n}}\n"
     )
-    .unwrap();
-    fs::create_dir(dir.path().join("src")).unwrap();
-    fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
-
-    // Node resolves from a `node_modules` directory.
-    // That is what every route yields.
-    let global = TempDir::new().unwrap();
-    let node_modules = global.path().join("node_modules");
-    write_typescript_go_stub(&node_modules, "@typescript/native-preview");
-
-    common::comply()
-        .env("COMPLY_TYPESCRIPT_GO_ROOTS", &node_modules)
-        .arg(dir.path())
-        .assert()
-        .code(2)
-        // Reached from outside the project.
-        // No longer refused for being absent there.
-        .stderr(predicate::str::contains("api-init-failed"))
-        .stderr(predicate::str::contains("could not be resolved").not());
 }
 
 // A sidecar reply longer than a pipe holds arrives whole.
 // process.exit once cut it at 64 KiB on macOS.
+#[cfg(unix)]
 #[test]
 fn a_long_sidecar_reply_arrives_whole() {
+    let tools = TempDir::new().unwrap();
+    let preload = failing_read("/src/index.ts", "\"x\".repeat(100000)");
+    let node = preloading_node(tools.path(), &preload);
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
     fs::write(
@@ -3159,44 +3123,25 @@ fn a_long_sidecar_reply_arrives_whole() {
     .unwrap();
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
-    let global = TempDir::new().unwrap();
-    let node_modules = global.path().join("node_modules");
-    write_typescript_go_stub(&node_modules, "@typescript/native-preview");
-    fs::write(
-        node_modules.join("@typescript/native-preview/sync.mjs"),
-        "export const TypeFlags = {};\n\
-         export class API {\n\
-         constructor() { throw new Error(\"x\".repeat(100000)); }\n\
-         }\n",
-    )
-    .unwrap();
     common::comply()
-        .env("COMPLY_TYPESCRIPT_GO_ROOTS", &node_modules)
-        .arg(dir.path())
+        .current_dir(dir.path())
+        .env("COMPLY_TEST_NODE", &node)
+        .args(["rules", "ts-no-typeof-operator", "."])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("api-init-failed"))
+        .stderr(predicate::str::contains("read-failed: xxxxxxxxxx"))
         .stderr(predicate::str::contains("failed to parse").not());
 }
 
 // A file the sidecar cannot read is refused.
 // Skipping it hid its findings.
 // The refusal names it, though the error does not.
+#[cfg(unix)]
 #[test]
 fn a_file_the_sidecar_cannot_read_is_refused() {
-    let preload_dir = TempDir::new().unwrap();
-    let preload = preload_dir.path().join("unreadable.cjs");
-    fs::write(
-        &preload,
-        "if (/\\.mjs$/.test(process.argv[1] || \"\")) {\n  \
-         const fs = require(\"fs\");\n  \
-         const read = fs.readFileSync;\n  \
-         fs.readFileSync = function (file, ...rest) {\n    \
-         if (String(file).endsWith(\"/src/b.ts\")) throw new Error(\"injected failure\");\n    \
-         return read.call(this, file, ...rest);\n  \
-         };\n}\n",
-    )
-    .unwrap();
+    let tools = TempDir::new().unwrap();
+    let preload = failing_read("/src/b.ts", "\"injected failure\"");
+    let node = preloading_node(tools.path(), &preload);
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("tsconfig.json"),
@@ -3208,70 +3153,25 @@ fn a_file_the_sidecar_cannot_read_is_refused() {
     fs::write(dir.path().join("src/b.ts"), SNIFFS_ANY).unwrap();
     let out = common::comply()
         .current_dir(dir.path())
-        .env("NODE_OPTIONS", format!("--require {}", preload.display()))
+        .env("COMPLY_TEST_NODE", &node)
         .args(["rules", "ts-no-typeof-operator", "."])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("needs the typescript-go API"), "{stderr}");
     assert!(stderr.contains("injected failure"), "{stderr}");
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("src/b.ts"), "{stderr}");
 }
 
-// npm reads the project's own config, and Volta its pin.
-// So comply runs npm from `/`, in its own group.
-#[cfg(unix)]
-#[test]
-fn npm_is_asked_for_its_root_outside_the_project() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
-    fs::write(
-        dir.path().join("tsconfig.json"),
-        "{\"include\":[\"src\"]}\n",
-    )
-    .unwrap();
-    fs::create_dir(dir.path().join("src")).unwrap();
-    fs::write(dir.path().join("src/index.ts"), "export const one = 1;\n").unwrap();
-    let bin = TempDir::new().unwrap();
-    let mark = bin.path().join("npm.mark");
-    let npm = bin.path().join("npm");
-    let body = format!(
-        "#!/bin/sh\necho \"$(pwd) $$ $(/bin/ps -o pgid= -p $$)\" > '{}'\n",
-        mark.display()
-    );
-    fs::write(&npm, body).unwrap();
-    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
-    common::comply()
-        .current_dir(dir.path())
-        .env_remove("COMPLY_TYPESCRIPT_GO_ROOTS")
-        .env("PATH", std::env::join_paths(dirs).unwrap())
-        .arg(".")
-        .output()
-        .unwrap();
-    let seen = written(&mark, std::time::Duration::from_secs(1));
-    let fields: Vec<&str> = seen.split_whitespace().collect();
-    assert_eq!(fields.len(), 3, "npm was not asked: {seen:?}");
-    assert_eq!(fields[0], "/", "npm ran in {}", fields[0]);
-    assert_eq!(fields[1], fields[2], "npm shared a group: {seen}");
-}
-
 // The sidecar answers, then exits 3.
 // Its answer is not trusted, and the run is refused.
+#[cfg(unix)]
 #[test]
 fn a_sidecar_that_exits_in_error_is_refused() {
-    let preload_dir = TempDir::new().unwrap();
-    let preload = preload_dir.path().join("exit3.cjs");
-    fs::write(
-        &preload,
-        "if (/\\.mjs$/.test(process.argv[1] || \"\")) {\n  \
-         process.on(\"exit\", () => { process.exitCode = 3; });\n}\n",
-    )
-    .unwrap();
+    let tools = TempDir::new().unwrap();
+    let exit3 = "if (/\\.mjs$/.test(process.argv[1] || \"\")) {\n  \
+                 process.on(\"exit\", () => { process.exitCode = 3; });\n}\n";
+    let node = preloading_node(tools.path(), exit3);
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("tsconfig.json"),
@@ -3282,12 +3182,11 @@ fn a_sidecar_that_exits_in_error_is_refused() {
     fs::write(dir.path().join("src/a.ts"), SNIFFS_ANY).unwrap();
     let out = common::comply()
         .current_dir(dir.path())
-        .env("NODE_OPTIONS", format!("--require {}", preload.display()))
+        .env("COMPLY_TEST_NODE", &node)
         .args(["rules", "ts-no-typeof-operator", "."])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("needs the typescript-go API"), "{stderr}");
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(
         stderr.contains("the type-aware sidecar ended with exit status: 3"),
@@ -3852,13 +3751,6 @@ fn a_signal_to_comply_stops_the_tools_it_started() {
     }
 }
 
-/// An oxlint that records its pid, then sleeps.
-/// It answers the version probe at once.
-const SLEEPING_OXLINT: &str = "#!/bin/sh\n\
-    if [ \"$1\" = --version ]; then echo 'Version: 1.90.0'; exit 0; fi\n\
-    echo $$ > \"$SLEEPER_PID_FILE\"\n\
-    exec sleep 60\n";
-
 // A signal stops the `--fix` passes too.
 // A fixer left running would edit files after comply ends.
 #[cfg(unix)]
@@ -3873,22 +3765,26 @@ fn a_signal_to_comply_stops_its_fixers() {
     // Outside a repository, `cargo clippy --fix` stops before building.
     git(rust.path(), &["init", "-q"]);
     let (typescript, _) = common::write_ts_file("a.ts", "export const a = 1;\n");
-    let tools = TempDir::new().unwrap();
-    let oxlint = tools.path().join("oxlint");
-    fs::write(&oxlint, SLEEPING_OXLINT).unwrap();
-    fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        tools.path().display(),
-        std::env::var("PATH").unwrap()
-    );
     for (fixer, dir) in [("cargo", rust.path()), ("oxlint", typescript.path())] {
         let marks = TempDir::new().unwrap();
         let pid_file = marks.path().join("fixer.pid");
+        // A node that records its pid, then sleeps.
+        // comply clears its environment, so the path is written in.
+        let node = marks.path().join("node");
+        let body = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+            pid_file.display()
+        );
+        fs::write(&node, body).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
         let mut comply = std::process::Command::new(assert_cmd::cargo::cargo_bin("comply"))
             .current_dir(dir)
             .env("HOME", env!("CARGO_TARGET_TMPDIR"))
-            .env("PATH", &path)
+            .env(
+                "XDG_CACHE_HOME",
+                concat!(env!("CARGO_TARGET_TMPDIR"), "/cache"),
+            )
+            .env("COMPLY_TEST_NODE", &node)
             .env("SLEEPER_PID_FILE", &pid_file)
             .args(["--fix", "."])
             .stdout(std::process::Stdio::null())
@@ -5283,37 +5179,31 @@ fn oxlint_190_run(args: &[&str], comply_toml: &str) -> String {
     let bin = TempDir::new().unwrap();
     fs::write(bin.path().join("plain.json"), OXLINT_190_PLAIN).unwrap();
     fs::write(bin.path().join("type-aware.json"), OXLINT_190_TYPE_AWARE).unwrap();
-    let script = bin.path().join("oxlint");
+    let script = bin.path().join("node");
     let replay = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 'Version: 1.90.0'; exit 0;;\n\
+        "#!/bin/sh\ncase \"$*\" in\n\
          *--type-aware*) cat '{0}/type-aware.json';;\n*) cat '{0}/plain.json';;\nesac\nexit 1\n",
         bin.path().display()
     );
     fs::write(&script, replay).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
     let output = common::comply()
         .current_dir(dir.path())
-        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("COMPLY_TEST_NODE", &script)
         .args(args)
         .output()
         .unwrap();
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// A directory whose `oxlint` reports version 1.90.0.
-/// Every other call runs the shell `lint`.
+/// A directory whose `node` runs the shell `lint` for oxlint.
+/// Name it in `COMPLY_TEST_NODE`.
 #[cfg(unix)]
 fn stub_oxlint(lint: &str) -> TempDir {
     use std::os::unix::fs::PermissionsExt;
     let bin = TempDir::new().unwrap();
-    let script = bin.path().join("oxlint");
-    let body = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 'Version: 1.90.0'; exit 0;;\nesac\n{lint}\n"
-    );
-    fs::write(&script, body).unwrap();
+    let script = bin.path().join("node");
+    fs::write(&script, format!("#!/bin/sh\n{lint}\n")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
@@ -5322,7 +5212,7 @@ fn stub_oxlint(lint: &str) -> TempDir {
 /// The batch is `src/a.ts`, and oxlint runs the shell `lint`.
 /// Both stderr hold each of `why`.
 #[cfg(unix)]
-fn assert_unanalyzed_batch(lint: &str, envs: &[(&str, &std::path::Path)], why: &[&str]) {
+fn assert_unanalyzed_batch(lint: &str, why: &[&str]) {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -5337,17 +5227,11 @@ fn assert_unanalyzed_batch(lint: &str, envs: &[(&str, &std::path::Path)], why: &
     git(root, &["init", "-q"]);
     git(root, &["add", "-A"]);
     let bin = stub_oxlint(lint);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
-    let path = std::env::join_paths(dirs).unwrap();
+    let node = bin.path().join("node");
     let run = |args: &[&str]| {
         let mut comply = common::comply();
-        comply.current_dir(root).env("PATH", &path).args(args);
-        for (name, value) in envs {
-            comply.env(name, value);
-        }
-        comply.output().unwrap()
+        comply.current_dir(root).env("COMPLY_TEST_NODE", &node);
+        comply.args(args).output().unwrap()
     };
     // oxlint may hang: both scans wait on it at once.
     let (staged, full) = std::thread::scope(|scope| {
@@ -5377,11 +5261,7 @@ fn a_batch_oxlint_ran_past_its_budget_on_is_unanalyzed() {
     let hang = "case \"$*\" in\n\
                 *--type-aware*) echo '{\"diagnostics\": [], \"number_of_files\": 1}';;\n\
                 *) exec sleep 120;;\nesac";
-    assert_unanalyzed_batch(
-        hang,
-        &[],
-        &["oxlint ran past 45s", "rerun", ".complyignore"],
-    );
+    assert_unanalyzed_batch(hang, &["oxlint ran past 45s", "rerun", ".complyignore"]);
 }
 
 // tsgolint runs past its 45s budget on the type-aware batch.
@@ -5394,7 +5274,6 @@ fn a_type_aware_batch_past_its_budget_names_the_tsconfig_exclude() {
                 *) echo '{\"diagnostics\": [], \"number_of_files\": 1}';;\nesac";
     assert_unanalyzed_batch(
         hang,
-        &[],
         &[
             "oxlint ran past 45s",
             ".complyignore",
@@ -5409,21 +5288,11 @@ fn a_type_aware_batch_past_its_budget_names_the_tsconfig_exclude() {
 #[cfg(unix)]
 #[test]
 fn a_batch_tsgolint_panicked_on_is_unanalyzed() {
-    let package = TempDir::new().unwrap();
-    fs::create_dir_all(package.path().join("bin")).unwrap();
-    fs::write(
-        package.path().join("package.json"),
-        "{\"name\":\"oxlint-tsgolint\",\"version\":\"7.0.2005\"}\n",
-    )
-    .unwrap();
-    let tsgolint = package.path().join("bin/tsgolint");
-    fs::write(&tsgolint, "#!/bin/sh\n").unwrap();
     let panic = "echo 'panic: Unhandled case in Node.MemberList: KindModuleDeclaration' >&2\n\
                  echo 'goroutine 7 [running]:' >&2\n\
                  echo 'github.com/typescript-eslint/tsgolint/internal/rules' >&2\nexit 1";
     assert_unanalyzed_batch(
         panic,
-        &[("OXLINT_TSGOLINT_PATH", &tsgolint)],
         &[
             "tsgolint 7.0.2005",
             "panic: Unhandled case in Node.MemberList: KindModuleDeclaration",
@@ -5442,7 +5311,7 @@ fn a_batch_oxlint_left_out_is_unanalyzed() {
         "--no-ignore",
         ".complyignore",
     ];
-    assert_unanalyzed_batch(none, &[], &why);
+    assert_unanalyzed_batch(none, &why);
 }
 
 // oxlint answers without `number_of_files`.
@@ -5455,7 +5324,7 @@ fn a_batch_oxlint_did_not_count_is_unanalyzed() {
         "oxlint did not say how many of the 1 file(s)",
         "number_of_files",
     ];
-    assert_unanalyzed_batch(uncounted, &[], &why);
+    assert_unanalyzed_batch(uncounted, &why);
 }
 
 // A full scan leaves `src/a.ts` unanalyzed under `--json`.
@@ -5511,6 +5380,7 @@ fn run_stubbed_batch_with(
     common::comply()
         .current_dir(root)
         .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("COMPLY_TEST_NODE", bin.path().join("node"))
         .args(args)
         .output()
         .unwrap()
@@ -5810,15 +5680,13 @@ fn a_staged_scan_passes_tsgolint_only_its_changed_files() {
                   if [ \"$arg\" = -- ]; then is_file=1; fi\n\
                   done\n\
                   echo \"{\\\"diagnostics\\\": [], \\\"number_of_files\\\": $count}\"";
-    let bin = stub_oxlint(record);
-    let log = bin.path().join("type-aware-files.txt");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
+    // comply clears the stub's environment, so it sets $ARGS_LOG.
+    let logs = TempDir::new().unwrap();
+    let log = logs.path().join("type-aware-files.txt");
+    let bin = stub_oxlint(&format!("ARGS_LOG='{}'\n{record}", log.display()));
     let output = common::comply()
         .current_dir(root)
-        .env("PATH", std::env::join_paths(dirs).unwrap())
-        .env("ARGS_LOG", &log)
+        .env("COMPLY_TEST_NODE", bin.path().join("node"))
         .arg("--staged")
         .output()
         .unwrap();

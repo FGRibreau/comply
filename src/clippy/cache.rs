@@ -120,7 +120,7 @@ fn purge_unused(cache: &Path, dir: &Path) {
 /// macOS purges `$TMPDIR` after a few idle days.
 /// A shared `/tmp` path is predictable to other users.
 /// A relative path is refused.
-pub(super) fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
+pub(crate) fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -134,7 +134,7 @@ pub(super) fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
         Some(home) => Ok(home.join(".cache")),
         None => Err(ToolchainError::Unusable {
             what: "neither XDG_CACHE_HOME nor HOME is an absolute path, so comply has no \
-                   private cache for the clippy.toml and unit records it writes. Set HOME"
+                   private cache for its tools, clippy.toml and unit records. Set HOME"
                 .to_owned(),
         }),
     }

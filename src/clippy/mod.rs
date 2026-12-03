@@ -4,7 +4,7 @@
 
 mod all_args;
 mod all_lints;
-mod cache;
+pub(crate) mod cache;
 pub(crate) mod config_writer;
 mod provenance;
 mod remap;

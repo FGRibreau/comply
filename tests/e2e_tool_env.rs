@@ -495,19 +495,17 @@ fn a_toolchain_named_by_path_in_the_repository_is_refused() {
 fn an_oxlint_fix_run_that_left_files_out_fails() {
     let (root, _) = common::write_ts_file("a.ts", "export const A = 1;\n");
     let bin = TempDir::new().unwrap();
+    let node = bin.path().join("node");
     script(
-        &bin.path().join("oxlint"),
+        &node,
         "case \"$*\" in\n\
-         *--version*) echo 'Version: 1.90.0';;\n\
          *--fix*) echo '{\"diagnostics\": [], \"number_of_files\": 0}';;\n\
          *) echo '{\"diagnostics\": [], \"number_of_files\": 1}';;\n\
          esac",
     );
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path));
     let output = common::comply()
         .current_dir(root.path())
-        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("COMPLY_TEST_NODE", &node)
         .args(["--fix", "."])
         .output()
         .unwrap();

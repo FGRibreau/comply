@@ -111,9 +111,61 @@ pub fn refuse_unanalyzed(unanalyzed: &[(std::path::PathBuf, String)]) -> anyhow:
     Err(ToolchainError::Unusable { what }.into())
 }
 
+/// The largest user database entry comply reads.
+#[cfg(unix)]
+const PASSWD_BYTES: usize = 16 * 1024;
+
+/// The home directory the user database gives this account.
+/// Never `$HOME`, which the caller sets.
+#[cfg(unix)]
+pub(crate) fn account_home() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer: Vec<libc::c_char> = vec![0; PASSWD_BYTES];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getuid` reads no memory and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    // SAFETY: every pointer outlives the call.
+    // The length is the buffer's own.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &raw mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result means `entry` was filled.
+    let entry = unsafe { entry.assume_init() };
+    if entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` is a C string inside `buffer`, still alive.
+    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    home.is_absolute().then_some(home)
+}
+
+/// No user database is read off Unix.
+#[cfg(not(unix))]
+pub(crate) fn account_home() -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_account_home_is_absolute() {
+        let home = account_home().expect("the account has a home");
+        assert!(home.is_absolute(), "{}", home.display());
+    }
 
     #[test]
     fn missing_renders_the_install_command_on_its_own_line() {

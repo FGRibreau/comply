@@ -2,8 +2,8 @@
 //! into unified Diagnostic structs.
 //!
 //! How it works:
-//! 1. `is_available()` checks the binary is on PATH. Result is cached in a
-//!    `OnceLock` so we don't fork oxlint on every invocation.
+//! 1. `is_available()` checks comply pins a build for this machine.
+//!    `pinned::tools` then checks every file of that build.
 //! 2. `lint_files()` collects every `Backend::Oxlint` binding from the rule
 //!    registry, passes them to `oxlint_config::generate` to produce the
 //!    runtime config, then invokes `oxlint --format json -c <config>` with
@@ -14,6 +14,7 @@
 //!    Users see `[no-explicit-any]`, not `typescript(no-explicit-any)`.
 
 mod options;
+pub(crate) mod pinned;
 mod remap;
 mod schema;
 
@@ -22,10 +23,7 @@ pub use options::for_rule as options_for;
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::diagnostic::{Diagnostic, Severity};
@@ -41,19 +39,12 @@ const FILES_PER_BATCH: usize = 500;
 /// Long paths reach ARG_MAX before the file count.
 const PATH_BYTES_PER_BATCH: usize = 128 * 1024;
 const OXLINT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
-/// How many directories above tsgolint may hold its `package.json`.
-const PACKAGE_DEPTH: usize = 6;
-/// A `version` longer than this is no version.
-const VERSION_CHARS: usize = 64;
-/// A `package.json` read stops past this size.
-const PACKAGE_JSON_BYTES: u64 = 64 * 1024;
 /// How much of a tsgolint panic line a message quotes.
 const PANIC_CHARS: usize = 300;
 
-/// Check if oxlint binary is on PATH. Result is cached for the process lifetime.
+/// Whether comply pins an oxlint build for this machine.
 pub fn is_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| crate::runner_helpers::probe_binary("oxlint", &["--version"]))
+    pinned::has_build()
 }
 
 /// Invoke oxlint on the given TS/JS files and return unified diagnostics.
@@ -82,6 +73,7 @@ pub fn lint_files(
     if oxlint_bindings.is_empty() && tsgolint_bindings.is_empty() {
         return Ok(vec![]);
     }
+    let tools = pinned::tools(files)?;
     let (module_aware_oxlint, standard_oxlint): (Vec<_>, Vec<_>) = oxlint_bindings
         .into_iter()
         .partition(|(key, _, _)| is_require_import_rule(key));
@@ -92,6 +84,7 @@ pub fn lint_files(
     let mut all = Vec::new();
     if !standard_oxlint.is_empty() {
         all.extend(lint_files_with_bindings(
+            &tools,
             files,
             config,
             &standard_oxlint,
@@ -104,6 +97,7 @@ pub fn lint_files(
     let type_aware_ts = type_aware_files(files);
     if !type_aware_ts.is_empty() && !standard_tsgolint.is_empty() {
         all.extend(lint_files_with_bindings(
+            &tools,
             &type_aware_ts,
             config,
             &standard_tsgolint,
@@ -115,6 +109,7 @@ pub fn lint_files(
     let esm = es_module_files(files, project);
     if !esm.is_empty() && !module_aware_oxlint.is_empty() {
         all.extend(lint_files_with_bindings(
+            &tools,
             &esm,
             config,
             &module_aware_oxlint,
@@ -126,6 +121,7 @@ pub fn lint_files(
     let type_aware_esm = type_aware_files(&esm);
     if !type_aware_esm.is_empty() && !module_aware_tsgolint.is_empty() {
         all.extend(lint_files_with_bindings(
+            &tools,
             &type_aware_esm,
             config,
             &module_aware_tsgolint,
@@ -302,6 +298,7 @@ fn type_aware_files<'a>(files: &[&'a SourceFile]) -> Vec<&'a SourceFile> {
 }
 
 fn lint_files_with_bindings(
+    tools: &pinned::Tools,
     files: &[&SourceFile],
     config: &crate::config::Config,
     bindings: &[(&'static str, &'static RuleMeta, Severity)],
@@ -318,6 +315,7 @@ fn lint_files_with_bindings(
     let mut all = Vec::with_capacity(files.len());
     for batch in batches(files) {
         all.extend(lint_batch(
+            tools,
             batch,
             oxlint_config.path(),
             type_aware,
@@ -330,13 +328,14 @@ fn lint_files_with_bindings(
 
 /// Run oxlint over `batch` and return its diagnostics.
 fn lint_batch(
+    tools: &pinned::Tools,
     batch: &[&SourceFile],
     config_path: &Path,
     is_type_aware: bool,
     remap: &FxHashMap<String, &'static RuleMeta>,
     unanalyzed: Unanalyzed<'_>,
 ) -> Result<Vec<Diagnostic>> {
-    let Some(output) = invoke_oxlint(batch, Some(config_path), is_type_aware)? else {
+    let Some(output) = invoke_oxlint(tools, batch, Some(config_path), is_type_aware)? else {
         let limit = OXLINT_BATCH_TIMEOUT.as_secs();
         let why = format!(
             "oxlint ran past {limit}s on a batch of {} file(s). \
@@ -351,8 +350,8 @@ fn lint_batch(
         Parsed::Panicked(panic) => {
             let why = format!(
                 "the type-aware checker (tsgolint {}) panicked on a batch of {} file(s): \
-                 {panic}. Pin another oxlint-tsgolint, or report the panic upstream",
-                tsgolint_version(),
+                 {panic}. Report the panic upstream",
+                tools.tsgolint_version(),
                 batch.len()
             );
             report_unanalyzed(&why, batch, unanalyzed)?;
@@ -399,7 +398,7 @@ fn budget_remedy(is_type_aware: bool) -> &'static str {
 /// What to do when oxlint leaves files out.
 /// comply passes `--no-ignore`, so no ignore file explains it.
 const LEFT_OUT_REMEDY: &str = "It read no ignore file, under --no-ignore. \
-     List them in .complyignore, or pin another oxlint";
+     List them in .complyignore, or report it to oxlint";
 
 /// The flag that keeps oxlint off every ignore file.
 /// Its `.eslintignore` would drop files comply passed.
@@ -423,55 +422,6 @@ pub(crate) fn ensure_all_fixed(stdout: &[u8], stderr: &[u8], files: usize) -> Re
     Err(crate::toolchain::ToolchainError::Unusable { what }.into())
 }
 
-/// The version of the tsgolint oxlint runs, from its `package.json`.
-/// oxlint looks in `OXLINT_TSGOLINT_PATH`, then `node_modules/.bin`, then `PATH`.
-fn tsgolint_version() -> String {
-    let named = std::env::var_os("OXLINT_TSGOLINT_PATH").map(PathBuf::from);
-    let in_project: Vec<PathBuf> = std::env::current_dir()
-        .map(|cwd| {
-            cwd.ancestors()
-                .map(|dir| dir.join("node_modules/.bin/tsgolint"))
-                .collect()
-        })
-        .unwrap_or_default();
-    let on_path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("tsgolint"))
-                .collect()
-        })
-        .unwrap_or_default();
-    let version = named
-        .into_iter()
-        .chain(in_project)
-        .chain(on_path)
-        .find(|candidate| candidate.is_file())
-        .and_then(|bin| bin.canonicalize().ok())
-        .and_then(|bin| {
-            bin.ancestors()
-                .skip(1)
-                .take(PACKAGE_DEPTH)
-                .find_map(tsgolint_package_version)
-        });
-    version.unwrap_or_else(|| "of unknown version".to_owned())
-}
-
-/// The `version` of `dir/package.json` when it is a tsgolint package.
-fn tsgolint_package_version(dir: &Path) -> Option<String> {
-    let mut text = String::new();
-    std::fs::File::open(dir.join("package.json"))
-        .ok()?
-        .take(PACKAGE_JSON_BYTES)
-        .read_to_string(&mut text)
-        .ok()?;
-    let package: serde_json::Value = serde_json::from_str(&text).ok()?;
-    if !package.get("name")?.as_str()?.contains("tsgolint") {
-        return None;
-    }
-    let version = package.get("version")?.as_str()?;
-    Some(version.chars().take(VERSION_CHARS).collect())
-}
-
 /// Spawn oxlint as a subprocess and validate exit status.
 ///
 /// `--type-aware` is only passed for tsgolint batches: it forces oxlint to
@@ -479,11 +429,12 @@ fn tsgolint_package_version(dir: &Path) -> Option<String> {
 /// without it.
 /// `None` when oxlint ran past `OXLINT_BATCH_TIMEOUT`.
 fn invoke_oxlint(
+    tools: &pinned::Tools,
     files: &[&SourceFile],
     config_path: Option<&Path>,
     type_aware: bool,
 ) -> Result<Option<std::process::Output>> {
-    let mut cmd = Command::new("oxlint");
+    let mut cmd = tools.oxlint();
     cmd.args(["--format", "json", NO_IGNORE]);
     if type_aware {
         cmd.arg("--type-aware");

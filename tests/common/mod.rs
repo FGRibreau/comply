@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// A comply.toml that opts a fixture out of type-aware rules.
-/// Those rules need typescript-go, which a temp fixture lacks.
+/// Those rules need a tsconfig, which a temp fixture lacks.
 const WITHOUT_TYPE_AWARE: &str = "\
 [rules.no-duplicate-type-definition]
 disabled = true

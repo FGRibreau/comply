@@ -1543,14 +1543,17 @@ fn lint_typescript(
     type_aware: bool,
     is_partial: bool,
 ) -> Result<Vec<Diagnostic>> {
-    // oxlint is not optional: it backs comply's TS/JS lints, so a missing
-    // oxlint would silently under-report. Refuse to run rather than report a
-    // false "clean".
-    require_linter(
-        oxlint::is_available(),
-        "oxlint is required to lint TypeScript/JavaScript but was not found",
-        "npm install -g oxlint oxlint-tsgolint",
-    )?;
+    // oxlint backs the TS/JS lints, from a build comply pins.
+    // Without one for this machine, comply refuses to run.
+    // A lockfile naming an unpinned release fails later, in `oxlint`.
+    if !oxlint::is_available() {
+        return Err(toolchain::ToolchainError::Unusable {
+            what: "comply pins no oxlint build for this machine.\n\
+                   comply runs on macOS and Linux (glibc), x64 and arm64"
+                .to_owned(),
+        }
+        .into());
+    }
 
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 

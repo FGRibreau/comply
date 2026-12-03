@@ -1,16 +1,6 @@
 //! Shared helpers for the external-tool subprocess runners.
-//!
-//! Every runner (clippy, cargo-shear, …) needs a binary probe ("is this CLI
-//! tool installed?") and the cargo workspace root of a source file.
-//!
-//! Before this module existed each runner reimplemented all three.
-//! Five runners × ~36 lines each was the dominant clone-detection
-//! signal in `comply` itself, plus a real Rule of Three violation.
-//!
-//! The runners still own their availability `OnceLock` because each
-//! tool needs its own cached probe — but the BODY of that probe is
-//! now `runner_helpers::probe_binary("oxlint", &["--version"])`,
-//! which is one line.
+//! Each tool runs bounded in time and output.
+//! A source file's cargo workspace is found here too.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,17 +29,6 @@ pub(crate) const OUTPUT_EXCERPT_CHARS: usize = 2000;
 /// How long a stream may outlive its tool.
 /// A process the tool started may hold it.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
-
-/// True if running `<cmd> <args...>` succeeds. Used by every runner's
-/// `is_available()` to test for the presence of the underlying CLI tool.
-/// Errors (binary not on PATH, exec failure) all collapse to `false`.
-#[must_use]
-pub fn probe_binary(cmd: &str, args: &[&str]) -> bool {
-    run_bounded(Command::new(cmd).args(args), PROBE_TIMEOUT, cmd)
-        .ok()
-        .flatten()
-        .is_some_and(|out| out.status.success())
-}
 
 /// Runs `cmd` with its output captured, for at most `timeout`.
 /// `None` when it ran past `timeout` and was killed.
@@ -272,14 +251,6 @@ pub fn owning_manifest(workspace: &Path, file: &Path) -> Option<(PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn probe_unknown_binary_returns_false() {
-        assert!(!probe_binary(
-            "definitely-not-a-real-binary-xyz",
-            &["--version"]
-        ));
-    }
 
     // A tool writing past the pipe buffer still finishes.
     // An undrained pipe would block it until the deadline.
