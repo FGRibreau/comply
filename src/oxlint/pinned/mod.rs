@@ -25,17 +25,7 @@ struct Pinned {
     manifest: &'static str,
 }
 
-/// The versions the default release pins, one place each.
-macro_rules! oxlint_version {
-    () => {
-        "1.90.0"
-    };
-}
-macro_rules! tsgolint_version {
-    () => {
-        "7.0.2005"
-    };
-}
+/// The typescript-go build every release runs.
 macro_rules! tsgo_version {
     () => {
         "7.0.0-dev.20260707.2"
@@ -53,29 +43,42 @@ macro_rules! pinned {
     };
 }
 
-/// The builds of `os` and `arch`, named by npm suffix.
-/// oxlint's module carries its own, `-gnu` on Linux.
-macro_rules! natives {
-    ($os:literal, $arch:literal, $binding:literal, $suffix:literal) => {
-        Natives {
-            os: $os,
-            arch: $arch,
-            binding: pinned!(
-                concat!("@oxlint/binding-", $binding),
-                concat!("oxlint+binding-", $binding),
-                oxlint_version!()
-            ),
-            binding_file: concat!("oxlint.", $binding, ".node"),
-            tsgolint: pinned!(
-                concat!("@oxlint-tsgolint/", $suffix),
-                concat!("oxlint-tsgolint+", $suffix),
-                tsgolint_version!()
-            ),
-            tsgo: pinned!(
-                concat!("@typescript/native-preview-", $suffix),
-                concat!("typescript+native-preview-", $suffix),
-                tsgo_version!()
-            ),
+/// oxlint, its tsgolint and typescript-go, built for each platform.
+/// Per platform: Rust's OS and arch, then npm suffixes.
+/// oxlint's module carries its own suffix, `-gnu` on Linux.
+macro_rules! release {
+    ($oxlint:expr, $tsgolint:expr, $tsgo:expr) => {
+        release!($oxlint, $tsgolint, $tsgo;
+            "macos" "aarch64" "darwin-arm64" "darwin-arm64",
+            "macos" "x86_64" "darwin-x64" "darwin-x64",
+            "linux" "x86_64" "linux-x64-gnu" "linux-x64",
+            "linux" "aarch64" "linux-arm64-gnu" "linux-arm64")
+    };
+    ($oxlint:expr, $tsgolint:expr, $tsgo:expr;
+     $($os:literal $arch:literal $binding:literal $suffix:literal),+) => {
+        Release {
+            oxlint: pinned!("oxlint", "oxlint", $oxlint),
+            api: pinned!("@typescript/native-preview", "typescript+native-preview", $tsgo),
+            natives: [$(Natives {
+                os: $os,
+                arch: $arch,
+                binding: pinned!(
+                    concat!("@oxlint/binding-", $binding),
+                    concat!("oxlint+binding-", $binding),
+                    $oxlint
+                ),
+                binding_file: concat!("oxlint.", $binding, ".node"),
+                tsgolint: pinned!(
+                    concat!("@oxlint-tsgolint/", $suffix),
+                    concat!("oxlint-tsgolint+", $suffix),
+                    $tsgolint
+                ),
+                tsgo: pinned!(
+                    concat!("@typescript/native-preview-", $suffix),
+                    concat!("typescript+native-preview-", $suffix),
+                    $tsgo
+                ),
+            }),+],
         }
     };
 }
@@ -101,26 +104,19 @@ struct Release {
 }
 
 /// How many releases comply pins.
-const RELEASE_COUNT: usize = 1;
+const RELEASE_COUNT: usize = 3;
 
 /// The release a project without a lockfile entry gets.
 const DEFAULT: usize = 0;
 
 /// Every release comply runs, the default first.
-static RELEASES: [Release; RELEASE_COUNT] = [Release {
-    oxlint: pinned!("oxlint", "oxlint", oxlint_version!()),
-    api: pinned!(
-        "@typescript/native-preview",
-        "typescript+native-preview",
-        tsgo_version!()
-    ),
-    natives: [
-        natives!("macos", "aarch64", "darwin-arm64", "darwin-arm64"),
-        natives!("macos", "x86_64", "darwin-x64", "darwin-x64"),
-        natives!("linux", "x86_64", "linux-x64-gnu", "linux-x64"),
-        natives!("linux", "aarch64", "linux-arm64-gnu", "linux-arm64"),
-    ],
-}];
+/// The others match lockfiles of existing projects.
+/// Each pairs oxlint with the tsgolint of its day.
+static RELEASES: [Release; RELEASE_COUNT] = [
+    release!("1.90.0", "7.0.2005", tsgo_version!()),
+    release!("1.83.0", "7.0.2001", tsgo_version!()),
+    release!("1.81.0", "7.0.2001", tsgo_version!()),
+];
 
 /// oxlint's launcher, a Node script.
 const OXLINT_BIN: &str = "bin/oxlint";
@@ -154,16 +150,17 @@ impl Release {
         match package {
             "oxlint" => Some(self.oxlint.version),
             "oxlint-tsgolint" => self.natives.first().map(|natives| natives.tsgolint.version),
+            "@typescript/native-preview" => Some(self.api.version),
             _ => None,
         }
     }
 
-    /// Its oxlint and tsgolint versions, for a message.
+    /// Its versions, for a message.
     fn named(&self) -> String {
         let tsgolint = self.version_of("oxlint-tsgolint").unwrap_or("?");
         format!(
-            "oxlint {} with oxlint-tsgolint {tsgolint}",
-            self.oxlint.version
+            "oxlint {} with oxlint-tsgolint {tsgolint} and @typescript/native-preview {}",
+            self.oxlint.version, self.api.version
         )
     }
 }
@@ -355,7 +352,6 @@ mod tests {
     // A pin that does not parse would refuse every run.
     #[test]
     fn every_pin_parses_and_names_its_entry_files() {
-        let release = &RELEASES[DEFAULT];
         let check = |pinned: &Pinned, entry: &str| {
             let hashes = install::hashes(pinned).expect(pinned.name);
             assert!(
@@ -364,13 +360,15 @@ mod tests {
                 pinned.name
             );
         };
-        check(&release.oxlint, OXLINT_BIN);
-        check(&release.api, API_SYNC);
-        check(&release.api, API_AST);
-        for natives in &release.natives {
-            check(&natives.binding, natives.binding_file);
-            check(&natives.tsgolint, TSGOLINT_BIN);
-            check(&natives.tsgo, TSGO_BIN);
+        for release in &RELEASES {
+            check(&release.oxlint, OXLINT_BIN);
+            check(&release.api, API_SYNC);
+            check(&release.api, API_AST);
+            for natives in &release.natives {
+                check(&natives.binding, natives.binding_file);
+                check(&natives.tsgolint, TSGOLINT_BIN);
+                check(&natives.tsgo, TSGO_BIN);
+            }
         }
     }
 
@@ -398,12 +396,44 @@ mod tests {
         assert_eq!(root_of(dir.path()), dir.path());
     }
 
+    /// The release `yarn.lock` holding `lock` picks.
+    fn picked(lock: &str) -> Result<usize, ToolchainError> {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("yarn.lock"), lock).unwrap();
+        release_for(&[dir.path().to_path_buf()])
+    }
+
     #[test]
     fn a_pinned_lockfile_version_or_none_picks_the_release() {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(release_for(&[dir.path().to_path_buf()]).unwrap(), DEFAULT);
         let lock = "oxlint@^1.90.0:\n  version \"1.90.0\"\n";
-        std::fs::write(dir.path().join("yarn.lock"), lock).unwrap();
-        assert_eq!(release_for(&[dir.path().to_path_buf()]).unwrap(), DEFAULT);
+        assert_eq!(picked(lock).unwrap(), DEFAULT);
+        assert_eq!(picked("oxlint@1:\n  version \"1.83.0\"\n").unwrap(), 1);
+        let lock = "oxlint@1:\n  version \"1.81.0\"\n\
+                    oxlint-tsgolint@7:\n  version \"7.0.2001\"\n";
+        assert_eq!(picked(lock).unwrap(), 2);
+    }
+
+    // Each version is pinned, but no release holds both.
+    #[test]
+    fn versions_of_different_releases_are_refused_together() {
+        let lock = "oxlint@1:\n  version \"1.83.0\"\n\
+                    oxlint-tsgolint@7:\n  version \"7.0.2005\"\n";
+        let why = picked(lock).unwrap_err().to_string();
+        assert!(why.contains("yarn.lock names oxlint 1.83.0"), "{why}");
+    }
+
+    #[test]
+    fn a_typescript_go_build_comply_does_not_pin_is_refused() {
+        let entry = "\"@typescript/native-preview@7\":\n  version ";
+        let pinned = format!("{entry}\"{}\"\n", tsgo_version!());
+        assert_eq!(picked(&pinned).unwrap(), DEFAULT);
+        let lock = format!("{entry}\"7.0.0-dev.20250101.1\"\n");
+        let why = picked(&lock).unwrap_err().to_string();
+        assert!(
+            why.contains("names @typescript/native-preview 7.0.0-dev.20250101.1"),
+            "{why}"
+        );
     }
 }

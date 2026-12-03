@@ -1,4 +1,4 @@
-//! The oxlint versions a project's lockfiles name.
+//! The oxlint and typescript-go versions a project's lockfiles name.
 //! A lockfile only picks among the releases comply pins.
 
 use std::io::ErrorKind;
@@ -19,7 +19,7 @@ const LOCKFILES: [&str; 5] = [
 ];
 
 /// The packages whose versions pick a release.
-const PACKAGES: [&str; 2] = ["oxlint", "oxlint-tsgolint"];
+const PACKAGES: [&str; 3] = ["oxlint", "oxlint-tsgolint", "@typescript/native-preview"];
 
 /// How deep npm's old `dependencies` tree is read.
 const NPM_DEPTH: usize = 64;

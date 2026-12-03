@@ -124,24 +124,69 @@ fn a_tampered_tool_file_is_refused_by_name() {
 }
 
 // A lockfile may only pick a release comply pins.
+// typescript-go follows the same rule as oxlint.
 // Outside a repository, the scanned directory holds it.
 #[test]
-fn a_lockfile_naming_an_unpinned_oxlint_is_refused() {
-    let (dir, _) = common::write_ts_file("a.ts", FLAWED);
+fn a_lockfile_naming_an_unpinned_tool_is_refused() {
+    let unpinned = [
+        ("oxlint", "1.58.0"),
+        ("@typescript/native-preview", "7.0.0-dev.20250101.1"),
+    ];
+    for (package, version) in unpinned {
+        let (dir, _) = common::write_ts_file("a.ts", FLAWED);
+        let lock = format!(
+            "{{\"lockfileVersion\": 3, \"packages\": {{\"\": {{}}, \
+             \"node_modules/{package}\": {{\"version\": \"{version}\"}}}}}}\n"
+        );
+        fs::write(dir.path().join("package-lock.json"), lock).unwrap();
+        let output = common::comply().arg(dir.path()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{package}: {stderr}");
+        let named = format!("package-lock.json names {package} {version}");
+        assert!(stderr.contains(&named), "{stderr}");
+        assert!(
+            stderr.contains("comply runs only oxlint 1.90.0"),
+            "{stderr}"
+        );
+    }
+}
+
+/// The node `PATH` gives, by its own path.
+fn real_node() -> PathBuf {
+    let out = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("node must be on PATH");
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+}
+
+// A lockfile naming a pinned older oxlint gets that release.
+// Its tsgolint is the one released with it.
+#[test]
+fn a_lockfile_naming_a_pinned_older_oxlint_runs_it() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
     let lock = "{\"lockfileVersion\": 3, \"packages\": {\"\": {}, \
-                \"node_modules/oxlint\": {\"version\": \"1.58.0\"}}}\n";
-    fs::write(dir.path().join("package-lock.json"), lock).unwrap();
-    let output = common::comply().arg(dir.path()).output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(
-        stderr.contains("package-lock.json names oxlint 1.58.0"),
-        "{stderr}"
+                \"node_modules/oxlint\": {\"version\": \"1.83.0\"}}}\n";
+    project(&root, &[("package-lock.json", lock)]);
+    let log = dir.path().join("runs.log");
+    let node = dir.path().join("node");
+    let record = format!("echo \"$1 $OXLINT_TSGOLINT_PATH\" >> '{}'", log.display());
+    let real = real_node();
+    script(
+        &node,
+        &format!("{record}\nexec '{}' \"$@\"", real.display()),
     );
-    assert!(
-        stderr.contains("comply runs only oxlint 1.90.0"),
-        "{stderr}"
-    );
+    let (code, stdout, stderr) = staged(&root, &[("COMPLY_TEST_NODE", node.as_os_str())]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    for rule in ["[no-debugger]", "[no-floating-promises]"] {
+        assert!(stdout.contains(rule), "{rule} missing:\n{stdout}{stderr}");
+    }
+    let runs = fs::read_to_string(&log).unwrap();
+    let oxlint = runs.lines().find(|line| line.contains("/bin/oxlint"));
+    let oxlint = oxlint.unwrap_or_else(|| panic!("oxlint never ran:\n{runs}"));
+    assert!(oxlint.contains("/oxlint@1.83.0-"), "{oxlint}");
+    assert!(oxlint.contains("@7.0.2001-"), "{oxlint}");
 }
 
 // The caller's preload, native module and tsgolint are ignored.

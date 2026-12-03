@@ -153,7 +153,7 @@ Run `comply explain <rule-id>` for the full rationale behind any of these, or br
   cargo install cargo-shear
   ```
 
-comply fetches oxlint, oxlint-tsgolint and the typescript-go checker itself, from the npm registry, at the versions it pins (oxlint 1.90.0 by default). It checks each archive and every extracted file against the hashes it carries, on every run, and keeps them under `comply/js-tools` in your user cache directory. The first run after an install or upgrade needs the network. A lockfile that names an oxlint or oxlint-tsgolint version comply does not pin is refused. Builds are pinned for macOS and glibc Linux, on x64 and arm64.
+comply fetches oxlint, oxlint-tsgolint and the typescript-go checker itself, from the npm registry, at the versions it pins. By default that is oxlint 1.90.0 with oxlint-tsgolint 7.0.2005; oxlint 1.83.0 and 1.81.0 come with oxlint-tsgolint 7.0.2001. Every release runs `@typescript/native-preview` 7.0.0-dev.20260707.2. It checks each archive and every extracted file against the hashes it carries, on every run, and keeps them under `comply/js-tools` in your user cache directory. The first run after an install or upgrade needs the network. A project's lockfile picks the release by the oxlint, oxlint-tsgolint or `@typescript/native-preview` version it names. Any version comply does not pin is refused. Builds are pinned for macOS and glibc Linux, on x64 and arm64.
 
 ### Build
 
@@ -169,6 +169,8 @@ Or install it onto your `PATH`:
 ```bash
 cargo install --path .
 ```
+
+`cargo test` runs debug builds. Only those read `COMPLY_TEST_NODE`, the node the end-to-end tests name. A release build, as `cargo build --release` and `cargo install` make, never reads it.
 
 ### Run
 
