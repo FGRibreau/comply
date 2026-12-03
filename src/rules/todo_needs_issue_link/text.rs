@@ -86,10 +86,10 @@ fn has_issue_ref(rest: &str, allow_url: bool) -> bool {
         })
 }
 
-/// Is `line` a comment line that continues the marker's comment block?
+/// Whether `line` continues the marker's comment block.
 ///
-/// Matches `//`, `/*`, or a block-comment continuation (`*` not followed by
-/// `/`). Leading whitespace is ignored so indented blocks still match.
+/// It opens with `//`, `/*`, or `*` but not `*/`.
+/// Indentation is ignored.
 /// The opener must be a comment of the file's language.
 fn is_comment_continuation(line: Line, mask: &CommentMask) -> bool {
     let trimmed = line.text.trim_start();
@@ -407,8 +407,9 @@ mod tests {
         assert!(run_without_url("// TODO(#12)").is_empty());
     }
 
+    /// Runs the backend registered for the language of `path`.
     fn run_at(path: &str, source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), source))
+        crate::rules::test_helpers::run_rule_by_id(super::super::META.id, source, path)
     }
 
     /// Per language: a string marker, then a comment marker.
