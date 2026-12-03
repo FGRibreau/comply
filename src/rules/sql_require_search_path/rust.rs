@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{AstCheck, CheckCtx};
+use crate::rules::rust_helpers::is_test_only;
 use crate::rules::sql_helpers::RUST_STRING_KINDS;
 
 #[derive(Default)]
@@ -51,11 +52,21 @@ impl AstCheck for Check {
             state.any_sets_search_path = true;
             return;
         }
-        if state.first_ddl.is_none() && super::has_search_path_dependent_ddl(text) {
-            let pos = node.start_position();
-            let range = node.byte_range();
-            state.first_ddl = Some((pos.row + 1, pos.column + 1, range.start, range.len()));
+        if state.first_ddl.is_some() || !super::has_search_path_dependent_ddl(text) {
+            return;
         }
+        // Test-only SQL is a fixture.
+        if is_test_only(node, ctx) {
+            return;
+        }
+        let pos = node.start_position();
+        let range = node.byte_range();
+        state.first_ddl = Some((
+            pos.row.saturating_add(1),
+            pos.column.saturating_add(1),
+            range.start,
+            range.len(),
+        ));
     }
 
     fn finish(

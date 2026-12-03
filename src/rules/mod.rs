@@ -60,6 +60,8 @@ pub mod test_assertion_helpers;
 pub mod test_guard_helpers;
 #[cfg(test)]
 pub mod test_helpers;
+#[cfg(test)]
+mod test_only_fixture_tests;
 pub mod test_validation_rejection;
 pub mod throw_assertion;
 pub mod unknown_type;
