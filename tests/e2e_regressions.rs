@@ -5317,6 +5317,29 @@ fn a_cargo_config_comply_cannot_parse_is_refused() {
     assert!(stderr.contains(".cargo/config.toml"), "{stderr}");
 }
 
+// Cargo reads the files a config includes, relative to it.
+// An included file may include more.
+#[test]
+fn a_hiding_setting_in_an_included_cargo_config_is_refused() {
+    let hide = "include = [{ path = \"env.toml\" }]\n[build]\nrustflags = [\"-Awarnings\"]\n";
+    let (code, findings, stderr) = clippy_findings(&[
+        (".cargo/config.toml", "include = [\"more/hide.toml\"]\n"),
+        (".cargo/more/hide.toml", hide),
+        (
+            ".cargo/more/env.toml",
+            "[env]\nCLIPPY_ARGS = \"-Aclippy::all\"\n",
+        ),
+        ("src/lib.rs", LEN_ZERO),
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("more/hide.toml (-Awarnings)"), "{stderr}");
+    assert!(
+        stderr.contains("more/env.toml ([env] CLIPPY_ARGS)"),
+        "{stderr}"
+    );
+}
+
 // A level that hides nothing is no reason to refuse.
 #[test]
 fn a_level_that_hides_nothing_in_the_rustflags_is_kept() {

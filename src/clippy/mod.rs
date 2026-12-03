@@ -447,9 +447,13 @@ pub(crate) fn probe_cargo_tool(
         .is_some_and(|out| out.status.success()))
 }
 
+/// Most cargo config files comply reads, includes counted.
+const MAX_CARGO_CONFIGS: usize = 256;
+
 /// Refuses cargo configs whose settings hide findings.
 /// Cargo reads one in each directory above its cwd.
 /// Then it reads the global one, in `CARGO_HOME`.
+/// Each config brings the files it includes.
 /// Unparsable ones are refused too.
 pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read the current directory")?;
@@ -462,35 +466,34 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
         .chain(home.clone())
         .filter(|dir| seen.insert(dir.clone()));
     let (mut project, mut global) = (Vec::new(), Vec::new());
+    let mut read = FxHashSet::default();
     for dir in dirs {
         let found = if home.as_ref() == Some(&dir) {
             &mut global
         } else {
             &mut project
         };
-        for path in [dir.join("config"), dir.join("config.toml")] {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(err) => {
-                    return Err(err).context(format!("failed to read {}", path_line(&path)));
-                }
+        let mut pending =
+            std::collections::VecDeque::from([dir.join("config"), dir.join("config.toml")]);
+        while let Some(path) = pending.pop_front() {
+            // An include cycle reads each file once.
+            let is_new = read.insert(path.canonicalize().unwrap_or_else(|_| path.clone()));
+            if read.len() > MAX_CARGO_CONFIGS {
+                let what = format!(
+                    "cargo configs include more than {MAX_CARGO_CONFIGS} files, more than \
+                     comply checks. Include fewer files"
+                );
+                return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+            }
+            let config = if is_new { cargo_config(&path)? } else { None };
+            let Some(config) = config else {
+                continue;
             };
-            // Cargo may parse what comply cannot.
-            let config = text.parse::<toml::Table>().map_err(|err| {
-                crate::toolchain::ToolchainError::Unusable {
-                    what: format!(
-                        "comply could not parse {}, so it cannot tell whether it hides \
-                         findings: {}",
-                        path_line(&path),
-                        crate::output::one_line(&err.to_string())
-                    ),
-                }
-            })?;
             let flags = hiding_settings(&config);
             if !flags.is_empty() {
                 found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
             }
+            pending.extend(included(&path, &config));
         }
     }
     let mut remedies = Vec::new();
@@ -517,6 +520,45 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
         ),
     }
     .into())
+}
+
+/// The cargo config at `path`, if there is one.
+/// A config comply cannot read or parse is refused.
+fn cargo_config(path: &Path) -> Result<Option<toml::Table>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context(format!("failed to read {}", path_line(path))),
+    };
+    // Cargo may parse what comply cannot.
+    let config =
+        text.parse::<toml::Table>()
+            .map_err(|err| crate::toolchain::ToolchainError::Unusable {
+                what: format!(
+                    "comply could not parse {}, so it cannot tell whether it hides findings: {}",
+                    path_line(path),
+                    crate::output::one_line(&err.to_string())
+                ),
+            })?;
+    Ok(Some(config))
+}
+
+/// The files the cargo config at `path` includes.
+/// Cargo reads them relative to that config's directory.
+fn included(path: &Path, config: &toml::Table) -> Vec<PathBuf> {
+    let dir = path.parent().unwrap_or(path);
+    let entries = config.get("include").and_then(toml::Value::as_array);
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            toml::Value::String(name) => Some(name.as_str()),
+            toml::Value::Table(table) => table.get("path").and_then(toml::Value::as_str),
+            // Cargo refuses any other shape.
+            _ => None,
+        })
+        .map(|name| dir.join(name))
+        .collect()
 }
 
 /// The settings in a cargo config that hide findings.
