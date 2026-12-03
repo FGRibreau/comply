@@ -712,14 +712,19 @@ impl Divergence {
                 self.inside(path)
                     .is_some_and(|inside| self.judged.contains_key(inside))
             });
+        let mut unlisted = Vec::new();
         for path in &untracked {
             if members.contains(path) {
                 self.paths.remove(path);
-                self.untracked.remove(path);
+                // git lists each untracked file no exclude hides.
+                if !self.untracked.remove(path) {
+                    unlisted.push(path.clone());
+                }
                 self.unindexed
                     .extend(self.inside(path).map(Path::to_path_buf));
             }
         }
+        self.excluded.extend(self.unignored(&unlisted)?);
         let loose: Vec<PathBuf> = untracked
             .into_iter()
             .filter(|path| !members.contains(path) && !self.paths.contains(path))
@@ -1051,7 +1056,12 @@ impl Divergence {
                 let real = self.real_top.join(inside);
                 let is_generated = generated.iter().any(|dir| real.starts_with(dir));
                 if !is_generated {
-                    return Some((inside.clone(), untracked_remedy(&self.closure, inside)));
+                    let is_excluded = self.excluded.contains(&self.top.join(inside));
+                    let note = if is_excluded { LOCAL_EXCLUDES } else { "" };
+                    return Some((
+                        inside.clone(),
+                        untracked_remedy(&self.closure, inside, note),
+                    ));
                 }
                 let why = self.closure.loosening(inside, &unindexed, &self.listed)?;
                 Some((
@@ -1140,15 +1150,19 @@ impl Divergence {
 }
 
 /// Why the untracked `inside` is refused, and its remedy.
-/// Only a tsconfig may come from a generated directory.
-fn untracked_remedy(closure: &crate::staged_policy::DiskClosure, inside: &Path) -> String {
+/// `note` comes first. Only a tsconfig may be generated.
+fn untracked_remedy(
+    closure: &crate::staged_policy::DiskClosure,
+    inside: &Path,
+    note: &str,
+) -> String {
     if closure.is_tsconfig(inside) {
         format!(
-            "{UNTRACKED_TOOL_READ}. Commit it alone, delete it, or list its directory \
+            "{UNTRACKED_TOOL_READ}. {note}Commit it alone, delete it, or list its directory \
              under `generated` in comply.toml if a tool writes it"
         )
     } else {
-        format!("{UNTRACKED_TOOL_READ}. Commit it alone, or delete it")
+        format!("{UNTRACKED_TOOL_READ}. {note}Commit it alone, or delete it")
     }
 }
 
@@ -1423,8 +1437,8 @@ pub fn refuse_foreign_configs(
 const TO_DECIDE: &str = "reads them to decide what it lints and how";
 
 /// Why local excludes do not hide a file comply reads.
-const LOCAL_EXCLUDES: &str = "Only tracked .gitignore files count, not .git/info/exclude \
-     or core.excludesFile: no commit holds those. ";
+const LOCAL_EXCLUDES: &str = "Only tracked .gitignore files count, not .git/info/exclude, \
+     core.excludesFile or an untracked .gitignore: no commit holds those. ";
 
 /// Whether only comply reads `path`, from the index.
 fn is_read_by_comply_only(path: &Path) -> bool {

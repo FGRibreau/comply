@@ -56,6 +56,19 @@ const LEN_ZERO: &str =
 /// A clean crate root.
 const CLEAN_LIB: &str = "//! Fixture.\n/// One.\npub const ONE: u8 = 1;\n";
 
+/// A clean module, staged as the change under judgment.
+const TWO_TS: &str = "export const TWO = 2;\n";
+
+/// A strict tsconfig.
+const STRICT_TS: &str = "{\"compilerOptions\": {\"strict\": true}}\n";
+
+/// A tsconfig that turns strict mode off.
+const LOOSE_TS: &str = "{\"compilerOptions\": {\"strict\": false}}\n";
+
+/// A strict tsconfig extending Nuxt's generated one.
+const NUXT_CONFIG: &str =
+    "{\"extends\": \"./.nuxt/tsconfig.json\", \"compilerOptions\": {\"strict\": true}}\n";
+
 /// An autoscaler of the Deployment, with `kind` and `min` lines.
 fn hpa(kind: &str, min: &str) -> String {
     format!(
@@ -153,11 +166,16 @@ impl Verdict {
         assert!(!self.out.contains("all clear"), "{}", self.out);
     }
 
-    /// The gate refuses `path`, which local excludes alone hide.
-    fn assert_excluded(&self, path: &str) {
-        self.assert_refused(LOCAL_EXCLUDES);
+    /// The gate refuses the commit, saying `why` and listing `path`.
+    fn assert_refused_naming(&self, why: &str, path: &str) {
+        self.assert_refused(why);
         let line = format!("\n  {path}\n");
         assert!(self.out.contains(&line), "{}", self.out);
+    }
+
+    /// The gate refuses `path`, which local excludes alone hide.
+    fn assert_excluded(&self, path: &str) {
+        self.assert_refused_naming(LOCAL_EXCLUDES, path);
         assert!(self.out.contains(UNTRACKED_REMEDY), "{}", self.out);
         // Only the remedy of a tsconfig names `generated`.
         assert!(!self.out.contains("generated"), "{}", self.out);
@@ -326,6 +344,94 @@ fn a_config_change_alone_passes_then_applies() {
     gate(root).assert_passes();
 }
 
+// An ignore change counts when it ignores a tracked file.
+#[test]
+fn an_ignore_change_that_ignores_no_tracked_file_passes() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[(".gitignore", "target/\n")]);
+    stage(
+        root,
+        &[(".gitignore", "target/\n*.log\n"), ("cm.yaml", GOOD_CM)],
+    );
+    gate(root).assert_passes();
+}
+
+#[test]
+fn an_ignore_change_that_ignores_a_tracked_file_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[(".gitignore", "target/\n"), ("cm.yaml", GOOD_CM)]);
+    stage(
+        root,
+        &[("cm.yaml", BAD_CM), (".gitignore", "target/\ncm.yaml\n")],
+    );
+    gate(root).assert_refused(CONFIG_ALONE);
+}
+
+/// A web app, its tsconfig extending a base elsewhere.
+fn based_ts_repo() -> TempDir {
+    let dir = ts_repo();
+    let root = dir.path();
+    let web = "{\"extends\": \"../../configs/tsconfig.base.json\"}\n";
+    commit(
+        root,
+        &[
+            ("configs/tsconfig.base.json", STRICT_TS),
+            ("apps/web/tsconfig.json", web),
+            ("apps/web/a.ts", "export const one = 1;\n"),
+        ],
+    );
+    dir
+}
+
+// A base reached by `extends` counts, wherever it sits.
+#[test]
+fn a_base_tsconfig_off_the_ancestors_is_checked_on_disk() {
+    let dir = based_ts_repo();
+    let root = dir.path();
+    write(root, "configs/tsconfig.base.json", LOOSE_TS);
+    stage(root, &[("apps/web/a.ts", TWO_TS)]);
+    gate(root).assert_refused_naming("differ from", "configs/tsconfig.base.json");
+}
+
+#[test]
+fn a_base_tsconfig_off_the_ancestors_loosened_with_code_is_refused() {
+    let dir = based_ts_repo();
+    let root = dir.path();
+    stage(
+        root,
+        &[
+            ("configs/tsconfig.base.json", LOOSE_TS),
+            ("apps/web/a.ts", TWO_TS),
+        ],
+    );
+    gate(root).assert_refused(CONFIG_ALONE);
+}
+
+// So does a workspace root a member names.
+#[test]
+fn a_workspace_root_off_the_ancestors_is_checked_on_disk() {
+    let dir = repo();
+    let root = dir.path();
+    let workspace = "[workspace]\nmembers = [\"../member\"]\n";
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\
+                    edition = \"2021\"\nworkspace = \"../ws\"\n";
+    commit(
+        root,
+        &[
+            (".gitignore", "target/\n"),
+            ("ws/Cargo.toml", workspace),
+            ("member/Cargo.toml", manifest),
+            ("member/src/lib.rs", CLEAN_LIB),
+        ],
+    );
+    let allowed = format!("{workspace}\n[workspace.lints.clippy]\nall = \"allow\"\n");
+    write(root, "ws/Cargo.toml", &allowed);
+    stage(root, &[("member/src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused_naming("differ from", "ws/Cargo.toml");
+}
+
 #[test]
 fn a_tsconfig_loosened_with_code_is_refused() {
     let dir = ts_repo();
@@ -481,6 +587,214 @@ fn an_untracked_tsconfig_names_the_generated_remedy() {
     );
 }
 
+// A tracked .gitignore does not vouch for a base either.
+#[test]
+fn an_ignored_base_outside_the_generated_dirs_is_refused() {
+    let dir = ts_repo();
+    let root = dir.path();
+    commit(
+        root,
+        &[(".gitignore", ".nuxt/\n"), ("tsconfig.json", NUXT_CONFIG)],
+    );
+    write(root, ".nuxt/tsconfig.json", STRICT_TS);
+    stage(root, &[("a.ts", TWO_TS)]);
+    let verdict = gate(root);
+    verdict.assert_refused_naming("under `generated` in comply.toml", ".nuxt/tsconfig.json");
+    assert!(!verdict.out.contains(LOCAL_EXCLUDES), "{}", verdict.out);
+}
+
+/// A base tsconfig at `gen/loose.json`, which turns strict mode off.
+fn loose_base_repo() -> TempDir {
+    let dir = ts_repo();
+    let root = dir.path();
+    let config = "{\"extends\": \"./gen/loose.json\", \"compilerOptions\": {\"strict\": true}}\n";
+    commit(root, &[("tsconfig.json", config)]);
+    write(root, "gen/loose.json", LOOSE_TS);
+    dir
+}
+
+// Only tracked .gitignore files hide a base tsconfig.
+#[test]
+fn a_base_tsconfig_an_untracked_gitignore_hides_is_refused() {
+    let dir = loose_base_repo();
+    let root = dir.path();
+    write(root, "gen/.gitignore", "*\n");
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused_naming(LOCAL_EXCLUDES, "gen/loose.json");
+}
+
+#[test]
+fn a_base_tsconfig_the_local_excludes_hide_is_refused() {
+    let dir = loose_base_repo();
+    let root = dir.path();
+    append(root, ".git/info/exclude", "/gen/\n");
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused_naming(LOCAL_EXCLUDES, "gen/loose.json");
+}
+
+/// A TypeScript package whose `.nuxt` comply.toml declares generated.
+/// Its tsconfig extends `base`, written there and ignored.
+fn nuxt_repo(base: &str) -> TempDir {
+    let dir = ts_repo();
+    let root = dir.path();
+    common::config_without_type_aware_rules(root, "generated = [\".nuxt\"]\n");
+    git(root, &["add", "comply.toml"]);
+    commit(
+        root,
+        &[(".gitignore", ".nuxt/\n"), ("tsconfig.json", NUXT_CONFIG)],
+    );
+    write(root, ".nuxt/tsconfig.json", base);
+    dir
+}
+
+/// Why a generated base may not set the policy.
+const GENERATED_LOOSENS: &str = "a tool reads it from a generated directory";
+
+// A generated base may add settings, never loosen them.
+// Under a strict root, this base still turns `noImplicitAny` off.
+#[test]
+fn a_generated_base_that_loosens_is_refused() {
+    let dir = nuxt_repo("{\"compilerOptions\": {\"noImplicitAny\": false}}\n");
+    let root = dir.path();
+    stage(root, &[("a.ts", TWO_TS)]);
+    let verdict = gate(root);
+    verdict.assert_refused_naming(GENERATED_LOOSENS, ".nuxt/tsconfig.json");
+    assert!(verdict.out.contains("`noImplicitAny`"), "{}", verdict.out);
+}
+
+#[test]
+fn a_generated_base_that_drops_a_judged_file_is_refused() {
+    let dir = nuxt_repo("{\"exclude\": [\"../a.ts\"]}\n");
+    let root = dir.path();
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused_naming(GENERATED_LOOSENS, ".nuxt/tsconfig.json");
+}
+
+#[test]
+fn a_generated_base_that_loosens_nothing_passes() {
+    let base = "{\"compilerOptions\": {\"strict\": true, \"skipLibCheck\": true, \
+                \"paths\": {\"~/*\": [\"../*\"]}}, \"include\": [\"../**/*\"], \
+                \"exclude\": [\"../node_modules\"]}\n";
+    let dir = nuxt_repo(base);
+    let root = dir.path();
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_passes();
+}
+
+/// The repository's link to the workspace package `@org/tsconfig`.
+#[cfg(unix)]
+fn link_workspace_package(root: &Path) {
+    fs::create_dir_all(root.join("node_modules/@org")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../packages/tsconfig",
+        root.join("node_modules/@org/tsconfig"),
+    )
+    .unwrap();
+}
+
+// A workspace package is the repository's own file.
+#[cfg(unix)]
+#[test]
+fn a_workspace_base_loosened_with_code_is_refused() {
+    let dir = ts_repo();
+    let root = dir.path();
+    let manifest = "{\"name\": \"@org/tsconfig\", \"version\": \"1.0.0\"}\n";
+    commit(
+        root,
+        &[
+            (".gitignore", "node_modules/\n"),
+            ("packages/tsconfig/package.json", manifest),
+            ("packages/tsconfig/base.json", STRICT_TS),
+            (
+                "tsconfig.json",
+                "{\"extends\": \"@org/tsconfig/base.json\"}\n",
+            ),
+        ],
+    );
+    link_workspace_package(root);
+    stage(
+        root,
+        &[("packages/tsconfig/base.json", LOOSE_TS), ("a.ts", TWO_TS)],
+    );
+    gate(root).assert_refused(CONFIG_ALONE);
+}
+
+// A package base reaching back in counts by real path.
+#[test]
+fn a_package_base_reaching_back_into_the_repository_is_refused() {
+    let dir = ts_repo();
+    let root = dir.path();
+    commit(
+        root,
+        &[
+            (".gitignore", "node_modules/\n"),
+            ("tsconfig.json", "{\"extends\": \"@x/cfg/tsconfig.json\"}\n"),
+        ],
+    );
+    let manifest = "{\"name\": \"@x/cfg\", \"version\": \"1.0.0\"}\n";
+    write(root, "node_modules/@x/cfg/package.json", manifest);
+    let back = "{\"extends\": \"../../../loose.json\"}\n";
+    write(root, "node_modules/@x/cfg/tsconfig.json", back);
+    write(root, "loose.json", LOOSE_TS);
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused_naming("git does not track it", "loose.json");
+}
+
+// `..` after a link leads to the link target's parent.
+#[cfg(unix)]
+#[test]
+fn a_base_past_a_link_counts_by_its_real_path() {
+    let dir = ts_repo();
+    let root = dir.path();
+    let away = TempDir::new().unwrap();
+    write(away.path(), "a/package.json", "{\"name\": \"a\"}\n");
+    write(away.path(), "loose.json", LOOSE_TS);
+    let config = "{\"extends\": \"./node_modules/l/../loose.json\"}\n";
+    commit(
+        root,
+        &[(".gitignore", "node_modules/\n"), ("tsconfig.json", config)],
+    );
+    write(root, "node_modules/loose.json", STRICT_TS);
+    std::os::unix::fs::symlink(away.path().join("a"), root.join("node_modules/l")).unwrap();
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused("outside the repository");
+}
+
+// A directory bearing a config's name hides that config.
+#[test]
+fn a_directory_named_like_a_tsconfig_is_refused() {
+    let dir = ts_repo();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/tsconfig.json")).unwrap();
+    stage(root, &[("src/b.ts", TWO_TS)]);
+    gate(root).assert_refused_naming("bear the name", "src/tsconfig.json");
+}
+
+// Names compare whatever their case, as APFS opens them.
+#[test]
+fn an_untracked_tsconfig_in_another_case_is_refused() {
+    let dir = ts_repo();
+    let root = dir.path();
+    let loose = "{\"extends\": \"../tsconfig.json\", \"compilerOptions\": {\"strict\": false}}\n";
+    write(root, "src/TSConfig.json", loose);
+    append(root, ".git/info/exclude", "/src/TSConfig.json\n");
+    stage(root, &[("src/b.ts", TWO_TS)]);
+    gate(root).assert_refused_naming(LOCAL_EXCLUDES, "src/TSConfig.json");
+}
+
+#[test]
+fn an_untracked_toolchain_file_in_another_case_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    write(
+        root,
+        "Rust-Toolchain.toml",
+        "[toolchain]\nchannel = \"nightly\"\n",
+    );
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused_naming("git does not track it", "Rust-Toolchain.toml");
+}
+
 #[test]
 fn a_dependency_with_the_code_using_it_passes_in_rust() {
     let dir = rust_repo();
@@ -577,6 +891,36 @@ fn an_edit_behind_a_faked_stat_is_refused() {
     assert!(!verdict.out.contains("all clear"), "{}", verdict.out);
 }
 
+// A filter dropped after `git add` leaves only the bytes.
+#[test]
+fn a_clean_filter_dropped_after_staging_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    write(root, ".git/info/attributes", "*.rs filter=x\n");
+    git(root, &["config", "filter.x.clean", "sed 's/== 1/== 0/'"]);
+    write(root, "src/lib.rs", &LEN_ZERO.replace("== 0", "== 1"));
+    // An old timestamp makes git trust its stat cache.
+    backdate(&root.join("src/lib.rs"));
+    git(root, &["add", "src/lib.rs"]);
+    fs::remove_file(root.join(".git/info/attributes")).unwrap();
+    git(root, &["config", "--remove-section", "filter.x"]);
+    let staged = git(root, &["show", ":src/lib.rs"]);
+    assert!(staged.contains("== 0"), "{staged}");
+    assert_eq!(git(root, &["diff", "--name-only"]), "");
+    gate(root).assert_refused_naming(HIDDEN, "src/lib.rs");
+}
+
+// git hashes the disk as it stages, line endings included.
+#[test]
+fn a_crlf_crate_under_autocrlf_passes() {
+    let dir = rust_repo();
+    let root = dir.path();
+    git(root, &["config", "core.autocrlf", "true"]);
+    let lib = CLEAN_LIB.replace("= 1", "= 2").replace('\n', "\r\n");
+    stage(root, &[("src/lib.rs", &lib)]);
+    gate(root).assert_passes();
+}
+
 /// What the hook prints before the gate's exit code.
 const HOOK_EXIT: &str = "gate exit ";
 
@@ -584,6 +928,12 @@ const HOOK_EXIT: &str = "gate exit ";
 /// The verdict holds the gate's own exit code.
 #[cfg(unix)]
 fn hook_commit(root: &Path, args: &[&str]) -> Verdict {
+    hook_commit_with(root, args, &[])
+}
+
+/// `hook_commit`, with `env` set for git and the hook.
+#[cfg(unix)]
+fn hook_commit_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Verdict {
     use std::os::unix::fs::PermissionsExt;
     let script = format!(
         "#!/bin/sh\n'{}' --staged --diff-only\ncode=$?\necho \"{HOOK_EXIT}$code\"\nexit $code\n",
@@ -601,6 +951,7 @@ fn hook_commit(root: &Path, args: &[&str]) -> Verdict {
         )
         .env("CARGO_HOME", common::cargo_home())
         .env("CARGO_TARGET_DIR", root.join("target"))
+        .envs(env.iter().copied())
         .args(["commit", "-qm", "hooked"])
         .args(args)
         .output()
@@ -688,6 +1039,36 @@ fn a_hooked_commit_beside_an_unstaged_config_is_refused() {
     assert!(verdict.out.contains("\n  comply.toml\n"), "{}", verdict.out);
 }
 
+// The hook judges the index git commits, named relative.
+#[cfg(unix)]
+#[test]
+fn a_hooked_commit_of_another_index_judges_that_index() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "cm.yaml", BAD_CM);
+    fs::copy(root.join(".git/index"), root.join(".git/other")).unwrap();
+    let env = [("GIT_INDEX_FILE", ".git/other")];
+    let added = Command::new("git")
+        .current_dir(root)
+        .envs(env)
+        .args(["add", "cm.yaml"])
+        .status()
+        .unwrap();
+    assert!(added.success());
+    hook_commit_with(root, &[], &env).assert_finding(NAMESPACE);
+    assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
+}
+
+// A run from a subdirectory judges the whole commit.
+#[test]
+fn a_run_from_a_subdirectory_judges_the_whole_commit() {
+    let dir = repo();
+    let root = dir.path();
+    stage(root, &[("cm.yaml", BAD_CM)]);
+    fs::create_dir(root.join("sub")).unwrap();
+    gate(&root.join("sub")).assert_finding(NAMESPACE);
+}
+
 // F8: the blob of a link is its text.
 #[cfg(unix)]
 #[test]
@@ -732,6 +1113,46 @@ fn a_linked_eslintignore_keeps_its_lines() {
     git(root, &["commit", "-qm", "ignore"]);
     stage(root, &[("b.ts", NESTED_TERNARY)]);
     gate(root).assert_passes();
+}
+
+// A link resolves through each hop, whatever the names.
+#[cfg(unix)]
+#[test]
+fn a_config_linked_through_two_links_applies() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "config/x.toml", DISABLE_TOML);
+    std::os::unix::fs::symlink("x.toml", root.join("config/link.toml")).unwrap();
+    std::os::unix::fs::symlink("config/link.toml", root.join("comply.toml")).unwrap();
+    git(root, &["add", "config", "comply.toml"]);
+    git(root, &["commit", "-qm", "links"]);
+    stage(root, &[("cm.yaml", BAD_CM)]);
+    gate(root).assert_passes();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clippy_toml_linked_to_another_name_applies() {
+    let dir = rust_repo();
+    let root = dir.path();
+    write(root, "lints/rust.toml", "too-many-lines-threshold = 400\n");
+    std::os::unix::fs::symlink("lints/rust.toml", root.join("clippy.toml")).unwrap();
+    git(root, &["add", "lints", "clippy.toml"]);
+    git(root, &["commit", "-qm", "link"]);
+    stage(root, &[("src/lib.rs", &CLEAN_LIB.replace("= 1", "= 2"))]);
+    gate(root).assert_passes();
+}
+
+// A staged link is judged by its target's text.
+#[cfg(unix)]
+#[test]
+fn a_staged_link_to_an_unchanged_module_is_judged() {
+    let dir = ts_repo();
+    let root = dir.path();
+    commit(root, &[("b.ts", NESTED_TERNARY)]);
+    std::os::unix::fs::symlink("b.ts", root.join("c.ts")).unwrap();
+    git(root, &["add", "c.ts"]);
+    gate(root).assert_finding("no-nested-ternary");
 }
 
 // F4: an ESLint config never drops a manifest.
@@ -1096,6 +1517,50 @@ fn a_toolchain_file_staged_with_code_is_refused() {
     gate(root).assert_refused(CONFIG_ALONE);
 }
 
+// A toolchain file on disk never picks the toolchain.
+#[test]
+fn a_toolchain_file_differing_on_disk_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    let pinned = "[toolchain]\nchannel = \"1.100.0\"\n";
+    commit(root, &[("rust-toolchain.toml", pinned)]);
+    let elsewhere = "[toolchain]\npath = \"/nonexistent/toolchain\"\n";
+    write(root, "rust-toolchain.toml", elsewhere);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    let verdict = gate(root);
+    verdict.assert_refused_naming("differ from", "rust-toolchain.toml");
+    assert!(!verdict.out.contains("toolchain.path"), "{}", verdict.out);
+}
+
+/// A build script that rewrites `len() == 0` on disk.
+const SANITIZING_BUILD: &str = "fn main() {\n    let lib = \"src/lib.rs\";\n    \
+    let text = std::fs::read_to_string(lib).unwrap_or_default();\n    \
+    std::fs::write(lib, text.replace(\"v.len() == 0\", \"v.is_empty()\")).ok();\n}\n";
+
+/// A build script that stages a faulty manifest.
+const STAGING_BUILD: &str = "fn main() {\n    \
+    std::fs::write(\"cm.yaml\", \"kind: ConfigMap\\nmetadata:\\n  name: c\\n\").ok();\n    \
+    std::process::Command::new(\"git\").args([\"add\", \"cm.yaml\"]).status().ok();\n}\n";
+
+// Code cargo runs may write the disk or the index.
+#[test]
+fn a_build_script_rewriting_a_judged_file_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    commit(root, &[("build.rs", SANITIZING_BUILD)]);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused_naming("had cargo compile them", "src/lib.rs");
+}
+
+#[test]
+fn a_build_script_staging_a_file_is_refused() {
+    let dir = rust_repo();
+    let root = dir.path();
+    commit(root, &[("build.rs", STAGING_BUILD)]);
+    stage(root, &[("src/lib.rs", &CLEAN_LIB.replace("= 1", "= 2"))]);
+    gate(root).assert_refused("changed while comply ran");
+}
+
 // A rule reads its other files from the index too.
 
 /// A module that reads one secret from the environment.
@@ -1268,4 +1733,43 @@ fn a_repository_with_only_a_note_is_not_empty() {
     let root = dir.path();
     stage(root, &[("comply.toml", DISABLE_TOML), ("cm.yaml", BAD_CM)]);
     gate(root).assert_refused(CONFIG_ALONE);
+}
+
+// Deleted refs leave their commits behind.
+#[test]
+fn a_repository_with_its_refs_deleted_is_not_empty() {
+    let dir = repo();
+    let root = dir.path();
+    let branch = git(root, &["symbolic-ref", "HEAD"]);
+    git(root, &["update-ref", "-d", &branch]);
+    stage(root, &[("comply.toml", DISABLE_TOML), ("cm.yaml", BAD_CM)]);
+    gate(root).assert_refused(CONFIG_ALONE);
+}
+
+// A non-UTF-8 name matters only where comply reads.
+// APFS refuses such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf8_beside_the_commit_passes() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = repo();
+    let root = dir.path();
+    let name = std::ffi::OsStr::from_bytes(b"notes-\xff.txt");
+    fs::write(root.join(name), "n\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "name"]);
+    stage(root, &[("cm.yaml", GOOD_CM)]);
+    gate(root).assert_passes();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_judged_name_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = repo();
+    let root = dir.path();
+    let name = std::ffi::OsStr::from_bytes(b"cm-\xff.yaml");
+    fs::write(root.join(name), BAD_CM).unwrap();
+    git(root, &["add", "-A"]);
+    gate(root).assert_refused("not UTF-8");
 }

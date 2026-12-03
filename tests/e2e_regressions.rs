@@ -3510,15 +3510,27 @@ fn duplicated_module_8611() -> String {
     )
 }
 
+/// Sixty YAML steps, long enough for `no-clones`.
+fn duplicated_steps_8611() -> String {
+    (1..=60)
+        .map(|i| format!("step_{i}:\n  run: deploy_service_{i} --region eu-west-{i}\n"))
+        .collect()
+}
+
 /// A git repository with `a.ts` committed, ready for staged changes.
 fn repo_with_committed_original_8611() -> TempDir {
+    repo_with_committed_8611("a.ts", &duplicated_module_8611())
+}
+
+/// A git repository with `name` committed, ready for staged changes.
+fn repo_with_committed_8611(name: &str, text: &str) -> TempDir {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "user.name", "t"]);
     common::without_type_aware_rules(root);
-    fs::write(root.join("a.ts"), duplicated_module_8611()).unwrap();
+    fs::write(root.join(name), text).unwrap();
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "init"]);
     dir
@@ -3542,6 +3554,44 @@ fn staged_copy_of_an_unchanged_function_is_reported_issue_8611() {
         .stdout(on_b_naming_a("no-duplicate-function"))
         .stdout(on_b_naming_a("no-clones"))
         .stdout(on_b_naming_a("no-duplicate-comments"));
+}
+
+// A sparse checkout leaves the original off the disk.
+// Its blob still counts for the copies.
+// No tool reads YAML, so its disk copy may lack.
+#[test]
+fn a_staged_copy_of_a_file_off_the_disk_is_reported_issue_8611() {
+    let dir = repo_with_committed_8611("a.yaml", &duplicated_steps_8611());
+    let root = dir.path();
+    git(root, &["update-index", "--skip-worktree", "a.yaml"]);
+    fs::remove_file(root.join("a.yaml")).unwrap();
+    fs::write(root.join("b.yaml"), duplicated_steps_8611()).unwrap();
+    git(root, &["add", "b.yaml"]);
+    let copied = r"b\.yaml:\d+:\d+: error \[no-clones\][^\n]*a\.yaml";
+    common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_match(copied).unwrap());
+}
+
+// The TypeScript tools read the disk, which lacks the original.
+#[test]
+fn a_typescript_original_off_the_disk_is_refused_issue_8611() {
+    let dir = repo_with_committed_original_8611();
+    let root = dir.path();
+    git(root, &["update-index", "--skip-worktree", "a.ts"]);
+    fs::remove_file(root.join("a.ts")).unwrap();
+    fs::write(root.join("b.ts"), duplicated_module_8611()).unwrap();
+    git(root, &["add", "b.ts"]);
+    common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("git hides"))
+        .stderr(predicate::str::contains("\n  a.ts\n"));
 }
 
 #[test]
