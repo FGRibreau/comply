@@ -485,19 +485,17 @@ fn from_working_directory(
 
 /// `path`, from the repository root, named from the directory `prefix`.
 fn relative_to(path: &Path, prefix: &Path) -> PathBuf {
-    let mut rest = path.components().peekable();
-    let mut ups = PathBuf::new();
-    for part in prefix.components() {
-        if rest.peek() == Some(&part) {
-            rest.next();
-        } else {
-            ups.push("..");
-        }
-    }
-    // A shared lead resolved, a mismatch climbs back out.
-    let mut shown = ups;
-    shown.extend(rest);
-    shown
+    let shared = path
+        .components()
+        .zip(prefix.components())
+        .take_while(|(part, lead)| part == lead)
+        .count();
+    // Past the shared lead, each prefix part climbs out once.
+    let ups = prefix
+        .components()
+        .skip(shared)
+        .map(|_| Component::ParentDir);
+    ups.chain(path.components().skip(shared)).collect()
 }
 
 /// The files a path scan of `path` finds.
@@ -2101,6 +2099,21 @@ mod tests {
         assert!(Language::Tsx.is_typescript_family());
         assert!(Language::JavaScript.is_typescript_family());
         assert!(!Language::Rust.is_typescript_family());
+    }
+
+    #[test]
+    fn a_path_outside_the_working_directory_climbs_out_whole() {
+        let cases = [
+            ("pkg/q.sql", "pkg", "q.sql"),
+            ("a.sql", "pkg", "../a.sql"),
+            ("sub/z.sql", "pkg/sub", "../../sub/z.sql"),
+            ("pkg/sub/r.sql", "pkg/sub", "r.sql"),
+            ("a.sql", "", "a.sql"),
+        ];
+        for (path, prefix, shown) in cases {
+            let got = relative_to(Path::new(path), Path::new(prefix));
+            assert_eq!(got, PathBuf::from(shown), "{path} from {prefix}");
+        }
     }
 
     #[test]

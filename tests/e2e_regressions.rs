@@ -6119,7 +6119,16 @@ fn a_file_under_another_comply_toml_is_refused() {
     assert!(stderr.contains(named), "{stderr}");
     assert!(stderr.contains("Run comply from pkg for them"), "{stderr}");
     assert!(!stderr.contains("\n  a.sql"), "{stderr}");
-    // From its directory, the run applies it.
+    // From pkg, its own config judges its files.
+    // The defaults never apply to them.
+    // The root query is in the commit, under another config.
+    let (code, stdout, stderr) = comply_in(&root.join("pkg"), &["--staged"]);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    let foreign =
+        "\n  ../a.sql\nthey fall under no comply.toml, but this run applied pkg/comply.toml";
+    assert!(stderr.contains(foreign), "{stderr}");
+    assert!(!stderr.contains("q.sql"), "{stderr}");
+    git(root, &["reset", "-q", "--", "a.sql"]);
     let (code, stdout, stderr) = comply_in(&root.join("pkg"), &["--staged"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     // From below it, the run misses it, and refuses.

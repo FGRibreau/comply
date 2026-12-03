@@ -1009,7 +1009,16 @@ fn config_groups(
             .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf)
     };
     if !matches!(mode, ScanMode::All(_)) {
-        let first = discovered.first().map_or_else(|| cwd.clone(), anchor);
+        // A file under the working directory picks the config first.
+        let is_below = |file: &&SourceFile| {
+            let is_above = file.path.starts_with("..") || file.path.is_absolute();
+            !is_above
+        };
+        let first = discovered
+            .iter()
+            .find(is_below)
+            .or(discovered.first())
+            .map_or_else(|| cwd.clone(), anchor);
         let config = Config::load_from(&first)?;
         files::refuse_foreign_configs(mode, &discovered, config.dir())?;
         return Ok(vec![(config, discovered)]);
