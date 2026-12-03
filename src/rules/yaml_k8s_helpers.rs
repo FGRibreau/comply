@@ -16,13 +16,20 @@
 
 use tree_sitter::Node;
 
-/// True if `node` is a `block_mapping` whose key set identifies it as a
-/// Kubernetes manifest (has both `apiVersion` and `kind` at the top level).
+/// Whether `node` is a mapping with `apiVersion` and `kind`.
+/// Nested, it also needs `metadata`; else it references an object.
 #[must_use]
 pub fn is_k8s_manifest_mapping(node: Node, source: &[u8]) -> bool {
-    node.kind() == "block_mapping"
-        && has_key(node, source, "apiVersion")
-        && has_key(node, source, "kind")
+    let is_typed = has_key(node, source, "apiVersion") && has_key(node, source, "kind");
+    let is_object = is_document_top(node) || has_key(node, source, "metadata");
+    node.kind() == "block_mapping" && is_typed && is_object
+}
+
+/// Whether `mapping` is the top mapping of a YAML document.
+#[must_use]
+pub fn is_document_top(mapping: Node) -> bool {
+    let holder = mapping.parent().and_then(|block| block.parent());
+    holder.is_some_and(|holder| holder.kind() == "document")
 }
 
 /// Return the `block_mapping` inside a `document` node (skipping the

@@ -45,6 +45,64 @@ fn multiple_violations_are_all_reported() {
         .stdout(predicate::str::contains("no-generic-names"));
 }
 
+/// An autoscaler, labelled, whose `scaleTargetRef` names a Deployment.
+const AUTOSCALER: &str = "\
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: app
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: app
+    app.kubernetes.io/instance: app
+spec:
+  minReplicas: 2
+  maxReplicas: 4
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: app
+";
+
+// A reference is no object. Only the autoscaler is judged.
+#[test]
+fn a_reference_to_an_object_is_not_judged_as_one() {
+    let (_dir, path) = write_ts_file("hpa.yaml", AUTOSCALER);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains("[k8s-hpa-min-three-replicas]"))
+        .stdout(predicate::str::contains("[k8s-min-replicas-two]").not())
+        .stdout(predicate::str::contains("[k8s-require-standard-labels]").not())
+        .stdout(predicate::str::contains("[k8s-rolling-update-zero-unavailable]").not());
+}
+
+/// A list holding a Deployment that sets no replicas.
+const DEPLOYMENT_LIST: &str = "\
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: app
+      namespace: prod
+    spec:
+      template:
+        spec:
+          containers: []
+";
+
+// An embedded object carries metadata, so it stays judged.
+#[test]
+fn an_object_embedded_in_a_list_is_still_judged() {
+    let (_dir, path) = write_ts_file("list.yaml", DEPLOYMENT_LIST);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains("[k8s-min-replicas-two]"));
+}
+
 #[test]
 fn nginx_add_header_without_always_is_reported_only_in_nginx_files() {
     let dir = tempfile::TempDir::new().unwrap();
