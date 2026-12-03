@@ -38,6 +38,8 @@ pub struct ChangedLines {
     markers: FxHashMap<PathBuf, BTreeSet<usize>>,
     /// Kinds of the documents the change touches.
     kinds: TouchedKinds,
+    /// YAML files the change deletes, from the root.
+    deleted: Vec<PathBuf>,
 }
 
 /// Kinds of the manifests a change touches.
@@ -119,6 +121,26 @@ impl ChangedLines {
             .is_some_and(|set| set.range(gaps).next().is_some());
         is_added || is_removed
     }
+
+    /// YAML files the change deletes, from the root.
+    #[must_use]
+    pub fn deleted(&self) -> &[PathBuf] {
+        &self.deleted
+    }
+
+    /// Linked rules whose kinds the change may touch.
+    /// Their findings may sit in files the change keeps.
+    #[must_use]
+    pub fn linked_rules(&self) -> Vec<String> {
+        let rules = crate::rules::all_rule_defs_static().iter();
+        rules
+            .filter(|rule| match finding_scope(rule.meta.id) {
+                FindingScope::Linked(kinds) => self.kinds.may_hold(kinds),
+                FindingScope::Line | FindingScope::Document => false,
+            })
+            .map(|rule| rule.meta.id.to_owned())
+            .collect()
+    }
 }
 
 /// Scope of the findings of rule `id`.
@@ -154,6 +176,7 @@ pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
     };
     let mut changed = parse_unified_diff(&run_git_diff(&mut cmd)?);
     changed.markers = document_markers(mode, &changed)?;
+    changed.deleted = deleted_manifests(mode)?;
     Ok(changed)
 }
 
@@ -230,6 +253,56 @@ pub fn refuse_unread(mode: &ScanMode, scope: &[PathBuf], changed: &ChangedLines)
         .map(|path| (path.clone(), why.to_owned()))
         .collect();
     crate::toolchain::refuse_unanalyzed(&gaps)
+}
+
+/// The YAML files the change deletes, from the repository root.
+fn deleted_manifests(mode: &ScanMode) -> Result<Vec<PathBuf>> {
+    let flags = ["--name-only", "-z", "--no-renames", "--diff-filter=D"];
+    let Some(mut cmd) = git_diff(mode, &flags) else {
+        return Ok(Vec::new());
+    };
+    let listing = run_git_diff(&mut cmd)?;
+    Ok(listing
+        .split(|&byte| byte == 0)
+        .filter_map(crate::index_view::path_of)
+        .filter(|path| Language::from_path(path) == Some(Language::Yaml))
+        .collect())
+}
+
+/// The files `keep` accepts on the side `mode` diffs from.
+/// A side with no commit holds none.
+pub fn base_files(
+    mode: &ScanMode,
+    top: &Path,
+    keep: impl Fn(&Path) -> bool,
+) -> Result<crate::index_view::RevisionFiles> {
+    use crate::index_view::{Base, revision_files};
+    match mode {
+        ScanMode::All(_) => Ok(Vec::new()),
+        ScanMode::WorkingTree => crate::index_view::index_files(top, keep),
+        ScanMode::Staged => match crate::index_view::base_of(top)? {
+            Base::Head(sha) => revision_files(top, &sha, keep),
+            Base::Orphan(_) | Base::Empty => Ok(Vec::new()),
+        },
+        ScanMode::LastCommit => revision_files(top, "HEAD~1", keep),
+        ScanMode::Commit(sha) => {
+            let parent = format!("{sha}^");
+            if !is_commit(top, &parent)? {
+                return Ok(Vec::new());
+            }
+            revision_files(top, &parent, keep)
+        }
+        ScanMode::Range(from, _) => revision_files(top, from, keep),
+    }
+}
+
+/// Whether `rev` names a commit. A root commit has no parent.
+fn is_commit(top: &Path, rev: &str) -> Result<bool> {
+    let mut cmd = crate::index_view::git_in(top);
+    let target = format!("{rev}^{{commit}}");
+    cmd.args(["rev-parse", "--verify", "--quiet"]).arg(target);
+    let out = crate::files::run_git(&mut cmd, "git rev-parse for --diff-only")?;
+    Ok(out.status.success())
 }
 
 /// The `unread` files whose added lines the patch hid.
@@ -1093,6 +1166,36 @@ diff --git a/x.rs b/x.rs
         let diff = "+++ b/app.ts\n@@ -1 +1 @@\n-const kind = 1;\n+const kind = 2;\n";
         let changed = parse_unified_diff(diff.as_bytes());
         assert_eq!(kept(deployment_findings(), &changed), Vec::<String>::new());
+    }
+
+    // An account is deleted.
+    // Rules reading any kind or accounts rejudge.
+    #[test]
+    fn names_the_linked_rules_of_a_deleted_kind() {
+        let diff = "--- a/sa.yaml\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-apiVersion: v1\n-kind: ServiceAccount\n";
+        let mut rules = parse_unified_diff(diff.as_bytes()).linked_rules();
+        rules.sort();
+        assert_eq!(
+            rules,
+            ["k8s-dangling-hpa", "k8s-non-existent-service-account"]
+        );
+    }
+
+    // A YAML file changes; its kinds are unknown.
+    #[test]
+    fn names_every_linked_rule_when_a_yaml_file_changes() {
+        let diff = "+++ b/deploy.yaml\n@@ -1 +1 @@\n-a: 1\n+a: 2\n";
+        let rules = parse_unified_diff(diff.as_bytes()).linked_rules();
+        for id in ["k8s-dangling-service", "k8s-dangling-network-policy"] {
+            assert!(rules.iter().any(|rule| rule == id), "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn names_no_linked_rule_when_no_manifest_changes() {
+        let diff = "+++ b/app.ts\n@@ -1 +1 @@\n-const kind = 1;\n+const kind = 2;\n";
+        let rules = parse_unified_diff(diff.as_bytes()).linked_rules();
+        assert!(rules.is_empty(), "{rules:?}");
     }
 
     // Two manifests; the change touches the second only.

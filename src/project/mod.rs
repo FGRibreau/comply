@@ -3546,6 +3546,16 @@ impl ProjectCtx {
         Self::default()
     }
 
+    /// Empty instance holding `index` as its Kubernetes index.
+    /// Only the manifest rules read it.
+    #[must_use]
+    pub fn with_k8s_index(index: K8sIndex) -> Self {
+        Self {
+            k8s_index: OnceLock::from(index),
+            ..Self::default()
+        }
+    }
+
     /// Empty instance with `uses_tailwind()` forced to `true`. Lets Tailwind
     /// rule unit tests exercise their class-matching logic without staging a
     /// `tailwind.config` on disk.

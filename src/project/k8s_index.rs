@@ -23,6 +23,8 @@
 //!   need to test "does any workload's labels match all keys/values in
 //!   this selector?" call `has_pods_matching`.
 
+use std::path::PathBuf;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
@@ -71,7 +73,23 @@ impl K8sIndex {
             .map_init(Parser::new, |parser, file| extract_for(parser, file))
             .flatten()
             .collect();
+        Self::assemble(per_file)
+    }
 
+    /// The index `build` makes, from `sources` in order.
+    /// Each source is a path and its bytes.
+    #[must_use]
+    pub fn from_sources(sources: &[(PathBuf, Vec<u8>)]) -> Self {
+        let per_file: Vec<FileExtract> = sources
+            .par_iter()
+            .filter(|(path, _)| Language::from_path(path) == Some(Language::Yaml))
+            .map(|(_, bytes)| FileExtract::of(bytes))
+            .collect();
+        Self::assemble(per_file)
+    }
+
+    /// The index of `per_file`. A later file wins a shared key.
+    fn assemble(per_file: Vec<FileExtract>) -> Self {
         let mut idx = K8sIndex::default();
         for extract in per_file {
             for resource in extract.resources {
@@ -165,7 +183,7 @@ impl K8sIndex {
 }
 
 /// One indexed manifest's contribution to the global index.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ResourceEntry {
     kind: String,
     namespace: String,
@@ -174,14 +192,33 @@ struct ResourceEntry {
     service_selector: Option<FxHashMap<String, String>>,
 }
 
-#[derive(Debug, Default)]
-struct FileExtract {
+/// What one YAML file adds to the index.
+/// Two files with equal facts add the same entries.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FileExtract {
     resources: Vec<ResourceEntry>,
+}
+
+impl FileExtract {
+    /// The facts of `source`, one YAML file's bytes.
+    /// Bytes that are not UTF-8 add nothing, as in `build`.
+    #[must_use]
+    pub fn of(source: &[u8]) -> Self {
+        std::str::from_utf8(source)
+            .ok()
+            .and_then(|text| extract_source(&mut Parser::new(), text))
+            .unwrap_or_default()
+    }
 }
 
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<FileExtract> {
     // A staged run reads the index, never the disk.
     let source = crate::index_view::read_to_string(&file.path).ok()?;
+    extract_source(parser, &source)
+}
+
+/// The facts of `source`; `None` when it holds no manifest.
+fn extract_source(parser: &mut Parser, source: &str) -> Option<FileExtract> {
     // Every k8s manifest requires `apiVersion`; a YAML file without it
     // (lockfile, CI config) can't contribute resources, so skip the
     // tree-sitter parse entirely.
@@ -275,8 +312,21 @@ fn extract_string_map(mapping: Node, source: &[u8]) -> FxHashMap<String, String>
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
     use tempfile::TempDir;
+
+    // An image is no index fact; a pod label is.
+    #[test]
+    fn facts_move_with_labels_not_with_images() {
+        let manifest = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: w\nspec:\n  template:\n    metadata:\n      labels:\n        app: w\n    spec:\n      containers:\n        - image: a:1\n";
+        let facts = FileExtract::of(manifest.as_bytes());
+        let retagged = manifest.replace("a:1", "a:2");
+        assert_eq!(facts, FileExtract::of(retagged.as_bytes()));
+        let relabelled = manifest.replace("app: w", "app: v");
+        assert_ne!(facts, FileExtract::of(relabelled.as_bytes()));
+        let sources = [(PathBuf::from("w.yaml"), manifest.as_bytes().to_vec())];
+        let index = K8sIndex::from_sources(&sources);
+        assert!(index.has_resource("Deployment", "default", "w"));
+    }
 
     fn build_index(files: &[(&str, &str)]) -> (TempDir, K8sIndex, Vec<PathBuf>) {
         let dir = TempDir::new().unwrap();

@@ -834,8 +834,16 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let t_discovery = Instant::now();
     let (discovered, divergence) = files::discover(&mode)?;
     timings.discovery = t_discovery.elapsed();
+    let changed = cli
+        .diff_only
+        .then(|| changed_lines::changed_lines(&mode))
+        .transpose()?;
+    // A deleted manifest may break one the change keeps.
+    let is_deleting = changed
+        .as_ref()
+        .is_some_and(|changed| !changed.deleted().is_empty());
 
-    if discovered.is_empty() {
+    if discovered.is_empty() && !is_deleting {
         if !cli.should_emit_json {
             println!("comply: no files to lint");
         } else {
@@ -901,8 +909,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let t_post = Instant::now();
     // Paths stay as discovered unless `--diff-only` makes them repo-relative.
     let mut paths_root = std::path::PathBuf::new();
-    if cli.diff_only {
-        let changed = changed_lines::changed_lines(&mode)?;
+    if let Some(changed) = &changed {
         paths_root = changed_lines::git_repo_root().unwrap_or(paths_root);
         // comply names discovered paths from the working directory.
         let base = std::env::current_dir().unwrap_or_default();
@@ -910,12 +917,25 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             .iter()
             .map(|file| changed_lines::normalise_path(&file.path, &paths_root, &base))
             .collect();
-        changed_lines::refuse_unread(&mode, &scope, &changed)?;
+        changed_lines::refuse_unread(&mode, &scope, changed)?;
         for diag in &mut after_suppressions {
             let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root, &base);
             diag.path = std::sync::Arc::from(normalised);
         }
-        changed_lines::retain_in_diff(&mut after_suppressions, &changed);
+        changed_lines::retain_in_diff(&mut after_suppressions, changed);
+        // A diff mode judges every file with one config.
+        if let Some((config, _)) = groups.first() {
+            let diff = Diff {
+                mode: &mode,
+                changed,
+                top: &paths_root,
+                cwd: &base,
+            };
+            let (made, notes) =
+                judge_kept_manifests(&diff, &discovered, config, divergence.as_ref())?;
+            unanalyzed.extend(notes);
+            after_suppressions.extend(made);
+        }
     }
     if cli.fix {
         let rewritten = fix::rewrite_copy(&mut after_suppressions, &paths_root);
@@ -1362,6 +1382,154 @@ fn collect_all_diagnostics(
 
     report_unlinted(&project);
     Ok((diagnostics, project))
+}
+
+/// What `--diff-only` reads of the change.
+struct Diff<'a> {
+    /// The scan mode, which names the base side.
+    mode: &'a ScanMode,
+    /// The lines and files the change touches.
+    changed: &'a changed_lines::ChangedLines,
+    /// The repository root.
+    top: &'a std::path::Path,
+    /// The directory discovered paths start from.
+    cwd: &'a std::path::Path,
+}
+
+/// Findings from the root, then the files left unanalyzed.
+type Judged = (Vec<Diagnostic>, Vec<(std::path::PathBuf, String)>);
+
+/// Linked findings the change makes in files it keeps.
+/// Moved index facts alone can make one.
+/// A finding the base also gives is old.
+fn judge_kept_manifests(
+    diff: &Diff,
+    discovered: &[&SourceFile],
+    config: &Config,
+    divergence: Option<&files::Divergence>,
+) -> Result<Judged> {
+    let linked = diff.changed.linked_rules();
+    let moved = if linked.is_empty() {
+        Vec::new()
+    } else {
+        moved_manifests(diff, discovered)?
+    };
+    if moved.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let rel = |path: &std::path::Path| changed_lines::normalise_path(path, diff.top, diff.cwd);
+    let deleted: FxHashSet<&std::path::Path> = diff
+        .changed
+        .deleted()
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    // A deleted file places its root. It holds nothing.
+    let mut manifests: Vec<(std::path::PathBuf, SourceFile)> =
+        index_files(&moved, diff.cwd, divergence)?
+            .into_iter()
+            .filter(|file| matches!(file.language, Language::Yaml | Language::Json))
+            .map(|file| (rel(&file.path), file))
+            .filter(|(path, _)| !deleted.contains(path.as_path()))
+            .collect();
+    // Both indexes read their files in one order.
+    manifests.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let yaml: Vec<&SourceFile> = manifests
+        .iter()
+        .map(|(_, file)| file)
+        .filter(|file| file.language == Language::Yaml)
+        .collect();
+    let index = crate::project::k8s_index::K8sIndex::build(&yaml);
+    let head = std::sync::Arc::new(crate::project::ProjectCtx::with_k8s_index(index));
+    let indexed: FxHashSet<std::path::PathBuf> = manifests
+        .iter()
+        .map(|(path, _)| path.clone())
+        .chain(diff.changed.deleted().iter().cloned())
+        .collect();
+    let touched: FxHashSet<std::path::PathBuf> = discovered
+        .iter()
+        .map(|file| rel(&file.path))
+        .chain(diff.changed.deleted().iter().cloned())
+        .collect();
+    let kept: Vec<SourceFile> = manifests
+        .into_iter()
+        .filter(|(path, _)| !touched.contains(path))
+        .map(|(_, file)| file)
+        .collect();
+    let refs: Vec<&SourceFile> = kept.iter().collect();
+    let found = engine::lint_files_with_project(&refs, config, &head, Some(linked.as_slice()))?;
+    report_unlinted(&head);
+    let found = apply_config_filters(found, config);
+    let found = ignore_comments::apply_to_all(found, &kept, &head.clean_files_snapshot());
+    let mut notes = head.unanalyzed_snapshot();
+    if found.is_empty() {
+        return Ok((found, notes));
+    }
+    // The base side judges the flagged files again.
+    let is_indexed = |path: &std::path::Path| {
+        indexed.contains(path) && Language::from_path(path) == Some(Language::Yaml)
+    };
+    let base = changed_lines::base_files(diff.mode, diff.top, is_indexed)?;
+    let index = crate::project::k8s_index::K8sIndex::from_sources(&base);
+    let before_ctx = std::sync::Arc::new(crate::project::ProjectCtx::with_k8s_index(index));
+    let flagged: FxHashSet<&std::path::Path> =
+        found.iter().map(|diag| diag.path.as_ref()).collect();
+    let rejudged: Vec<&SourceFile> = kept
+        .iter()
+        .filter(|file| flagged.contains(file.path.as_path()))
+        .collect();
+    let before =
+        engine::lint_files_with_project(&rejudged, config, &before_ctx, Some(linked.as_slice()))?;
+    notes.extend(before_ctx.unanalyzed_snapshot());
+    let key = |diag: &Diagnostic| {
+        let path = diag.path.clone();
+        (diag.rule_id.clone(), path, diag.line, diag.message.clone())
+    };
+    let known: FxHashSet<_> = before.iter().map(key).collect();
+    let made = found
+        .into_iter()
+        .filter(|diag| !known.contains(&key(diag)))
+        .map(|mut diag| {
+            diag.path = std::sync::Arc::from(rel(&diag.path));
+            diag
+        })
+        .collect();
+    Ok((made, notes))
+}
+
+/// The changed YAML files whose index facts move.
+/// A deleted file moves the facts it held.
+fn moved_manifests(diff: &Diff, discovered: &[&SourceFile]) -> Result<Vec<SourceFile>> {
+    use crate::project::k8s_index::FileExtract;
+    let rel = |path: &std::path::Path| changed_lines::normalise_path(path, diff.top, diff.cwd);
+    let mut facts: FxHashMap<std::path::PathBuf, FileExtract> = FxHashMap::default();
+    for file in discovered
+        .iter()
+        .filter(|file| file.language == Language::Yaml)
+    {
+        let bytes = crate::index_view::read(&file.path)?;
+        facts.insert(rel(&file.path), FileExtract::of(&bytes));
+    }
+    for path in diff.changed.deleted() {
+        facts.insert(path.clone(), FileExtract::default());
+    }
+    if facts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = changed_lines::base_files(diff.mode, diff.top, |path| facts.contains_key(path))?;
+    let before: FxHashMap<std::path::PathBuf, FileExtract> = base
+        .iter()
+        .map(|(path, bytes)| (path.clone(), FileExtract::of(bytes)))
+        .collect();
+    let empty = FileExtract::default();
+    Ok(facts
+        .iter()
+        .filter(|(path, now)| before.get(*path).unwrap_or(&empty) != *now)
+        .map(|(path, _)| SourceFile {
+            path: diff.top.join(path),
+            language: Language::Yaml,
+        })
+        .collect())
 }
 
 /// Names the files the engine held back, grouped by why.

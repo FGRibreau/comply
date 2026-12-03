@@ -6447,23 +6447,51 @@ metadata:
 /// Commits `before` as `all.yaml`, then stages `after`.
 /// Returns the findings `--staged --diff-only` prints.
 fn staged_manifest_findings(before: &str, after: &str) -> String {
+    staged_findings(&[("all.yaml", before)], &[("all.yaml", after)], &[])
+}
+
+/// A repository holding the `files`, committed.
+fn manifest_repository(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "user.name", "t"]);
     common::without_type_aware_rules(root);
-    fs::write(root.join("all.yaml"), before).unwrap();
+    for (name, text) in files {
+        fs::write(root.join(name), text).unwrap();
+    }
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "init"]);
-    fs::write(root.join("all.yaml"), after).unwrap();
+    dir
+}
+
+/// Commits the `before` files, stages `after`, removes `gone`.
+/// Returns what `--staged --diff-only` prints, stdout first.
+fn staged_findings(before: &[(&str, &str)], after: &[(&str, &str)], gone: &[&str]) -> String {
+    let dir = manifest_repository(before);
+    let root = dir.path();
+    for (name, text) in after {
+        fs::write(root.join(name), text).unwrap();
+    }
+    for name in gone {
+        git(root, &["rm", "-q", name]);
+    }
     git(root, &["add", "-A"]);
     let out = common::comply()
         .current_dir(root)
         .args(["--staged", "--diff-only"])
         .output()
         .unwrap();
-    String::from_utf8(out.stdout).unwrap()
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    format!("{}{stderr}", String::from_utf8(out.stdout).unwrap())
+}
+
+/// Whether `output` names a finding in `file`.
+fn flags_file(output: &str, file: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.starts_with(&format!("{file}:")))
 }
 
 // The policy goes; the Deployment's document stays untouched.
@@ -6517,6 +6545,123 @@ fn a_staged_removal_of_its_service_account_keeps_the_deployment_finding() {
         stdout.contains("all.yaml:14:7: error [k8s-non-existent-service-account]"),
         "{stdout}"
     );
+}
+
+/// A ConfigMap each manifest file keeps.
+const OTHER_CONFIG_MAP: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: other\n";
+
+/// The NetworkPolicy selecting `app: web`.
+const WEB_POLICY: &str = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n";
+
+/// The account `WEB_DEPLOYMENT` names.
+const WEB_ACCOUNT: &str = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa\n";
+
+/// The finding a missing `WEB_ACCOUNT` gives `deploy.yaml`.
+const NO_ACCOUNT: &str = "deploy.yaml:14:7: error [k8s-non-existent-service-account]";
+
+// The account leaves b.yaml; a.yaml stays unchanged.
+#[test]
+fn a_staged_removal_of_its_service_account_in_another_file_keeps_the_deployment_finding() {
+    let stdout = staged_findings(
+        &[
+            ("a.yaml", WEB_DEPLOYMENT),
+            ("b.yaml", &format!("{WEB_ACCOUNT}---\n{OTHER_CONFIG_MAP}")),
+        ],
+        &[("b.yaml", OTHER_CONFIG_MAP)],
+        &[],
+    );
+    assert!(
+        stdout.contains("a.yaml:14:7: error [k8s-non-existent-service-account]"),
+        "{stdout}"
+    );
+}
+
+// The account's file alone is deleted.
+#[test]
+fn a_staged_deletion_alone_reports_the_break_it_makes() {
+    let stdout = staged_findings(
+        &[("deploy.yaml", WEB_DEPLOYMENT), ("sa.yaml", WEB_ACCOUNT)],
+        &[],
+        &["sa.yaml"],
+    );
+    assert!(stdout.contains(NO_ACCOUNT), "{stdout}");
+}
+
+// The range ends with the account deleted.
+#[test]
+fn a_range_reports_the_break_its_end_makes() {
+    let dir = manifest_repository(&[("deploy.yaml", WEB_DEPLOYMENT), ("sa.yaml", WEB_ACCOUNT)]);
+    let root = dir.path();
+    git(root, &["rm", "-q", "sa.yaml"]);
+    git(root, &["commit", "-qm", "drop the account"]);
+    let out = common::comply()
+        .current_dir(root)
+        .args(["--range", "HEAD~1", "HEAD", "--diff-only"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(NO_ACCOUNT), "{stdout}");
+}
+
+// The Deployment changes its labels; the committed policy selects nothing.
+#[test]
+fn a_staged_relabel_in_another_file_reports_the_dangling_policy() {
+    let relabelled = WEB_DEPLOYMENT.replace("app: web", "app: api");
+    let stdout = staged_findings(
+        &[("deploy.yaml", WEB_DEPLOYMENT), ("netpol.yaml", WEB_POLICY)],
+        &[("deploy.yaml", &relabelled)],
+        &[],
+    );
+    let is_dangling = |line: &str| {
+        line.starts_with("netpol.yaml:") && line.contains("[k8s-dangling-network-policy]")
+    };
+    assert!(stdout.lines().any(is_dangling), "{stdout}");
+}
+
+// The policy rule reads its own file only.
+// So deploy.yaml was flagged before the policy left.
+#[test]
+fn a_policy_removed_from_another_file_leaves_the_in_file_debt_silent() {
+    let stdout = staged_findings(
+        &[
+            ("deploy.yaml", WEB_DEPLOYMENT),
+            (
+                "netpol.yaml",
+                &format!("{WEB_POLICY}---\n{OTHER_CONFIG_MAP}"),
+            ),
+        ],
+        &[("netpol.yaml", OTHER_CONFIG_MAP)],
+        &[],
+    );
+    assert!(!flags_file(&stdout, "deploy.yaml"), "{stdout}");
+}
+
+// Only Helm values change; no index fact moves.
+#[test]
+fn a_values_change_reports_no_linked_debt() {
+    let stdout = staged_findings(
+        &[
+            ("deploy.yaml", WEB_DEPLOYMENT),
+            ("values.yaml", "replicas: 1\n"),
+        ],
+        &[("values.yaml", "replicas: 2\n")],
+        &[],
+    );
+    assert!(!flags_file(&stdout, "deploy.yaml"), "{stdout}");
+}
+
+// The budget in pdb.yaml is renamed.
+// The budget rule reads its own file only.
+#[test]
+fn a_pre_existing_disruption_budget_debt_stays_silent() {
+    let budget = "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: web\nspec:\n  minAvailable: 1\n  selector:\n    matchLabels:\n      app: web\n";
+    let renamed = budget.replace("name: web", "name: web-budget");
+    let stdout = staged_findings(
+        &[("deploy.yaml", WEB_DEPLOYMENT), ("pdb.yaml", budget)],
+        &[("pdb.yaml", &renamed)],
+        &[],
+    );
+    assert!(!flags_file(&stdout, "deploy.yaml"), "{stdout}");
 }
 
 const NON_CANONICAL: &str = "k8s-non-canonical-manifest";

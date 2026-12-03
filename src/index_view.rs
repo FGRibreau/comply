@@ -255,7 +255,6 @@ const CAPS: Caps = Caps {
 
 /// The files of `rev` that `keep` accepts, from git alone.
 /// A link gives its target text; a submodule is skipped.
-#[cfg_attr(not(test), expect(dead_code, reason = "the tests are its only caller"))]
 pub(crate) fn revision_files(
     top: &Path,
     rev: &str,
@@ -265,7 +264,6 @@ pub(crate) fn revision_files(
 }
 
 /// The staged files that `keep` accepts, as `revision_files` reads.
-#[cfg_attr(not(test), expect(dead_code, reason = "the tests are its only caller"))]
 pub(crate) fn index_files(top: &Path, keep: impl Fn(&Path) -> bool) -> Result<RevisionFiles> {
     read_entries(top, "the index", entries(top)?, keep, CAPS)
 }
