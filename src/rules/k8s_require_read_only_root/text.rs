@@ -8,7 +8,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -34,7 +34,7 @@ fn has_read_only_root_true(container: tree_sitter::Node, source: &[u8]) -> bool 
     let Some(pair) = y::find_pair(sec, source, "readOnlyRootFilesystem") else {
         return false;
     };
-    y::pair_scalar_value(pair, source).as_deref() == Some("true")
+    y::pair_bool_value(pair, source) == y::FieldValue::Read(true)
 }
 
 

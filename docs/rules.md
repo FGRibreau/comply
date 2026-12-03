@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2098 rules across 153 categories.
+2099 rules across 153 categories.
 
 ## Categories
 
@@ -69,7 +69,7 @@
 - [imports > testing](#imports-testing) (1 rules)
 - [jsdoc](#jsdoc) (26 rules)
 - [json](#json) (1 rules)
-- [kubernetes](#kubernetes) (61 rules)
+- [kubernetes](#kubernetes) (62 rules)
 - [lint-comments](#lint-comments) (3 rules)
 - [naming](#naming) (11 rules)
 - [nextjs](#nextjs) (24 rules)
@@ -1363,6 +1363,7 @@
 | `k8s-no-unsafe-proc-mount` | Container sets `securityContext.procMount: Unmasked`; this exposes /proc paths normally hidden by the runtime. | Remove `procMount: Unmasked` (or set to `Default`). |
 | `k8s-no-unsafe-sysctls` | Pod securityContext.sysctls must not contain unsafe namespaced sysctls. | Remove unsafe sysctls (kernel.msg*, kernel.sem*, kernel.shm*, fs.mqueue.*, net.*) or restrict via PodSecurityPolicy / kubelet allowed-unsafe-sysctls. |
 | `k8s-no-writable-host-mount` | Pod uses a hostPath volume; mount it as readOnly or remove the host mount entirely. | Avoid hostPath volumes; if required, mark the corresponding volumeMount as `readOnly: true`. |
+| `k8s-non-canonical-manifest` | A manifest uses a merge key, an alias, a repeated key or an unreadable key. kubectl resolves each, but no Kubernetes rule reads them. | Write each key once, as plain text, without merge keys or aliases. |
 | `k8s-non-existent-service-account` | Workload spec.serviceAccountName must reference a ServiceAccount that exists in the project. | Create the referenced ServiceAccount in the matching namespace, or fix the serviceAccountName value. |
 | `k8s-pdb-eviction-policy` | PodDisruptionBudget must declare `spec.unhealthyPodEvictionPolicy` to allow eviction of unhealthy pods. | Add `spec.unhealthyPodEvictionPolicy: AlwaysAllow` (or `IfHealthyBudget`) to the PDB. |
 | `k8s-prefer-secret-files-over-env` | Container env entries should not source values from `secretKeyRef`; mount the Secret as a file instead. | Mount the Secret via `volumes`/`volumeMounts` and read the value from the filesystem; env vars leak through `kubectl describe` and child processes. |

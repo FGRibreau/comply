@@ -6,7 +6,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -20,12 +20,8 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     let replicas_pair = spec.and_then(|s| y::find_pair(s, source, field));
     match replicas_pair {
         Some(pair) => {
-            let message = match y::pair_int_value(pair, source) {
-                y::IntValue::Int(n) if n < 2 => format!("{field} must be >= 2 for availability (found {n})."),
-                y::IntValue::Unreadable => format!("{field} is unreadable; write a plain integer."),
-                // Two or more, or a template, passes.
-                y::IntValue::Int(_) | y::IntValue::Templated => return,
-            };
+            let too_few = |n: i64| (n < 2).then(|| format!("{field} must be >= 2 for availability (found {n})."));
+            let Some(message) = y::int_fault(pair, source, field, too_few) else { return; };
             diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
         }
         None => {

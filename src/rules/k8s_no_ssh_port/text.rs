@@ -3,7 +3,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     if !matches!(kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") { return; }
@@ -11,16 +11,13 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
         let Some(ports) = y::descend_sequence(container, source, &["ports"]) else { continue; };
         for port_map in y::sequence_item_mappings(ports) {
-            let Some(cp_pair) = y::find_pair(port_map, source, "containerPort") else { continue; };
-            let message = match y::pair_int_value(cp_pair, source) {
-                y::IntValue::Int(22) if is_tcp(port_map, source) => {
-                    "Container exposes TCP port 22 (SSH); remove and use `kubectl exec` for debugging."
-                }
-                y::IntValue::Unreadable => "containerPort is unreadable; write a plain integer.",
-                // Another port, UDP, or a template passes.
-                _ => continue,
+            let is_ssh = |port: i64| {
+                (port == 22 && is_tcp(port_map, source)).then(|| "Container exposes TCP port 22 (SSH); remove and use `kubectl exec` for debugging.".to_owned())
             };
-            diagnostics.push(Diagnostic::at_node(ctx.path, &cp_pair, super::META.id, message.into(), Severity::Error));
+            let cp_pair = y::find_pair(port_map, source, "containerPort");
+            let fault = cp_pair.and_then(|pair| Some((pair, y::int_fault(pair, source, "containerPort", is_ssh)?)));
+            let Some((cp_pair, message)) = fault else { continue; };
+            diagnostics.push(Diagnostic::at_node(ctx.path, &cp_pair, super::META.id, message, Severity::Error));
         }
     }
 }

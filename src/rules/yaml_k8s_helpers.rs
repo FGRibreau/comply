@@ -319,9 +319,9 @@ fn scalar_text(node: Node, source: &[u8]) -> Option<String> {
     let raw = content.utf8_text(source).ok()?;
     let body = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
     let text = match content.kind() {
-        "plain_scalar" => Some(fold_lines(raw)),
-        "single_quote_scalar" => Some(fold_lines(body).replace("''", "'")),
-        "double_quote_scalar" => unescape_double(body),
+        "plain_scalar" => Some(fold_lines(raw, false)),
+        "single_quote_scalar" => Some(fold_lines(body, false).replace("''", "'")),
+        "double_quote_scalar" => decode_escapes(&fold_lines(body, true)),
         _ => None,
     };
     text.filter(|_| !is_binary)
@@ -333,41 +333,40 @@ fn is_binary_tag(tag: &str) -> bool {
     tag.trim_end_matches('>').ends_with("binary") || tag.contains('%')
 }
 
-/// `raw`, each line break and indent folded to a space.
-fn fold_lines(raw: &str) -> String {
-    let mut lines = raw.split('\n');
+/// `raw` with its line breaks folded as YAML folds them.
+/// Breaks read as spaces, empty lines as `\n`.
+/// With `is_double`, a final backslash joins lines.
+fn fold_lines(raw: &str, is_double: bool) -> String {
+    let mut lines = raw.split('\n').peekable();
     let mut folded = lines.next().unwrap_or_default().to_owned();
-    for line in lines {
-        folded.truncate(folded.trim_end().len());
-        folded.push(' ');
-        folded.push_str(line.trim_start());
-    }
-    folded
-}
-
-/// Body of a double-quoted scalar, lines folded and escapes decoded.
-/// A backslash ending a line joins it to the next.
-fn unescape_double(body: &str) -> Option<String> {
-    let mut lines = body.split('\n');
-    let mut joined = lines.next().unwrap_or_default().to_owned();
-    for line in lines {
-        let kept = joined.trim_end_matches('\r').len();
-        let backslashes = joined
+    let mut empty_lines = 0_usize;
+    while let Some(line) = lines.next() {
+        // The last line closes the scalar, even empty.
+        if line.trim().is_empty() && lines.peek().is_some() {
+            empty_lines = empty_lines.saturating_add(1);
+            continue;
+        }
+        let kept = folded.trim_end_matches('\r').len();
+        let backslashes = folded
             .get(..kept)
             .unwrap_or_default()
             .chars()
             .rev()
             .take_while(|&c| c == '\\');
-        let is_escaped = backslashes.fold(false, |is_odd, _| !is_odd);
-        if is_escaped {
-            joined.truncate(kept.saturating_sub(1));
+        let is_joined = is_double && backslashes.fold(false, |is_odd, _| !is_odd);
+        if is_joined {
+            folded.truncate(kept.saturating_sub(1));
         } else {
-            joined.truncate(joined.trim_end().len());
-            joined.push(' ');
+            folded.truncate(folded.trim_end().len());
         }
-        joined.push_str(line.trim_start());
+        if empty_lines == 0 && !is_joined {
+            folded.push(' ');
+        }
+        folded.extend(std::iter::repeat_n('\n', empty_lines));
+        folded.push_str(line.trim_start());
+        empty_lines = 0;
     }
-    decode_escapes(&joined)
+    folded
 }
 
 /// `text` with each backslash escape decoded.
@@ -548,29 +547,99 @@ pub fn containers_of_pod_spec<'t>(
     out
 }
 
-/// What a numeric field holds, as `pair_int_value` reads it.
+/// A typed field's value, as YAML 1.1 reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntValue {
-    /// A YAML 1.1 integer.
-    Int(i64),
+pub enum FieldValue<T> {
+    /// A value of the field's type.
+    Read(T),
     /// A template expression, judged once rendered.
     Templated,
-    /// Anything else: no value, a float, an alias, a word.
+    /// Anything else: no value, an alias, another type.
     Unreadable,
 }
 
 /// The integer the value of `pair` holds.
 #[must_use]
-pub fn pair_int_value(pair: Node, source: &[u8]) -> IntValue {
+pub fn pair_int_value(pair: Node, source: &[u8]) -> FieldValue<i64> {
+    pair_value(pair, source, yaml_int)
+}
+
+/// The boolean the value of `pair` holds.
+#[must_use]
+pub fn pair_bool_value(pair: Node, source: &[u8]) -> FieldValue<bool> {
+    pair_value(pair, source, yaml_bool)
+}
+
+/// The value of `pair`, its text read by `read`.
+fn pair_value<T>(pair: Node, source: &[u8], read: fn(&str) -> Option<T>) -> FieldValue<T> {
     if is_templated(pair, source) {
-        return IntValue::Templated;
+        return FieldValue::Templated;
     }
-    match pair_scalar_value(pair, source)
-        .as_deref()
-        .and_then(yaml_int)
-    {
-        Some(n) => IntValue::Int(n),
-        None => IntValue::Unreadable,
+    match pair_scalar_value(pair, source).as_deref().and_then(read) {
+        Some(value) => FieldValue::Read(value),
+        None => FieldValue::Unreadable,
+    }
+}
+
+/// The fault of `field`, the integer `pair` holds.
+/// `judge` names the fault of a readable value.
+/// A template passes; an unreadable value is a fault.
+#[must_use]
+pub fn int_fault(
+    pair: Node,
+    source: &[u8],
+    field: &str,
+    judge: impl FnOnce(i64) -> Option<String>,
+) -> Option<String> {
+    fault(
+        pair_int_value(pair, source),
+        field,
+        "a plain integer",
+        judge,
+    )
+}
+
+/// The fault of `field`, the boolean `pair` holds.
+/// `judge` names the fault of a readable value.
+/// A template passes; an unreadable value is a fault.
+#[must_use]
+pub fn bool_fault(
+    pair: Node,
+    source: &[u8],
+    field: &str,
+    judge: impl FnOnce(bool) -> Option<String>,
+) -> Option<String> {
+    fault(pair_bool_value(pair, source), field, "true or false", judge)
+}
+
+/// The fault of `field`, holding `value`.
+/// `form` says how to write a readable value.
+fn fault<T>(
+    value: FieldValue<T>,
+    field: &str,
+    form: &str,
+    judge: impl FnOnce(T) -> Option<String>,
+) -> Option<String> {
+    match value {
+        FieldValue::Read(value) => judge(value),
+        FieldValue::Templated => None,
+        FieldValue::Unreadable => Some(format!("{field} is unreadable; write {form}.")),
+    }
+}
+
+/// Boolean kubectl's YAML 1.1 loader reads from `text`.
+/// The YAML 1.2 spellings are among them.
+/// `None` for any other text.
+#[must_use]
+pub fn yaml_bool(text: &str) -> Option<bool> {
+    match text {
+        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" | "true" | "True" | "TRUE" => {
+            Some(true)
+        }
+        "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" | "false" | "False" | "FALSE" => {
+            Some(false)
+        }
+        _ => None,
     }
 }
 
@@ -660,6 +729,39 @@ mod tests {
         assert_eq!(value_of(yaml, "d").as_deref(), Some("it's"));
         assert_eq!(value_of(yaml, "e"), None);
         assert_eq!(value_of(yaml, "f"), None);
+    }
+
+    // A loader folds a lone break to a space.
+    // Each empty line after it reads as a line feed.
+    #[test]
+    fn an_empty_line_in_a_folded_scalar_reads_as_a_line_feed() {
+        let yaml = "a: one\n\n  two\nb: 'one\n\n  two'\nc: \"one\n\n  two\"\n\
+                    d: one\n\n\n  two\ne: \"one\x5c\n\n  two\"\nf: one\n  two\n";
+        for key in ["a", "b", "c", "e"] {
+            assert_eq!(value_of(yaml, key).as_deref(), Some("one\ntwo"), "{key}");
+        }
+        assert_eq!(value_of(yaml, "d").as_deref(), Some("one\n\ntwo"));
+        assert_eq!(value_of(yaml, "f").as_deref(), Some("one two"));
+    }
+
+    // YAML 1.1 spellings, as kubectl's loader reads them.
+    #[test]
+    fn booleans_read_as_yaml_1_1() {
+        let truths = [
+            "y", "Y", "yes", "Yes", "YES", "on", "On", "ON", "true", "True", "TRUE",
+        ];
+        let falsehoods = [
+            "n", "N", "no", "No", "NO", "off", "Off", "OFF", "false", "False", "FALSE",
+        ];
+        for text in truths {
+            assert_eq!(yaml_bool(text), Some(true), "{text}");
+        }
+        for text in falsehoods {
+            assert_eq!(yaml_bool(text), Some(false), "{text}");
+        }
+        for text in ["", "1", "0", "yES", "tRUE", "enabled"] {
+            assert_eq!(yaml_bool(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -934,28 +1036,62 @@ spec:
         assert_eq!(wrong, Vec::<String>::new());
     }
 
-    /// Rules flagging `json` at `path`, as the engine runs them.
+    /// Substrings without which the engine skips `backend`.
+    fn needles(backend: &Backend) -> Option<&'static [&'static str]> {
+        match backend {
+            Backend::Text(check) => check.prefilter(),
+            Backend::TreeSitter(check) => check.prefilter(),
+            // Kubernetes rules use no other backend.
+            _ => None,
+        }
+    }
+
+    /// Rules flagging `text` at `path`, as the engine runs them.
     /// The engine skips a check none of whose needles occur.
-    fn kubernetes_findings(json: &str, path: &str) -> Vec<String> {
+    fn kubernetes_findings(text: &str, path: &str) -> Vec<String> {
+        let language = Language::from_path(Path::new(path));
         let rules = crate::rules::all_rule_defs_static().iter();
         let kubernetes = rules.filter(|rule| rule.meta.id.starts_with("k8s-"));
         let is_run = |rule: &&crate::rules::RuleDef| {
-            let backend = rule
-                .backends
-                .iter()
-                .find(|(language, _)| *language == Language::Json);
-            let needles = backend.and_then(|(_, backend)| match backend {
-                Backend::Text(check) => check.prefilter(),
-                // Every JSON backend is a text check.
-                _ => None,
-            });
-            needles.is_none_or(|needles| needles.iter().any(|needle| json.contains(needle)))
+            let backend = rule.backends.iter().find(|(of, _)| Some(*of) == language);
+            let needles = backend.and_then(|(_, backend)| needles(backend));
+            needles.is_none_or(|needles| needles.iter().any(|needle| text.contains(needle)))
         };
         kubernetes
             .filter(is_run)
-            .flat_map(|rule| crate::rules::test_helpers::run_rule_by_id(rule.meta.id, json, path))
+            .flat_map(|rule| crate::rules::test_helpers::run_rule_by_id(rule.meta.id, text, path))
             .map(|diag| diag.rule_id.to_string())
             .collect()
+    }
+
+    // An escape or an alias can hide any key.
+    // So no Kubernetes rule skips a file on a substring.
+    #[test]
+    fn no_kubernetes_rule_skips_a_file_on_a_substring() {
+        let filtering: Vec<&str> = crate::rules::all_rule_defs_static()
+            .iter()
+            .filter(|rule| rule.meta.id.starts_with("k8s-"))
+            .filter(|rule| {
+                rule.backends
+                    .iter()
+                    .any(|(_, backend)| needles(backend).is_some())
+            })
+            .map(|rule| rule.meta.id)
+            .collect();
+        assert_eq!(filtering, Vec::<&str>::new());
+    }
+
+    // The escaped key hides `apiVersion` from a substring search.
+    #[test]
+    fn judges_a_yaml_manifest_whose_keys_use_escapes() {
+        let yaml =
+            "\"api\x5cu0056ersion\": v1\nkind: Pod\nmetadata:\n  name: p\nspec:\n  hostIPC: true\n";
+        assert!(!yaml.contains("apiVersion"), "{yaml}");
+        assert!(
+            kubernetes_findings(yaml, "pod.yaml")
+                .iter()
+                .any(|id| id == HOST_IPC)
+        );
     }
 
     const HOST_IPC: &str = "k8s-no-host-ipc";

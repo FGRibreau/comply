@@ -71,7 +71,7 @@ const ADD_ON_NAMESPACELESS: &[(&str, &str)] = &[
     ("snapshot.storage.k8s.io", "VolumeSnapshotContent"),
 ];
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) || !is_applied_as_is(node, source) {
         return;
     }

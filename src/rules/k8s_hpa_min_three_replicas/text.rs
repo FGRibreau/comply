@@ -1,12 +1,13 @@
 //! k8s-hpa-min-three-replicas tree-sitter backend (YAML AST).
 //!
-//! Flags `HorizontalPodAutoscaler` manifests with `spec.minReplicas` below 3.
-//! A value that is no number counts too.
+//! Flags a `HorizontalPodAutoscaler` with too few `spec.minReplicas`.
+//! The floor is 3 unless configured.
+//! An unreadable count is flagged too.
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -17,14 +18,10 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     let Some(spec) = y::descend_mapping(node, source, &["spec"]) else { return; };
     let Some(pair) = y::find_pair(spec, source, "minReplicas") else { return; };
     let min_replicas = ctx.config.threshold("k8s-hpa-min-three-replicas", "min_replicas", ctx.lang);
-    let message = match y::pair_int_value(pair, source) {
-        y::IntValue::Int(n) if n < min_replicas as i64 => {
-            format!("HPA minReplicas must be >= {min_replicas} (found {n}).")
-        }
-        y::IntValue::Unreadable => "HPA minReplicas is unreadable; write a plain integer.".to_owned(),
-        // Enough replicas, or a template, passes.
-        y::IntValue::Int(_) | y::IntValue::Templated => return,
+    let too_few = |n: i64| {
+        (n < min_replicas as i64).then(|| format!("HPA minReplicas must be >= {min_replicas} (found {n})."))
     };
+    let Some(message) = y::int_fault(pair, source, "HPA minReplicas", too_few) else { return; };
     diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
 }
 

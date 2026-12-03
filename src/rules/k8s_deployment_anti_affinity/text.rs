@@ -7,7 +7,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
 
-crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
+crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
         return;
     }
@@ -17,7 +17,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     }
     let Some(spec) = y::descend_mapping(node, source, &["spec"]) else { return; };
     let Some(replicas_pair) = y::find_pair(spec, source, "replicas") else { return; };
-    let y::IntValue::Int(n) = y::pair_int_value(replicas_pair, source) else { return; };
+    let y::FieldValue::Read(n) = y::pair_int_value(replicas_pair, source) else { return; };
     if n <= 1 {
         return;
     }

@@ -6518,3 +6518,145 @@ fn a_staged_removal_of_its_service_account_keeps_the_deployment_finding() {
         "{stdout}"
     );
 }
+
+const NON_CANONICAL: &str = "k8s-non-canonical-manifest";
+
+/// The files of `files` with a `rule` finding.
+fn flagged_files(files: &[(&str, &str)], rule: &str) -> Vec<String> {
+    let mut flagged: Vec<String> = findings(files, rule)
+        .iter()
+        .filter_map(|line| line.split(':').next())
+        .map(str::to_owned)
+        .collect();
+    flagged.sort();
+    flagged.dedup();
+    flagged
+}
+
+// kubectl applies the merge: a privileged Deployment.
+#[test]
+fn a_merge_key_hiding_a_privileged_deployment_is_reported() {
+    let at_top = "<<: {apiVersion: apps/v1, kind: Deployment}
+metadata: {name: web, namespace: prod}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec: {containers: [{name: web, image: nginx, securityContext: {privileged: true}}]}
+";
+    let nested = "x-pod: &s
+  containers: [{name: web, image: nginx, securityContext: {privileged: true}}]
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: prod}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec: {<<: *s}
+";
+    let files = [("deploy/top.yaml", at_top), ("deploy/nested.yaml", nested)];
+    assert_eq!(
+        flagged_files(&files, NON_CANONICAL),
+        ["deploy/nested.yaml", "deploy/top.yaml"]
+    );
+}
+
+/// A host-network pod, its `apiVersion` key written `key`.
+fn host_network_pod(key: &str) -> String {
+    format!(
+        "{key}: v1\nkind: Pod\nmetadata:\n  name: p\nspec:\n  hostNetwork: true\n  containers:\n    - name: a\n      image: a:1\n"
+    )
+}
+
+// No substring search sees through the escape.
+#[test]
+fn a_manifest_whose_api_version_key_uses_an_escape_is_judged() {
+    let escaped = "api\x5cu0056ersion";
+    let yaml = host_network_pod(&format!("\"{escaped}\""));
+    let json =
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"hostNetwork":true}}"#
+            .replace("apiVersion", escaped);
+    assert!(!yaml.contains("apiVersion") && !json.contains("apiVersion"));
+    let files = [("pod.yaml", yaml.as_str()), ("pod.json", json.as_str())];
+    assert_eq!(
+        flagged_files(&files, "k8s-no-host-network"),
+        ["pod.json", "pod.yaml"]
+    );
+}
+
+// The alias stands for `apiVersion`; kubectl resolves it.
+#[test]
+fn a_manifest_whose_api_version_key_is_an_alias_is_reported() {
+    let pod = "kind: Pod
+metadata:
+  name: p
+  labels: {a: &k apiVersion}
+*k : v1
+spec:
+  hostNetwork: true
+";
+    assert_eq!(
+        flagged_files(&[("pod.yaml", pod)], NON_CANONICAL),
+        ["pod.yaml"]
+    );
+}
+
+// kubectl reads YAML 1.1: `yes`, `on` and `True` are true.
+#[test]
+fn yaml_1_1_booleans_read_as_kubectl_reads_them() {
+    let pod = "apiVersion: v1
+kind: Pod
+metadata:
+  name: p
+spec:
+  hostNetwork: yes
+  hostPID: on
+  hostIPC: maybe
+  containers:
+    - name: a
+      image: a:1
+      securityContext: {privileged: True, readOnlyRootFilesystem: True}
+";
+    let files = [("pod.yaml", pod)];
+    for rule in [
+        "k8s-no-host-network",
+        "k8s-no-host-pid",
+        "k8s-no-host-ipc",
+        "k8s-no-privileged-container",
+    ] {
+        assert_eq!(flagged_files(&files, rule), ["pod.yaml"], "{rule}");
+    }
+    let unreadable = findings(&files, "k8s-no-host-ipc");
+    assert!(
+        unreadable
+            .iter()
+            .all(|line| line.contains("hostIPC is unreadable")),
+        "{unreadable:?}"
+    );
+    assert_eq!(
+        flagged_files(&files, "k8s-require-read-only-root"),
+        Vec::<String>::new()
+    );
+}
+
+// kubectl keeps the last value; rules read the first.
+#[test]
+fn a_repeated_key_in_a_manifest_is_reported() {
+    let pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\nspec:\n  hostIPC: false\n  hostIPC: true\n  containers:\n    - name: a\n      image: a:1\n";
+    let files = [("pod.yaml", pod)];
+    assert_eq!(flagged_files(&files, NON_CANONICAL), ["pod.yaml"]);
+}
+
+// The Deployment changes its labels; the policy now selects nothing.
+#[test]
+fn a_staged_relabel_of_the_deployment_keeps_the_dangling_policy_finding() {
+    let policy = "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n  policyTypes: [Ingress]\n";
+    let before = format!("{WEB_DEPLOYMENT}{policy}");
+    let after = before
+        .replace("app: web\n  template:", "app: api\n  template:")
+        .replacen("labels:\n        app: web", "labels:\n        app: api", 1);
+    assert_ne!(before, after);
+    let stdout = staged_manifest_findings(&before, &after);
+    assert!(stdout.contains("[k8s-dangling-network-policy]"), "{stdout}");
+}
