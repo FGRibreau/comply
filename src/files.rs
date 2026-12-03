@@ -209,7 +209,7 @@ pub fn is_javascript_source(path: &Path) -> bool {
 /// Discover files to lint based on the resolved scan mode.
 #[must_use = "discovered files must be linted or the scan was wasted"]
 pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
-    let files = match mode {
+    let listing = match mode {
         ScanMode::All(path) => {
             let files = walk_directory(path)?;
             // The walk reads the `.complyignore` files at and below `path`; a
@@ -225,15 +225,17 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
             };
             return Ok(drop_complyignored(files, &working_directory()?, &top));
         }
-        ScanMode::WorkingTree => git_diff_files(&[])?,
-        ScanMode::Staged => git_diff_files(&["--cached"])?,
+        ScanMode::WorkingTree => git_diff_files(&[]),
+        ScanMode::Staged => git_diff_files(&["--cached"]),
         // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
         // working tree and mixes unstaged changes into "last commit" results.
-        ScanMode::LastCommit => git_diff_files(&["HEAD~1", "HEAD"])?,
-        ScanMode::Commit(sha) => git_show_files(sha)?,
-        ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
+        ScanMode::LastCommit => git_diff_files(&["HEAD~1", "HEAD"]),
+        ScanMode::Commit(sha) => git_show_files(sha),
+        ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()]),
     };
+    // Asked first: a refused repository breaks `git diff` obscurely.
     let top = git_toplevel(Path::new("."))?;
+    let files = capture_git_output(listing)?;
     // `git show` lists paths from the repository root, `git diff --relative`
     // from the working directory.
     let base = if matches!(mode, ScanMode::Commit(_)) {
@@ -288,6 +290,13 @@ fn complyignore_in(dir: &Path) -> Option<Gitignore> {
     builder.build().ok()
 }
 
+/// No repository here, or one git refuses.
+///
+/// Git's text gives the cause and any fix.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("git cannot work in this directory:\n{0}")]
+pub struct GitRefused(String);
+
 /// The absolute root of the repository that holds `dir`.
 fn git_toplevel(dir: &Path) -> Result<PathBuf> {
     let output = Command::new("git")
@@ -297,11 +306,8 @@ fn git_toplevel(dir: &Path) -> Result<PathBuf> {
         .output()
         .context("failed to invoke git — is git installed and on PATH?")?;
     if !output.status.success() {
-        bail!(
-            "git rev-parse --show-toplevel failed (exit {}): {}",
-            output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let cause = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(GitRefused(cause).into());
     }
     let top = std::str::from_utf8(&output.stdout)
         .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
@@ -453,32 +459,32 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
 
 /// `git diff --name-only` with the given args. Used for working-tree, staged,
 /// last-commit, and range modes.
-fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
+fn git_diff_files(args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("diff")
         .args(args)
         .args(["--name-only", "--diff-filter=d", "--relative"]);
-    capture_git_output(cmd, "git diff")
+    cmd
 }
 
 /// `git show --name-only` for a single commit — handles initial and merge
 /// commits, which `git diff <sha>~1 <sha>` cannot.
-fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
+fn git_show_files(sha: &str) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["show", "--name-only", "--pretty=format:", "--diff-filter=d"])
         .arg(sha);
-    capture_git_output(cmd, "git show")
+    cmd
 }
 
 /// Spawn git, validate exit status, then classify the output paths.
 /// Centralizes the bail-on-error pattern so future git modes can't forget it.
-fn capture_git_output(mut cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
+fn capture_git_output(mut cmd: Command) -> Result<Vec<SourceFile>> {
     let output = cmd
         .output()
         .context("failed to invoke git — is git installed and on PATH?")?;
     if !output.status.success() {
         bail!(
-            "{label} failed (exit {}): {}",
+            "{cmd:?} failed (exit {}): {}",
             output.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&output.stderr).trim()
         );

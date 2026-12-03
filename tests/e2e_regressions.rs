@@ -854,3 +854,56 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// Git modes report a refused repository with git's remedy.
+#[test]
+fn git_modes_report_a_refused_repository_with_its_remedy() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    fs::write(root.join("a.ts"), "export const one = 1;\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "one"]);
+    fs::write(root.join("a.ts"), "export const one = 2;\n").unwrap();
+    git(root, &["commit", "-qam", "two"]);
+    let top = root.canonicalize().unwrap();
+    let remedy = format!("git config --global --add safe.directory {}", top.display());
+    let modes: [&[&str]; 6] = [
+        &["--working-tree"],
+        &["--staged"],
+        &["--staged", "--diff-only"],
+        &["--last-commit"],
+        &["--commit", "HEAD"],
+        &["--range", "HEAD~1", "HEAD"],
+    ];
+    for args in modes {
+        common::comply()
+            .current_dir(root)
+            .args(args)
+            // Makes git treat the repository as foreign-owned.
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(remedy.as_str()))
+            .stderr(predicate::str::contains("crashed unexpectedly").not());
+    }
+}
+
+/// A git mode outside a repository says so.
+#[test]
+fn git_modes_outside_a_repository_say_so() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let parent = root.parent().unwrap();
+    common::comply()
+        .current_dir(&root)
+        .arg("--staged")
+        // Git must not find a repository above it.
+        .env("GIT_CEILING_DIRECTORIES", parent)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("not a git repository"))
+        .stderr(predicate::str::contains("crashed unexpectedly").not());
+}

@@ -87,7 +87,15 @@ fn main() -> ExitCode {
 /// A missing or unusable mandatory toolchain is a condition comply diagnosed on
 /// purpose and knows the remedy for, so it gets that remedy. Anything else is
 /// unexpected and asks for a bug report.
+///
+/// A directory git refuses gets git's cause and remedy.
 fn failure_message(e: &anyhow::Error) -> String {
+    let refused = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<files::GitRefused>());
+    if let Some(refused) = refused {
+        return format!("comply: {refused}");
+    }
     match e
         .chain()
         .find_map(|cause| cause.downcast_ref::<toolchain::ToolchainError>())
