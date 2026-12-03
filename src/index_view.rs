@@ -26,6 +26,8 @@ const GITLINK_TYPE: u32 = 0o160_000;
 const LINK_HOPS: usize = 8;
 /// The most blob bytes one staged run reads, in all.
 const BLOB_BYTES: u64 = crate::runner_helpers::OUTPUT_BYTES;
+/// The most files one revision read returns.
+const REVISION_FILES: usize = 65_536;
 
 /// One index entry, or one tree entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +233,98 @@ pub(crate) fn tree(top: &Path, sha: &str) -> Result<Entries> {
         entries.insert(path, entry);
     }
     Ok(entries)
+}
+
+/// A revision's files, by path from the root, with bytes.
+pub(crate) type RevisionFiles = Vec<(PathBuf, Vec<u8>)>;
+
+/// How much one revision read may return.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    /// The most files.
+    files: usize,
+    /// The most blob bytes.
+    bytes: u64,
+}
+
+/// The caps of every revision read.
+const CAPS: Caps = Caps {
+    files: REVISION_FILES,
+    bytes: BLOB_BYTES,
+};
+
+/// The files of `rev` that `keep` accepts, from git alone.
+/// A link gives its target text; a submodule is skipped.
+#[cfg_attr(not(test), expect(dead_code, reason = "the tests are its only caller"))]
+pub(crate) fn revision_files(
+    top: &Path,
+    rev: &str,
+    keep: impl Fn(&Path) -> bool,
+) -> Result<RevisionFiles> {
+    read_revision(top, rev, keep, CAPS)
+}
+
+/// The staged files that `keep` accepts, as `revision_files` reads.
+#[cfg_attr(not(test), expect(dead_code, reason = "the tests are its only caller"))]
+pub(crate) fn index_files(top: &Path, keep: impl Fn(&Path) -> bool) -> Result<RevisionFiles> {
+    read_entries(top, "the index", entries(top)?, keep, CAPS)
+}
+
+/// The files of `rev` that `keep` accepts, within `caps`.
+fn read_revision(
+    top: &Path,
+    rev: &str,
+    keep: impl Fn(&Path) -> bool,
+    caps: Caps,
+) -> Result<RevisionFiles> {
+    let name = format!("the revision {}", crate::output::one_line(rev));
+    read_entries(top, &name, tree(top, rev)?, keep, caps)
+}
+
+/// The `entries` of `name` that `keep` accepts, within `caps`.
+/// Past a cap, the read is refused, never cut short.
+fn read_entries(
+    top: &Path,
+    name: &str,
+    entries: Entries,
+    keep: impl Fn(&Path) -> bool,
+    caps: Caps,
+) -> Result<RevisionFiles> {
+    let mut kept: Vec<(PathBuf, Entry)> = entries
+        .into_iter()
+        .filter(|(path, entry)| !entry.is_gitlink() && keep(path))
+        .collect();
+    if kept.len() > caps.files {
+        let cause = format!("it holds {} such files", kept.len());
+        return Err(over_cap(name, caps, &cause).into());
+    }
+    let oids: FxHashSet<String> = kept.iter().map(|(_, entry)| entry.oid.clone()).collect();
+    let mut loader = Loader {
+        top: top.to_path_buf(),
+        remaining: caps.bytes,
+    };
+    let blobs = loader
+        .load(&oids)
+        .map_err(|error| over_cap(name, caps, &error.root_cause().to_string()))?;
+    kept.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let label = "git cat-file --batch";
+    kept.into_iter()
+        .map(|(path, entry)| match blobs.get(&entry.oid) {
+            Some(bytes) => Ok((path, bytes.clone())),
+            None => Err(malformed(label, entry.oid.as_bytes()).into()),
+        })
+        .collect()
+}
+
+/// A refused read of `name`, naming its caps and `cause`.
+fn over_cap(name: &str, caps: Caps, cause: &str) -> ToolchainError {
+    let what = format!(
+        "comply could not read {name} within its caps of {} files and {} bytes: {}",
+        caps.files,
+        caps.bytes,
+        cause.trim_end_matches('.')
+    );
+    ToolchainError::Unusable { what }
 }
 
 /// The entries that a filter attribute runs through.
@@ -1002,5 +1096,122 @@ mod tests {
         let walked = view.files_under(&top.join("web")).expect("inside");
         let expected = ["web/a.ts", "web/gone.ts", "web/kept.ts"].map(|path| top.join(path));
         assert_eq!(walked, expected);
+    }
+
+    /// The manifest the revision tests read.
+    const MANIFEST: &str = "a.yaml";
+    /// The file a committed link names.
+    const TARGET: &str = "target.yaml";
+
+    /// Runs git `args` in `top`; its trimmed stdout.
+    /// A hook's `GIT_*` variables never reach it.
+    fn git(top: &Path, args: &[&str]) -> String {
+        let output = crate::files::test_git()
+            .current_dir(top)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// A new repository in its own directory.
+    fn repository() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        git(dir.path(), &["init", "-q"]);
+        dir
+    }
+
+    /// Writes `files` under `top` and commits them all.
+    /// Returns the new commit's sha.
+    fn commit(top: &Path, files: &[(&str, &str)]) -> String {
+        for (path, text) in files {
+            std::fs::write(top.join(path), text).expect("written");
+        }
+        git(top, &["add", "-A"]);
+        git(top, &["commit", "-q", "-m", "change"]);
+        git(top, &["rev-parse", "HEAD"])
+    }
+
+    /// Whether `path` is a YAML manifest.
+    fn is_yaml(path: &Path) -> bool {
+        path.extension().is_some_and(|ext| ext == "yaml")
+    }
+
+    /// The YAML files `rev` holds in `top`.
+    fn read(top: &Path, rev: &str) -> RevisionFiles {
+        revision_files(top, rev, is_yaml).expect("read")
+    }
+
+    /// `files` as a revision read returns them.
+    fn owned(files: &[(&str, &str)]) -> RevisionFiles {
+        let pair = |(path, text): &(&str, &str)| (PathBuf::from(path), text.as_bytes().to_vec());
+        files.iter().map(pair).collect()
+    }
+
+    #[test]
+    fn a_revision_read_ignores_the_disk() {
+        let dir = repository();
+        let top = dir.path();
+        let files = [(MANIFEST, "kind: Service"), ("b.yaml", "kind: Pod")];
+        commit(top, &[files[0], files[1], ("notes.txt", "notes")]);
+        std::fs::write(top.join(MANIFEST), "kind: Job").expect("written");
+        std::fs::remove_file(top.join("b.yaml")).expect("removed");
+        assert_eq!(read(top, "HEAD"), owned(&files));
+    }
+
+    #[test]
+    fn head_and_a_range_start_read_their_own_bytes() {
+        // The index holds a third version; the disk a fourth.
+        let dir = repository();
+        let top = dir.path();
+        let start = commit(top, &[(MANIFEST, "replicas: 1")]);
+        commit(top, &[(MANIFEST, "replicas: 2")]);
+        std::fs::write(top.join(MANIFEST), "replicas: 3").expect("written");
+        git(top, &["add", MANIFEST]);
+        std::fs::write(top.join(MANIFEST), "replicas: 4").expect("written");
+        assert_eq!(read(top, "HEAD"), owned(&[(MANIFEST, "replicas: 2")]));
+        assert_eq!(read(top, &start), owned(&[(MANIFEST, "replicas: 1")]));
+        let staged = index_files(top, is_yaml).expect("read");
+        assert_eq!(staged, owned(&[(MANIFEST, "replicas: 3")]));
+    }
+
+    #[test]
+    fn a_link_gives_its_text_and_a_submodule_is_skipped() {
+        let dir = repository();
+        let top = dir.path();
+        let sha = commit(top, &[(TARGET, "kind: Pod")]);
+        let link_text_dir = tempfile::TempDir::new().expect("a directory");
+        let text = link_text_dir.path().join("link");
+        std::fs::write(&text, TARGET).expect("written");
+        let blob = git(top, &["hash-object", "-w", &text.to_string_lossy()]);
+        let link = format!("120000,{blob},link.yaml");
+        let module = format!("160000,{sha},sub.yaml");
+        git(top, &["update-index", "--add", "--cacheinfo", &link]);
+        git(top, &["update-index", "--add", "--cacheinfo", &module]);
+        git(top, &["commit", "-q", "-m", "entries"]);
+        let expected = [("link.yaml", TARGET), (TARGET, "kind: Pod")];
+        assert_eq!(read(top, "HEAD"), owned(&expected));
+    }
+
+    #[test]
+    fn a_read_past_a_cap_is_refused() {
+        let dir = repository();
+        let top = dir.path();
+        let sha = commit(top, &[(MANIFEST, "kind: Pod"), ("b.yaml", "kind: Job")]);
+        let refusal = |caps: Caps| match read_revision(top, &sha, is_yaml, caps) {
+            Ok(files) => format!("read {} files", files.len()),
+            Err(error) => error.to_string(),
+        };
+        let files = refusal(Caps {
+            files: 1,
+            bytes: BLOB_BYTES,
+        });
+        let is_file_cap = files.contains(&sha) && files.contains("caps of 1 files");
+        assert!(is_file_cap, "{files}");
+        let bytes = refusal(Caps { files: 2, bytes: 4 });
+        let is_byte_cap = bytes.contains(&sha) && bytes.contains("and 4 bytes");
+        assert!(is_byte_cap, "{bytes}");
     }
 }
