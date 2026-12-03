@@ -5246,6 +5246,7 @@ fn a_clippy_cache_without_an_absolute_home_is_refused() {
 }
 
 // A level in the repository's rustflags is refused by name.
+// So is a clippy variable that cargo's [env] forces.
 #[test]
 fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
     for (config, flag) in [
@@ -5253,6 +5254,10 @@ fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
         (
             "[target.'cfg(all())']\nrustflags = \"--cap-lints allow\"\n",
             "(--cap-lints)",
+        ),
+        (
+            "[env]\nCLIPPY_ARGS = { value = \"-Aclippy::all\", force = true }\n",
+            "([env] CLIPPY_ARGS)",
         ),
     ] {
         let (code, findings, stderr) =
@@ -5263,6 +5268,19 @@ fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
         assert!(stderr.contains(flag), "{config}: {stderr}");
         assert!(stderr.contains("[lints]"), "{config}: {stderr}");
     }
+}
+
+// Cargo's parser may read what comply's cannot.
+// comply refuses before cargo runs.
+#[test]
+fn a_cargo_config_comply_cannot_parse_is_refused() {
+    let config = "[build]\nrustflags = [\"-Awarnings\"\n";
+    let (code, findings, stderr) =
+        clippy_findings(&[(".cargo/config.toml", config), ("src/lib.rs", LEN_ZERO)]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("cannot tell whether it hides"), "{stderr}");
+    assert!(stderr.contains(".cargo/config.toml"), "{stderr}");
 }
 
 // A level that hides nothing is no reason to refuse.

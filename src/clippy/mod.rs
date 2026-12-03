@@ -60,7 +60,7 @@ pub fn lint_files(
     if files.is_empty() {
         return Ok(vec![]);
     }
-    refuse_lint_level_rustflags()?;
+    refuse_hiding_cargo_configs()?;
     let bindings = crate::rules::collect_clippy_bindings();
     let remap = remap::build_table(&bindings);
     let lint_args = lint_args(&bindings, config);
@@ -445,10 +445,11 @@ pub(crate) fn probe_cargo_tool(
         .is_some_and(|out| out.status.success()))
 }
 
-/// Refuses the cargo configs whose rustflags hide findings.
+/// Refuses cargo configs whose settings hide findings.
 /// Cargo reads one in each directory above its cwd.
-/// It then reads the one in `CARGO_HOME`, the global one.
-pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
+/// Then it reads the global one, in `CARGO_HOME`.
+/// Unparsable ones are refused too.
+pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read the current directory")?;
     let home = rustup::cargo_home().map(|home| std::fs::canonicalize(&home).unwrap_or(home));
     let mut seen = FxHashSet::default();
@@ -473,11 +474,18 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
                     return Err(err).context(format!("failed to read {}", path_line(&path)));
                 }
             };
-            // Cargo itself refuses a config it cannot parse.
-            let flags = text
-                .parse::<toml::Table>()
-                .map(|config| hiding_flags(&config))
-                .unwrap_or_default();
+            // Cargo may parse what comply cannot.
+            let config = text.parse::<toml::Table>().map_err(|err| {
+                crate::toolchain::ToolchainError::Unusable {
+                    what: format!(
+                        "comply could not parse {}, so it cannot tell whether it hides \
+                         findings: {}",
+                        path_line(&path),
+                        crate::output::one_line(&err.to_string())
+                    ),
+                }
+            })?;
+            let flags = hiding_settings(&config);
             if !flags.is_empty() {
                 found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
             }
@@ -486,13 +494,13 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
     let mut remedies = Vec::new();
     if !project.is_empty() {
         remedies.push(format!(
-            "{}: set lint levels in the [lints] table of Cargo.toml instead",
+            "{}: set lint levels in the [lints] table of Cargo.toml instead of these settings",
             project.join(", ")
         ));
     }
     if !global.is_empty() {
         remedies.push(format!(
-            "{}: this global config reaches every project, so drop these flags from it",
+            "{}: this global config reaches every project, so drop these settings from it",
             global.join(", ")
         ));
     }
@@ -501,17 +509,18 @@ pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
     }
     Err(crate::toolchain::ToolchainError::Unusable {
         what: format!(
-            "these cargo configs allow or cap lints in rustflags, so clippy would hide \
-             findings. {}",
+            "these cargo configs allow or cap lints in rustflags, or set clippy's variables \
+             in [env], so clippy would hide findings. {}",
             remedies.join(". ")
         ),
     }
     .into())
 }
 
-/// The flags in a cargo config's rustflags that hide findings.
-/// Both `build` and every `target` table carry them.
-fn hiding_flags(config: &toml::Table) -> Vec<String> {
+/// The settings in a cargo config that hide findings.
+/// Rustflags of `build` and every `target` table carry them.
+/// So does an `[env]` variable naming clippy, which clippy-driver reads.
+fn hiding_settings(config: &toml::Table) -> Vec<String> {
     let build = config.get("build").and_then(|build| build.get("rustflags"));
     let targets = config
         .get("target")
@@ -519,11 +528,19 @@ fn hiding_flags(config: &toml::Table) -> Vec<String> {
         .into_iter()
         .flat_map(toml::Table::values)
         .filter_map(|target| target.get("rustflags"));
+    let clippy_vars = config
+        .get("env")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::keys)
+        .filter(|name| name.to_ascii_uppercase().contains("CLIPPY"))
+        .map(|name| format!("[env] {name}"));
     build
         .into_iter()
         .chain(targets)
         .flat_map(rustflags_words)
         .filter(|flag| is_hiding_flag(flag))
+        .chain(clippy_vars)
         .collect()
 }
 
@@ -1271,21 +1288,33 @@ mod tests {
         }
     }
 
-    // Only an allow or a cap hides a finding.
+    // Allows, caps and clippy variables hide findings.
     // Other levels, codegen and cfg flags never count.
     #[test]
-    fn hiding_flags_are_only_allows_and_caps() {
+    fn hiding_settings_are_allows_caps_and_clippy_variables() {
         let config: toml::Table = "[build]\n\
              rustflags = [\"-C\", \"target-cpu=native\", \"--cfg\", \"x\", \"-Dwarnings\", \"-Aunused\"]\n\
              [target.x86_64-unknown-linux-gnu]\n\
              rustflags = \"-W clippy::all --cap-lints=warn -L native=/opt --deny=unused \
-             --allow=dead_code --force-warn=unused -F unsafe_code\"\n"
+             --allow=dead_code --force-warn=unused -F unsafe_code\"\n\
+             [env]\n\
+             CLIPPY_ARGS = { value = \"-Aclippy::all\", force = true }\n\
+             __CLIPPY_INTERNAL_ARGS = \"\"\n\
+             clippy_conf_dir = \"conf\"\n\
+             RUST_LOG = \"debug\"\n"
             .parse()
             .unwrap();
-        let flags = hiding_flags(&config);
+        let flags = hiding_settings(&config);
         assert_eq!(
             flags,
-            ["-Aunused", "--cap-lints=warn", "--allow=dead_code"],
+            [
+                "-Aunused",
+                "--cap-lints=warn",
+                "--allow=dead_code",
+                "[env] CLIPPY_ARGS",
+                "[env] __CLIPPY_INTERNAL_ARGS",
+                "[env] clippy_conf_dir"
+            ],
             "{flags:?}"
         );
     }

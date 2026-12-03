@@ -205,7 +205,7 @@ fn refuse_divergent_crates(files: &[&SourceFile], divergence: Option<&Divergence
 /// distinct workspace touched by the input files, on the packages that
 /// own them. Returns the successful invocation count.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
-    crate::clippy::refuse_lint_level_rustflags()?;
+    crate::clippy::refuse_hiding_cargo_configs()?;
     let mut runs = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<&Path> = Vec::new();
