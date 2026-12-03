@@ -6209,21 +6209,25 @@ fn a_copy_sharing_a_target_is_judged_on_its_own_sources() {
     assert!(output.contains("rebuilt"), "{output}");
 }
 
-// Outside comply, cargo rebuilt the unit from the other copy.
-// comply does not replay that copy's findings.
+/// The real cargo, and comply's first clippy pass logged.
 #[cfg(unix)]
-#[test]
-fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
+struct LoggedPass {
+    real: std::path::PathBuf,
+    log: std::path::PathBuf,
+    /// `PATH` with the logging cargo first.
+    path: std::ffi::OsString,
+}
+
+/// A cargo in `bin` that logs comply's first clippy pass.
+#[cfg(unix)]
+fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
     use std::os::unix::fs::PermissionsExt;
-    let target = TempDir::new().unwrap();
-    let bin = TempDir::new().unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let real = std::env::split_paths(&path)
         .map(|dir| dir.join("cargo"))
         .find(|cargo| cargo.is_file())
         .unwrap();
-    // This cargo logs comply's first clippy pass.
-    let log = bin.path().join("log");
+    let log = bin.join("log");
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = clippy ] && [ \"$2\" != --version ] && [ ! -e '{log}' ]; then\n  \
          {{ printf '%s\\n' \"$CLIPPY_CONF_DIR\"; printf '%s\\n' \"$@\"; }} > '{log}'\nfi\n\
@@ -6231,19 +6235,19 @@ fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
         log = log.display(),
         real = real.display()
     );
-    let cargo = bin.path().join("cargo");
+    let cargo = bin.join("cargo");
     fs::write(&cargo, script).unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut dirs = vec![bin.path().to_path_buf()];
+    let mut dirs = vec![bin.to_path_buf()];
     dirs.extend(std::env::split_paths(&path));
-    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
-    let mut logged = sharing(clean.path(), target.path());
-    logged.env("PATH", std::env::join_paths(dirs).unwrap());
-    let (found, output) = len_zero_found(logged);
-    assert_eq!(found, 0, "{output}");
-    // The other copy replays that pass by hand.
-    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
-    let logged = fs::read_to_string(&log).unwrap();
+    let path = std::env::join_paths(dirs).unwrap();
+    LoggedPass { real, log, path }
+}
+
+/// `pass`, replayed by hand from `copy`, outside comply.
+#[cfg(unix)]
+fn replay(pass: &LoggedPass, copy: &std::path::Path, target: &std::path::Path) {
+    let logged = fs::read_to_string(&pass.log).unwrap();
     let mut lines = logged.lines();
     let conf = lines.next().unwrap();
     let mut args: Vec<String> = lines.map(str::to_owned).collect();
@@ -6251,11 +6255,12 @@ fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
         .iter()
         .position(|arg| arg == "--manifest-path")
         .unwrap();
-    args[at + 1] = dirty.path().join("Cargo.toml").display().to_string();
-    let status = std::process::Command::new(&real)
+    let manifest = args.get_mut(at.saturating_add(1)).unwrap();
+    *manifest = copy.join("Cargo.toml").display().to_string();
+    let status = std::process::Command::new(&pass.real)
         .args(&args)
-        .current_dir(dirty.path())
-        .env("CARGO_TARGET_DIR", target.path())
+        .current_dir(copy)
+        .env("CARGO_TARGET_DIR", target)
         .env("CLIPPY_CONF_DIR", conf)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -6264,6 +6269,81 @@ fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+// Outside comply, cargo rebuilt the unit from the other copy.
+// comply does not replay that copy's findings.
+#[cfg(unix)]
+#[test]
+fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
+    let target = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap();
+    let pass = logging_cargo(bin.path());
+    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let mut logged = sharing(clean.path(), target.path());
+    logged.env("PATH", &pass.path);
+    let (found, output) = len_zero_found(logged);
+    assert_eq!(found, 0, "{output}");
+    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    replay(&pass, dirty.path(), target.path());
+    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
+    assert_eq!(found, 0, "{output}");
+    assert!(output.contains("rebuilt"), "{output}");
+}
+
+// The other copy rebuilt the unit from its own sources.
+// A restored cache gave the unit its old date back.
+#[cfg(unix)]
+#[test]
+fn a_unit_rebuilt_from_other_sources_under_its_old_date_is_rebuilt() {
+    let target = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap();
+    let pass = logging_cargo(bin.path());
+    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let mut logged = sharing(clean.path(), target.path());
+    logged.env("PATH", &pass.path);
+    let (found, output) = len_zero_found(logged);
+    assert_eq!(found, 0, "{output}");
+    let built = unit_times(target.path());
+    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    replay(&pass, dirty.path(), target.path());
+    for (unit, dated) in &built {
+        let reopened = fs::File::options().write(true).open(unit);
+        if let Ok(file) = reopened {
+            file.set_modified(*dated).unwrap();
+        }
+    }
+    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
+    assert_eq!(found, 0, "{output}");
+    assert!(output.contains("rebuilt"), "{output}");
+}
+
+// Judged code may write a record into the shared target.
+// One naming this copy and its dates is still ignored.
+#[test]
+fn a_record_forged_in_the_target_is_not_trusted() {
+    let target = TempDir::new().unwrap();
+    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
+    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
+    assert_eq!(found, 0, "{output}");
+    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    assert_eq!(found, 1, "{output}");
+    let root = clean.path().canonicalize().unwrap();
+    let forged: serde_json::Map<String, serde_json::Value> = unit_times(target.path())
+        .into_iter()
+        .map(|(unit, written)| {
+            let nanos = written
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let modified = u64::try_from(nanos).unwrap();
+            let entry = serde_json::json!({ "root": root, "modified": modified });
+            (unit.display().to_string(), entry)
+        })
+        .collect();
+    let record = serde_json::Value::Object(forged).to_string();
+    fs::write(target.path().join("comply/units.json"), record).unwrap();
     let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
     assert_eq!(found, 0, "{output}");
     assert!(output.contains("rebuilt"), "{output}");
@@ -6274,16 +6354,46 @@ fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
 #[test]
 fn a_lone_copy_rebuilds_nothing_until_its_record_is_unreadable() {
     let target = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
     let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
-    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    let run = || {
+        let mut command = sharing(dirty.path(), target.path());
+        command.env("XDG_CACHE_HOME", cache.path());
+        command
+    };
+    let (found, output) = len_zero_found(run());
     assert_eq!(found, 1, "{output}");
     let built = unit_times(target.path());
-    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    let (found, output) = len_zero_found(run());
     assert_eq!(found, 1, "{output}");
     assert!(!output.contains("rebuilt"), "{output}");
     assert_eq!(unit_times(target.path()), built);
-    fs::write(target.path().join("comply/units.json"), "{").unwrap();
-    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    // The record lives in comply's cache, not the target.
+    for record in fs::read_dir(cache.path().join("comply/units")).unwrap() {
+        fs::write(record.unwrap().path().join("units.json"), "{").unwrap();
+    }
+    let (found, output) = len_zero_found(run());
+    assert_eq!(found, 1, "{output}");
+    assert!(output.contains("rebuilt"), "{output}");
+}
+
+// A source edited, then dated back with `touch -d`.
+// Cargo would replay the clean findings; comply rebuilds.
+#[test]
+fn a_source_changed_under_its_old_date_is_judged_again() {
+    let target = TempDir::new().unwrap();
+    let copy = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let (found, output) = len_zero_found(sharing(copy.path(), target.path()));
+    assert_eq!(found, 0, "{output}");
+    let lib = copy.path().join("src/lib.rs");
+    let dated = fs::metadata(&lib).unwrap().modified().unwrap();
+    fs::write(&lib, LEN_ZERO_LIB).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&lib)
+        .and_then(|file| file.set_modified(dated))
+        .unwrap();
+    let (found, output) = len_zero_found(sharing(copy.path(), target.path()));
     assert_eq!(found, 1, "{output}");
     assert!(output.contains("rebuilt"), "{output}");
 }

@@ -419,11 +419,11 @@ fn stamp_used(dir: &Path) -> Result<()> {
         .with_context(|| format!("failed to mark {} as used", dir.display()))
 }
 
-/// Removes the configs in `cache` no run used lately.
-/// `dir`, the config of this run, stays.
+/// Removes the directories in `cache` no run used lately.
+/// `dir`, the one of this run, stays.
 /// A failed removal is retried on the next run.
 /// Each run checks them all.
-fn purge_unused(cache: &Path, dir: &Path) {
+pub(super) fn purge_unused(cache: &Path, dir: &Path) {
     let Ok(entries) = std::fs::read_dir(cache) else {
         return;
     };
@@ -445,7 +445,7 @@ fn purge_unused(cache: &Path, dir: &Path) {
 /// macOS purges `$TMPDIR` after a few idle days.
 /// A shared `/tmp` path is predictable to other users.
 /// A relative path is refused.
-fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
+pub(super) fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
