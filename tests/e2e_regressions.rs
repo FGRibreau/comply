@@ -3587,6 +3587,165 @@ fn a_change_is_compared_against_its_own_package_not_the_first_one() {
         .stdout(on_b_naming_a("no-clones"));
 }
 
+/// `total` reads `weight` through `crate::`, a per-crate path.
+const TOTAL_RS: &str = "//! Totals.\nuse crate::weight::weight;\n\n\
+    /// The summed weight of `items`.\npub fn total(items: &[u32]) -> u32 {\n    \
+    let mut sum: u32 = 0;\n    for item in items {\n        \
+    sum = sum.saturating_add(weight(*item));\n    }\n    sum\n}\n";
+
+/// The helper `total` imports.
+const WEIGHT_RS: &str = "//! Weights.\n\n/// The weight of `item`.\npub fn weight(item: u32) -> u32 {\n    \
+     item.saturating_mul(2)\n}\n";
+
+/// A long function and its helper, enough for `no-clones`.
+fn long_rust_module() -> String {
+    let body: String = (0..25)
+        .map(|i| format!("    let value_{i} = compute(seed, \"param_{i}\");\n"))
+        .collect();
+    format!(
+        "//! Copies.\n\n/// Computes everything.\npub fn compute_everything(seed: usize) -> usize {{\n\
+         {body}    value_0.saturating_add(value_24)\n}}\n\n\
+         fn compute(seed: usize, name: &str) -> usize {{\n    name.len().saturating_add(seed)\n}}\n"
+    )
+}
+
+/// A committed crate holding `module` in `src/a.rs`.
+/// Its copy is staged as `src/b.rs`.
+fn crate_with_a_staged_copy(module: &str) -> TempDir {
+    let lib = "//! Fixture.\npub mod a;\npub mod weight;\n";
+    let dir = committed(rust_crate(&[
+        ("src/lib.rs", lib),
+        ("src/weight.rs", WEIGHT_RS),
+        ("src/a.rs", module),
+    ]));
+    let root = dir.path();
+    let lib = lib.replace("pub mod a;", "pub mod a;\npub mod b;");
+    fs::write(root.join("src/lib.rs"), lib).unwrap();
+    fs::write(root.join("src/b.rs"), module).unwrap();
+    git(root, &["add", "-A"]);
+    dir
+}
+
+/// comply judging `args` in `root`, with the crate's own target.
+fn comply_on_crate(root: &std::path::Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    common::comply()
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args(args)
+        .assert()
+}
+
+// The index named the original `./src/a.rs`, the copy `src/b.rs`.
+// One crate then looked like two, so the copy passed.
+#[test]
+fn a_copy_reading_crate_paths_is_reported_staged_and_committed() {
+    let dir = crate_with_a_staged_copy(TOTAL_RS);
+    let root = dir.path();
+    let copied = r"src/b\.rs:\d+:\d+: error \[no-duplicate-function\][^\n]*`total`[^\n]*a\.rs";
+    comply_on_crate(root, &["--staged"]).stdout(predicate::str::is_match(copied).unwrap());
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "copy"]);
+    comply_on_crate(root, &["--commit", "HEAD"]).stdout(predicate::str::is_match(copied).unwrap());
+}
+
+#[test]
+fn a_staged_rust_clone_within_one_crate_is_reported() {
+    let dir = crate_with_a_staged_copy(&long_rust_module());
+    let cloned = r"src/b\.rs:\d+:\d+: error \[no-clones\][^\n]*a\.rs";
+    comply_on_crate(dir.path(), &["--staged"]).stdout(predicate::str::is_match(cloned).unwrap());
+}
+
+// Each crate resolves `crate::` to its own module.
+// One shared copy would serve neither, so it is allowed.
+#[test]
+fn a_copy_reading_crate_paths_in_another_crate_is_allowed() {
+    let manifest = |name: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"
+        )
+    };
+    let write = |root: &std::path::Path, files: &[(&str, &str)]| {
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    };
+    let dir = TempDir::new().unwrap();
+    write(
+        dir.path(),
+        &[
+            ("crate-a/Cargo.toml", &manifest("crate_a")),
+            (
+                "crate-a/src/lib.rs",
+                "//! A.\npub mod a;\npub mod weight;\n",
+            ),
+            ("crate-a/src/weight.rs", WEIGHT_RS),
+            ("crate-a/src/a.rs", TOTAL_RS),
+        ],
+    );
+    let dir = committed(dir);
+    let root = dir.path();
+    write(
+        root,
+        &[
+            ("crate-b/Cargo.toml", &manifest("crate_b")),
+            (
+                "crate-b/src/lib.rs",
+                "//! B.\npub mod b;\npub mod weight;\n",
+            ),
+            ("crate-b/src/weight.rs", &WEIGHT_RS.replace("(2)", "(3)")),
+            ("crate-b/src/b.rs", TOTAL_RS),
+        ],
+    );
+    git(root, &["add", "-A"]);
+    comply_on_crate(root, &["--staged"])
+        .code(predicate::ne(2))
+        .stdout(predicate::str::contains("[no-duplicate-function]").not());
+}
+
+/// `total` reads `weight` through `./`, a per-package path.
+/// `doubled` is private and imports nothing.
+const TOTALS_TS: &str = "import { weight } from \"./weight\";\n\n\
+    export function total(items: number[]): number {\n  let sum = 0;\n  \
+    for (const item of items) {\n    sum += weight(item);\n  }\n  return sum;\n}\n\n\
+    function doubled(items: number[]): number[] {\n  const out: number[] = [];\n  \
+    for (const item of items) {\n    out.push(item * 2);\n  }\n  return out;\n}\n\n\
+    export const DOUBLED = doubled;\n";
+
+// The index named originals `./src/a.ts`, or absolute at root.
+// One package then looked like two, so both copies passed.
+#[test]
+fn staged_typescript_copies_within_one_package_are_reported() {
+    for dir in ["src/", ""] {
+        let repo = TempDir::new().unwrap();
+        common::without_type_aware_rules(repo.path());
+        fs::create_dir_all(repo.path().join(dir)).unwrap();
+        fs::write(repo.path().join("package.json"), "{\"name\":\"t\"}\n").unwrap();
+        let weight = "export const weight = (n: number): number => n * 2;\n";
+        fs::write(repo.path().join(format!("{dir}weight.ts")), weight).unwrap();
+        fs::write(repo.path().join(format!("{dir}a.ts")), TOTALS_TS).unwrap();
+        let repo = committed(repo);
+        let root = repo.path();
+        fs::write(root.join(format!("{dir}b.ts")), TOTALS_TS).unwrap();
+        git(root, &["add", "-A"]);
+
+        let output = common::comply()
+            .current_dir(root)
+            .arg("--staged")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for name in ["total", "doubled"] {
+            let copied = format!(
+                r"{dir}b\.ts:\d+:\d+: error \[no-duplicate-function\][^\n]*`{name}`[^\n]*a\.ts"
+            );
+            let is_reported = predicate::str::is_match(copied).unwrap().eval(&stdout);
+            assert!(is_reported, "{dir}b.ts `{name}`: {stdout}");
+        }
+    }
+}
+
 #[test]
 fn a_change_past_the_package_root_bound_is_refused_with_its_remedy() {
     // Each package root costs a walk of its package.

@@ -1501,6 +1501,13 @@ pub(crate) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     resolved
 }
 
+/// `path` named from `cwd`, as a scan names changed files.
+/// By name only: links stay as written.
+pub(crate) fn named_from(cwd: &Path, path: &Path) -> PathBuf {
+    let lexical = crate::index_view::lexical;
+    relative_to(&lexical(&cwd.join(path)), &lexical(cwd))
+}
+
 /// Drop what ESLint ignores, as a walk of `scan_root` does.
 /// Its ignores cover the TypeScript family only.
 /// Their globs often name what ESLint never lints.
@@ -2056,6 +2063,23 @@ mod tests {
         assert_eq!(path, PathBuf::from("/r/ws/build/gen.rs"));
         let path = absolute(Path::new("/r/ws"), Path::new("/c/clippy.toml"));
         assert_eq!(path, PathBuf::from("/c/clippy.toml"));
+    }
+
+    // Each walk form names one file as git lists it.
+    #[test]
+    fn every_walk_form_is_named_as_a_changed_file() {
+        let cases = [
+            ("/r/ws", "./src/a.rs", "src/a.rs"),
+            ("/r/ws", "src/a.rs", "src/a.rs"),
+            ("/r/ws", "/r/ws/src/a.rs", "src/a.rs"),
+            ("/r/ws", "../ws/src/a.rs", "src/a.rs"),
+            ("/r/ws", "/r/other/a.rs", "../other/a.rs"),
+            ("", "../a.rs", "../a.rs"),
+        ];
+        for (cwd, path, named) in cases {
+            let got = named_from(Path::new(cwd), Path::new(path));
+            assert_eq!(got, PathBuf::from(named), "{path} from {cwd}");
+        }
     }
 
     #[test]

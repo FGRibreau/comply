@@ -1201,7 +1201,13 @@ fn index_files(
             language: file.language,
         });
     indexed.extend(others);
-    Ok(indexed)
+    // Walks yield `./src/…` or absolute paths; changed files are `src/…`.
+    // Rules compare paths by name, so all take one form.
+    let named = indexed.into_iter().map(|file| SourceFile {
+        path: files::named_from(cwd, &file.path),
+        language: file.language,
+    });
+    Ok(named.collect())
 }
 
 /// Apply every linter (oxlint + custom rules) and collect diagnostics.
