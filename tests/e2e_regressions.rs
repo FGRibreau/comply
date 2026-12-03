@@ -3395,11 +3395,10 @@ fn staged_diff_only_fix_leaves_unchanged_lines_issue_8610() {
         "export const A = <p>Avant : ok</p>;\nexport const B = <p>Après : ok</p>;\n",
     )
     .unwrap();
-    git(root, &["add", "-A"]);
 
     common::comply()
         .current_dir(root)
-        .args(["--staged", "--diff-only", "--fix"])
+        .args(["--working-tree", "--diff-only", "--fix"])
         .assert()
         .stderr(predicate::str::contains(
             "comply: rewrote 1 copy finding(s)",
@@ -5928,7 +5927,7 @@ const TO_DECIDE: &str = "to decide what it lints";
 const ACROSS_FILES: &str = "for its cross-file rules";
 
 // An untracked `.complyignore` drops the staged ternary.
-// Once staged, it decides, and the run goes on.
+// Staged with it, it is refused; committed alone, it decides.
 #[test]
 fn an_untracked_complyignore_is_refused() {
     let dir = TempDir::new().unwrap();
@@ -5940,6 +5939,13 @@ fn an_untracked_complyignore_is_refused() {
     fs::write(root.join(".complyignore"), "bad.ts\n").unwrap();
     refuses_the_divergent(root, &["--staged"], ".complyignore", TO_DECIDE);
     git(root, &["add", ".complyignore"]);
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("commit the config change alone"),
+        "{stderr}"
+    );
+    git(root, &["commit", "-qm", "ignore", "--", ".complyignore"]);
     let (code, stdout, stderr) = comply_in(root, &["--staged"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(!stderr.contains("differ from"), "{stderr}");
@@ -5987,7 +5993,8 @@ fn an_untracked_cargo_config_is_refused() {
 }
 
 // The staged `src/lib.rs` declares the untracked `src/m.rs`.
-// The walk of the crate reads it, in either scope.
+// The staged run reads the index, but cargo compiles it.
+// The walk of the crate reads it for a commit.
 #[test]
 fn an_untracked_module_beside_a_judged_file_is_refused() {
     let dir = crate_with_a_staged_change();
@@ -5997,7 +6004,7 @@ fn an_untracked_module_beside_a_judged_file_is_refused() {
     fs::write(root.join("src/lib.rs"), lib).unwrap();
     git(root, &["add", "src/lib.rs"]);
     fs::write(root.join("src/m.rs"), "/// One.\npub const ONE: u8 = 1;\n").unwrap();
-    refuses_the_divergent(root, &["--staged"], "src/m.rs", ACROSS_FILES);
+    refuses_the_divergent(root, &["--staged"], "src/m.rs", "had cargo compile them");
     git(root, &["commit", "-qm", "m"]);
     refuses_the_divergent(root, &["--last-commit"], "src/m.rs", ACROSS_FILES);
 }
@@ -6030,7 +6037,7 @@ fn an_untracked_module_only_cargo_reads_is_refused() {
 }
 
 // `cargo clippy --fix` rewrites the whole crate.
-// An unstaged module is refused before, and left as is.
+// A staged run refuses `--fix`; the module stays as is.
 #[test]
 fn a_staged_fix_leaves_an_unstaged_module_as_is() {
     let lib =
@@ -6042,8 +6049,9 @@ fn a_staged_fix_leaves_an_unstaged_module_as_is() {
     git(root, &["add", "src/lib.rs"]);
     let unstaged = clean.replace("v.is_empty()", "v.len() == 0");
     fs::write(root.join("src/m.rs"), &unstaged).unwrap();
-    let rewritten = "would have cargo clippy --fix rewrite them";
-    refuses_the_divergent(root, &["--staged", "--fix"], "src/m.rs", rewritten);
+    let (code, stdout, stderr) = comply_in(root, &["--staged", "--fix"]);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(stderr.contains("--staged judges the index"), "{stderr}");
     assert_eq!(fs::read_to_string(root.join("src/m.rs")).unwrap(), unstaged);
 }
 
@@ -6064,14 +6072,17 @@ fn a_decision_file_comply_never_reads_does_not_refuse_staged() {
     assert!(stdout.contains("[sql-no-select-star]"), "{stdout}");
 }
 
-// The crate's walk enters `examples/` and reads its `.gitignore`.
+// The crate's walk enters `examples/`.
+// A staged walk reads the index, never its untracked `.gitignore`.
 #[test]
-fn an_untracked_gitignore_the_walk_reads_is_refused() {
+fn an_untracked_gitignore_the_staged_walk_skips_passes() {
     let dir = crate_with_a_staged_change();
     let root = dir.path();
     fs::create_dir(root.join("examples")).unwrap();
     fs::write(root.join("examples/.gitignore"), "*.rs\n").unwrap();
-    refuses_the_divergent(root, &["--staged"], "examples/.gitignore", TO_DECIDE);
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("differ from"), "{stderr}");
 }
 
 // `pkg/comply.toml` mutes the rule for `pkg/` only.

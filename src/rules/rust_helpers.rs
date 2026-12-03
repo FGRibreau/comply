@@ -15571,7 +15571,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        crate::files::git_init(&repo);
         std::fs::create_dir_all(repo.join("foo")).unwrap();
         assert!(!has_workspace_above(&repo.join("foo/Cargo.toml")));
         std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();

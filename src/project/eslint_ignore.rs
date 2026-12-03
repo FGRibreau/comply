@@ -34,9 +34,18 @@ const FLAT_CONFIGS: &[&str] = &[
     "eslint.config.cts",
 ];
 
+/// The legacy `.eslintrc` files a config search stops at.
+const LEGACY_CONFIGS: &[&str] = &[
+    ".eslintrc.json",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.yaml",
+    ".eslintrc.yml",
+];
+
 /// ESLint's file-based path-exclusion files, gitignore syntax. A project often
-/// symlinks `.eslintignore` to `.prettierignore`; `std::fs` follows the symlink
-/// transparently when the matcher reads them.
+/// symlinks `.eslintignore` to `.prettierignore`; the reader follows the link,
+/// inside the index for a staged run.
 const IGNORE_FILES: &[&str] = &[".eslintignore", ".eslint-ignore"];
 
 /// Build a matcher from ESLint's config-based ignore mechanisms, anchored at
@@ -72,9 +81,9 @@ pub fn load_ignore_files(scan_root: &Path) -> Option<Gitignore> {
     let root = ignore_file_root(scan_root)?;
     let mut builder = GitignoreBuilder::new(&root);
     for name in IGNORE_FILES {
-        // `add` reads the file (following a `.prettierignore` symlink) and
-        // returns any parse error, which we skip rather than abort the matcher.
-        let _ = builder.add(root.join(name));
+        // A staged run reads the index, links included.
+        // A line that fails to parse is skipped.
+        crate::index_view::add_ignore_lines(&mut builder, &root.join(name));
     }
     builder.build().ok()
 }
@@ -84,7 +93,11 @@ pub fn load_ignore_files(scan_root: &Path) -> Option<Gitignore> {
 /// subtree still honors a repo-root ignore file.
 fn ignore_file_root(start: &Path) -> Option<PathBuf> {
     crate::files::ancestors_in_repo(start)
-        .find(|dir| IGNORE_FILES.iter().any(|f| dir.join(f).exists()))
+        .find(|dir| {
+            IGNORE_FILES
+                .iter()
+                .any(|f| crate::index_view::is_file(&dir.join(f)))
+        })
         .map(Path::to_path_buf)
 }
 
@@ -95,13 +108,11 @@ fn ignore_file_root(start: &Path) -> Option<PathBuf> {
 /// `eslintConfig` block.
 fn config_root(start: &Path) -> Option<PathBuf> {
     for dir in crate::files::ancestors_in_repo(start) {
-        let has_config = FLAT_CONFIGS.iter().any(|f| dir.join(f).exists())
-            || dir.join(".eslintrc.json").exists()
-            || dir.join(".eslintrc.js").exists()
-            || dir.join(".eslintrc.cjs").exists()
-            || dir.join(".eslintrc.yaml").exists()
-            || dir.join(".eslintrc.yml").exists()
-            || package_json_has_eslint_config(dir);
+        let has_config_file = FLAT_CONFIGS
+            .iter()
+            .chain(LEGACY_CONFIGS)
+            .any(|name| crate::index_view::is_file(&dir.join(name)));
+        let has_config = has_config_file || package_json_has_eslint_config(dir);
         if has_config {
             return Some(dir.to_path_buf());
         }
@@ -110,7 +121,7 @@ fn config_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn package_json_has_eslint_config(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("package.json"))
+    crate::index_view::read_to_string(&dir.join("package.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .is_some_and(|v| v.get("eslintConfig").is_some())
@@ -118,25 +129,25 @@ fn package_json_has_eslint_config(dir: &Path) -> bool {
 
 fn collect_flat_config(root: &Path, out: &mut Vec<String>) {
     for name in FLAT_CONFIGS {
-        if let Ok(src) = std::fs::read_to_string(root.join(name)) {
+        if let Ok(src) = crate::index_view::read_to_string(&root.join(name)) {
             collect_from_js(&src, Key::Ignores, out);
         }
     }
 }
 
 fn collect_eslintrc(root: &Path, out: &mut Vec<String>) {
-    if let Ok(raw) = std::fs::read_to_string(root.join(".eslintrc.json"))
+    if let Ok(raw) = crate::index_view::read_to_string(&root.join(".eslintrc.json"))
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
     {
         collect_json_ignore_patterns(&value, out);
     }
     for name in [".eslintrc.js", ".eslintrc.cjs"] {
-        if let Ok(src) = std::fs::read_to_string(root.join(name)) {
+        if let Ok(src) = crate::index_view::read_to_string(&root.join(name)) {
             collect_from_js(&src, Key::IgnorePatterns, out);
         }
     }
     for name in [".eslintrc.yaml", ".eslintrc.yml"] {
-        if let Ok(raw) = std::fs::read_to_string(root.join(name))
+        if let Ok(raw) = crate::index_view::read_to_string(&root.join(name))
             && let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&raw)
             && let Some(seq) = value.get("ignorePatterns").and_then(|x| x.as_sequence())
         {
@@ -150,7 +161,7 @@ fn collect_eslintrc(root: &Path, out: &mut Vec<String>) {
 }
 
 fn collect_package_json(root: &Path, out: &mut Vec<String>) {
-    if let Ok(raw) = std::fs::read_to_string(root.join("package.json"))
+    if let Ok(raw) = crate::index_view::read_to_string(&root.join("package.json"))
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
         && let Some(eslint_config) = value.get("eslintConfig")
     {
@@ -342,7 +353,7 @@ mod tests {
         std::fs::write(outer.path().join(".eslintrc.json"), rc).unwrap();
         std::fs::write(outer.path().join(".eslintignore"), "*.ts\n").unwrap();
         let repo = outer.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        crate::files::git_init(&repo);
         assert!(load(&repo).is_none());
         assert!(load_ignore_files(&repo).is_none());
     }

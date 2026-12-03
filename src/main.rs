@@ -31,6 +31,7 @@ mod frameworks;
 mod function_duplicate_detection;
 mod icu;
 mod ignore_comments;
+mod index_view;
 mod list;
 mod lsp;
 mod output;
@@ -808,6 +809,14 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let t_total = Instant::now();
 
     let mode = files::resolve_revisions(cli.scan_mode())?;
+    // A staged run judges the index; fixers edit the disk.
+    if cli.fix && matches!(mode, ScanMode::Staged) {
+        let what = "--fix edits the working tree, but --staged judges the index, so comply \
+                    judged nothing. Run `comply --fix` alone, stage what it changed, then run \
+                    `comply --staged`"
+            .to_owned();
+        return Err(toolchain::ToolchainError::Unusable { what }.into());
+    }
     let t_discovery = Instant::now();
     let (discovered, divergence) = files::discover(&mode)?;
     timings.discovery = t_discovery.elapsed();

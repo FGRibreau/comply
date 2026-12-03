@@ -324,7 +324,7 @@ pub fn apply_to_all(
             if clean_files.contains(&file.path) {
                 return file_diags.into_iter();
             }
-            let out: Vec<Diagnostic> = match std::fs::read_to_string(&file.path) {
+            let out: Vec<Diagnostic> = match crate::index_view::read_to_string(&file.path) {
                 // Fast path: a file with no suppression marker anywhere can
                 // neither suppress a diagnostic nor carry a malformed marker, so
                 // the multi-pass line scan in `parse_ignores` is pure waste. One

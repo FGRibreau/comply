@@ -6654,12 +6654,11 @@ impl ProjectCtx {
             return hit;
         }
         let gitignore_path = dir.join(".gitignore");
-        let matcher = gitignore_path.is_file().then(|| {
-            // A malformed line is skipped by the builder rather than aborting;
-            // the resulting matcher simply omits it.
-            let (gi, _err) = Gitignore::new(&gitignore_path);
-            Arc::new(gi)
-        });
+        // A staged run reads the index; bad lines are skipped.
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+        let matcher = crate::index_view::add_ignore_lines(&mut builder, &gitignore_path)
+            .and_then(|_| builder.build().ok())
+            .map(Arc::new);
         if let Ok(mut map) = self.gitignore_matcher_cache.lock() {
             map.entry(dir.to_path_buf())
                 .or_insert_with(|| matcher.clone());
@@ -8330,7 +8329,7 @@ fn detect_framework(pkg: &PackageJson) -> Framework {
 /// Strip `//`-to-end-of-line comments, leaving `//` inside string literals
 /// alone. tsconfig.json is jsonc-ish; serde_json rejects line comments so we
 /// normalise first.
-fn parse_jsonc(raw: &str) -> Option<Value> {
+pub(crate) fn parse_jsonc(raw: &str) -> Option<Value> {
     use std::io::Read;
     let mut stripped = String::new();
     json_comments::StripComments::new(raw.as_bytes())
@@ -8432,7 +8431,7 @@ mod tests {
             std::fs::write(outer.path().join(name), "{}").unwrap();
         }
         let repo = outer.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        crate::files::git_init(&repo);
         let src = repo.join("src");
         std::fs::create_dir_all(&src).unwrap();
         assert_eq!(walk_up_finding(&src, "package.json"), None);

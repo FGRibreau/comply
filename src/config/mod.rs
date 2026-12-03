@@ -84,7 +84,7 @@ impl Config {
         let Some(path) = find_comply_toml(start_dir) else {
             return Ok(Self::default());
         };
-        let user_text = std::fs::read_to_string(&path)
+        let user_text = crate::index_view::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let user: ComplyToml = toml::from_str(&user_text)
             .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -471,7 +471,7 @@ fn glob_anchor(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 pub(crate) fn find_comply_toml(start: &Path) -> Option<PathBuf> {
     crate::files::ancestors_in_repo(start)
         .map(|dir| dir.join(CONFIG_FILE_NAME))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| crate::index_view::is_file(candidate))
 }
 
 /// Layer `user` on top of `base`. Per-rule overrides merge field-by-field:
@@ -577,7 +577,7 @@ mod tests {
         let muted = "[rules.no-var]\ndisabled = true\n";
         fs::write(outer.path().join(CONFIG_FILE_NAME), muted).unwrap();
         let repo = outer.path().join("repo");
-        fs::create_dir_all(repo.join(".git")).unwrap();
+        crate::files::git_init(&repo);
         fs::create_dir_all(repo.join("src")).unwrap();
         let cfg = Config::load_from(&repo.join("src")).unwrap();
         assert_eq!(cfg.dir(), None);

@@ -22,7 +22,7 @@ use walk::{run_legacy_checks, run_multiplexed_walk};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -629,8 +629,8 @@ fn lint_one_file_with_dispatch(
     // `fs::read_to_string` allocate a fresh one per file. `File::read_to_string`
     // appends, so clear() first keeps capacity and just reuses the heap chunk.
     worker.source_buf.clear();
-    let read =
-        std::fs::File::open(&file.path).and_then(|mut f| f.read_to_string(&mut worker.source_buf));
+    // A staged run reads the index, not the disk.
+    let read = crate::index_view::read_into(&file.path, &mut worker.source_buf);
     if let Err(failure) = read {
         if hides_findings(failure.kind(), file, ld) {
             let why = format!(

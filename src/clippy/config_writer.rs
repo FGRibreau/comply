@@ -173,7 +173,7 @@ fn base(config: &Config, root: &Path, files: &[&SourceFile]) -> Result<Base, Too
     let Some(path) = project_clippy_file(root, files)? else {
         return Ok(Base::Table(passthrough.cloned().unwrap_or_default()));
     };
-    let parsed = std::fs::read_to_string(&path)
+    let parsed = crate::index_view::read_to_string(&path)
         .map_err(|e| e.to_string())
         .and_then(|text| match text.parse::<toml::Table>() {
             Ok(keys) => Ok((text, keys)),
@@ -791,7 +791,7 @@ mod tests {
         let loose = "too-many-arguments-threshold = 99\n";
         fs::write(outer.path().join("clippy.toml"), loose).unwrap();
         let root = outer.path().join("repo");
-        fs::create_dir_all(root.join(".git")).unwrap();
+        crate::files::git_init(&root);
         let conf = materialize_in(cache.path(), &cfg, &root, &[]).unwrap();
         let body = fs::read_to_string(conf.dir.join("clippy.toml")).unwrap();
         assert!(!body.contains(loose), "{body}");

@@ -104,7 +104,13 @@ pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
 /// Its `@@@` hunks name no line this reader can place.
 fn refuse_merge(sha: &str) -> Result<()> {
     let mut cmd = Command::new("git");
-    cmd.args(["rev-list", "--no-walk", "--min-parents=2", sha]);
+    cmd.args([
+        "--no-replace-objects",
+        "rev-list",
+        "--no-walk",
+        "--min-parents=2",
+        sha,
+    ]);
     let merge = run_git_diff(&mut cmd)?;
     if merge.is_empty() {
         return Ok(());
@@ -127,7 +133,7 @@ const PATCH_FLAGS: &[&str] = &[
 ];
 
 /// Git, set to diff the scope of `mode` with `flags`.
-/// No external diff, text conversion or attribute hides content.
+/// No external diff, text conversion, attribute or replacement hides content.
 /// `None` for a scan with no diff.
 fn git_diff(mode: &ScanMode, flags: &[&str]) -> Option<Command> {
     let (head, revs): (&[&str], Vec<&str>) = match mode {
@@ -139,7 +145,8 @@ fn git_diff(mode: &ScanMode, flags: &[&str]) -> Option<Command> {
         ScanMode::Range(from, to) => (&["diff"], vec![from.as_str(), to.as_str()]),
     };
     let mut cmd = Command::new("git");
-    cmd.args(head)
+    cmd.arg("--no-replace-objects")
+        .args(head)
         .args(["--no-ext-diff", "--no-textconv", "--text", "--no-relative"])
         .args(flags)
         .args(revs);
@@ -485,6 +492,7 @@ fn document_markers(mode: &ScanMode) -> Result<FxHashMap<PathBuf, BTreeSet<usize
     let mut cmd = Command::new("git");
     // Config could add a column field to each record.
     cmd.args([
+        "--no-replace-objects",
         "-c",
         "grep.column=false",
         "grep",
