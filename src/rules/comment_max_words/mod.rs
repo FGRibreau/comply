@@ -44,6 +44,8 @@ pub fn register() -> RuleDef {
 pub(crate) struct Flag {
     pub line: usize,
     pub column: usize,
+    /// The bytes of the rows the sentence runs over.
+    pub span: (usize, usize),
     pub words: usize,
 }
 
@@ -51,29 +53,63 @@ pub(crate) struct Flag {
 /// Sentences are counted across the whole block, not line by line.
 /// License banners are exempt: their wording is fixed by the license.
 pub(crate) fn flagged_sentences(comments: Vec<RawComment>, source: &str, max: usize) -> Vec<Flag> {
+    let source_rows = Rows::new(source);
     let mut flags = Vec::new();
     for block in comment_blocks::merge(comments, source) {
         if block.is_license() {
             continue;
         }
-        flags.extend(over_budget_sentences(&block, max));
+        flags.extend(over_budget_sentences(&block, max, &source_rows));
     }
     flags
 }
 
-/// The sentence being read: the row it opened on and its word count.
+/// The byte offset where each row of the source starts.
+struct Rows {
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl Rows {
+    fn new(source: &str) -> Self {
+        let newlines =
+            memchr::memchr_iter(b'\n', source.as_bytes()).map(|newline| newline.saturating_add(1));
+        Self {
+            starts: std::iter::once(0).chain(newlines).collect(),
+            len: source.len(),
+        }
+    }
+
+    /// The bytes of rows `first` to `last`, counted from 1.
+    fn span(&self, first: usize, last: usize) -> (usize, usize) {
+        let start = self
+            .starts
+            .get(first.saturating_sub(1))
+            .copied()
+            .unwrap_or(self.len);
+        let end = self
+            .starts
+            .get(last)
+            .map_or(self.len, |next| next.saturating_sub(1));
+        (start, end.saturating_sub(start))
+    }
+}
+
+/// The sentence being read: its first and last rows, its word count.
 #[derive(Clone, Copy)]
 struct Sentence {
     line: usize,
+    last: usize,
     words: usize,
 }
 
 impl Sentence {
     /// The finished sentence, reported when it ran past `max` words.
-    fn over_budget(self, column: usize, max: usize) -> Option<Flag> {
-        (self.words > max).then_some(Flag {
+    fn over_budget(self, column: usize, max: usize, source_rows: &Rows) -> Option<Flag> {
+        (self.words > max).then(|| Flag {
             line: self.line,
             column,
+            span: source_rows.span(self.line, self.last),
             words: self.words,
         })
     }
@@ -84,17 +120,23 @@ impl Sentence {
 /// A line that is not prose closes the sentence it interrupts: a banner, a
 /// tool directive and a fenced sample are read on their own, so their words
 /// never spend the budget of the prose next to them.
-fn over_budget_sentences(block: &comment_blocks::CommentBlock, max: usize) -> Vec<Flag> {
+fn over_budget_sentences(
+    block: &comment_blocks::CommentBlock,
+    max: usize,
+    source_rows: &Rows,
+) -> Vec<Flag> {
     let mut flags = Vec::new();
     let mut sentence = Sentence {
         line: block.line,
+        last: block.line,
         words: 0,
     };
     for line in &block.lines {
         if line.kind != comment_blocks::LineKind::Prose {
-            flags.extend(sentence.over_budget(block.column, max));
+            flags.extend(sentence.over_budget(block.column, max, source_rows));
             sentence = Sentence {
                 line: line.line,
+                last: line.line,
                 words: 0,
             };
             continue;
@@ -104,18 +146,20 @@ fn over_budget_sentences(block: &comment_blocks::CommentBlock, max: usize) -> Ve
                 if sentence.words == 0 {
                     sentence.line = line.line;
                 }
+                sentence.last = line.line;
                 sentence.words += 1;
             }
             if ends_sentence(token) {
-                flags.extend(sentence.over_budget(block.column, max));
+                flags.extend(sentence.over_budget(block.column, max, source_rows));
                 sentence = Sentence {
                     line: line.line,
+                    last: line.line,
                     words: 0,
                 };
             }
         }
     }
-    flags.extend(sentence.over_budget(block.column, max));
+    flags.extend(sentence.over_budget(block.column, max, source_rows));
     flags
 }
 

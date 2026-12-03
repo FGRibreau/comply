@@ -105,7 +105,7 @@ impl OxcCheck for Check {
                     "Loop contains {bc_count} `break`/`continue` statements — consider refactoring."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((span.start as usize, span.size() as usize)),
             });
         }
     }

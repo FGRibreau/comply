@@ -88,7 +88,7 @@ impl OxcCheck for Check {
                     "String-literal union has {count} members (>{max}); consider a branded string or enum."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((union.span.start as usize, union.span.size() as usize)),
             });
         }
     }

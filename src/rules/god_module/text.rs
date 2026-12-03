@@ -94,7 +94,7 @@ impl TextCheck for Check {
                  Consider splitting into smaller, focused modules."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((0, ctx.source.len())),
         }]
     }
 }

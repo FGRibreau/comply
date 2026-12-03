@@ -95,7 +95,7 @@ impl AstCheck for Check {
                  name and refactors don't break every caller."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((ret_type.start_byte(), ret_type.byte_range().len())),
         });
     }
 }

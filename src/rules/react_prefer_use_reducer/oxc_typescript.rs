@@ -149,7 +149,7 @@ impl Check {
                 "Component `{name}` has {count} `useState` calls — consider `useReducer` for related state."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((report_span.start as usize, report_span.size() as usize)),
         });
     }
 }

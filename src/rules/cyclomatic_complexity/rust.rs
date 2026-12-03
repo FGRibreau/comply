@@ -37,7 +37,7 @@ crate::ast_check! { on ["function_item"] => |node, source, ctx, diagnostics|
                 "Function `{name}` has a cyclomatic complexity of {complexity} (max: {threshold}).",
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((node.start_byte(), node.byte_range().len())),
         });
     }
 }

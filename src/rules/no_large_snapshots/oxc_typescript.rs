@@ -68,7 +68,7 @@ impl OxcCheck for Check {
                     "Inline snapshot spans {line_count} lines (max: {max}) \u{2014} narrow the assertion."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((arg_start, arg_end.saturating_sub(arg_start))),
             });
         }
     }

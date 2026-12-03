@@ -116,6 +116,7 @@ impl OxcCheck for Check {
                 span_start
             };
             let (line, column) = byte_offset_to_line_col(ctx.source, report_start as usize);
+            let end = node.kind().span().end;
             diagnostics.push(Diagnostic {
                 path: Arc::clone(&ctx.path_arc),
                 line,
@@ -125,7 +126,7 @@ impl OxcCheck for Check {
                     "Halstead {metric} is {value:.0} (threshold {threshold:.0}). Split this function or reduce operator/operand churn."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((report_start as usize, end.saturating_sub(report_start) as usize)),
             });
         }
     }

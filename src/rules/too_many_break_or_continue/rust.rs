@@ -57,7 +57,7 @@ crate::ast_check! { on ["for_expression", "while_expression", "loop_expression"]
                 "Loop contains {bc_count} `break`/`continue` statements \u{2014} consider refactoring."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((node.start_byte(), node.byte_range().len())),
         });
     }
 }

@@ -116,7 +116,7 @@ impl OxcCheck for Check {
                  single pass to avoid intermediate arrays."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((call.span().start as usize, call.span().size() as usize)),
         });
     }
 }

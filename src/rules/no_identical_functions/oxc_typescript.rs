@@ -119,6 +119,8 @@ fn enclosing_test_scope_id(
 struct CollectedFunction {
     name: String,
     line: usize,
+    /// The duplicated body, as `(offset, length)`.
+    body: (usize, usize),
     normalized: String,
     signature: String,
     test_scope: Option<oxc_semantic::NodeId>,
@@ -236,6 +238,7 @@ impl OxcCheck for Check {
                         local_functions.push(CollectedFunction {
                             name,
                             line,
+                            body: (body.span.start as usize, body.span.size() as usize),
                             normalized,
                             signature,
                             test_scope: enclosing_test_scope_id(node, semantic, in_test_file),
@@ -286,6 +289,7 @@ impl OxcCheck for Check {
                         local_functions.push(CollectedFunction {
                             name: id.name.to_string(),
                             line,
+                            body: (body_span.start as usize, body_span.size() as usize),
                             normalized,
                             signature,
                             test_scope: enclosing_test_scope_id(node, semantic, in_test_file),
@@ -324,7 +328,7 @@ impl OxcCheck for Check {
                             local_functions[j].line,
                         ),
                         severity: Severity::Error,
-                        span: None,
+                        span: Some(local_functions[i].body),
                     });
                     break;
                 }

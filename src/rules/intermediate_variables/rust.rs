@@ -101,7 +101,7 @@ crate::ast_check! { on ["if_expression"] => |node, source, ctx, diagnostics|
         rule_id: "intermediate-variables".into(),
         message: "`if` condition chains three or more boolean operands \u{2014} extract the inline parts into named local variables.".into(),
         severity: Severity::Error,
-        span: None,
+        span: Some((condition.start_byte(), condition.byte_range().len())),
     });
 }
 

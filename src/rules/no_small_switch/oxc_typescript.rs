@@ -47,7 +47,7 @@ impl OxcCheck for Check {
                 rule_id: super::META.id.into(),
                 message: format!("`switch` has only {case_count} case(s) — use `if/else` instead."),
                 severity: Severity::Error,
-                span: None,
+                span: Some((switch.span.start as usize, switch.span.size() as usize)),
             });
         }
     }

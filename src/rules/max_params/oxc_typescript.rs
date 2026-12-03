@@ -55,7 +55,7 @@ impl OxcCheck for Check {
     ) {
         let max_params = ctx.config.threshold("max-params", "max", ctx.lang);
 
-        let (count, span) = match node.kind() {
+        let (count, span, params) = match node.kind() {
             AstKind::Function(func) => {
                 // A bodyless `Function` node is a type-level declaration with no
                 // executable body (overload signature, `declare function`, or an
@@ -65,10 +65,10 @@ impl OxcCheck for Check {
                 if func.body.is_none() {
                     return;
                 }
-                (count_params(&func.params), func.span())
+                (count_params(&func.params), func.span(), func.params.span)
             }
             AstKind::ArrowFunctionExpression(arrow) => {
-                (count_params(&arrow.params), arrow.span())
+                (count_params(&arrow.params), arrow.span(), arrow.params.span)
             }
             _ => return,
         };
@@ -85,7 +85,7 @@ impl OxcCheck for Check {
                     "Function `{name}` has {count} parameters (maximum allowed is {max_params})."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((params.start as usize, params.size() as usize)),
             });
         }
     }

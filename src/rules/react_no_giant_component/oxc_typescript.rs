@@ -92,7 +92,7 @@ impl OxcCheck for Check {
                 "Component `{name}` is {line_count} lines — break into smaller focused components."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((report_span.start as usize, report_span.size() as usize)),
         });
     }
 }

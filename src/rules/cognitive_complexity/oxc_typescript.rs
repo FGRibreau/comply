@@ -190,7 +190,7 @@ impl OxcCheck for Check {
                     "Cognitive complexity is {complexity} (threshold {threshold}). Simplify this function."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((span.start as usize, span.size() as usize)),
             });
         }
     }

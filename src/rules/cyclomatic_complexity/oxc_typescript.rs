@@ -99,7 +99,7 @@ impl OxcCheck for Check {
                     "Function `{name}` has a cyclomatic complexity of {complexity} (max: {threshold}).",
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((func_span.start as usize, func_span.size() as usize)),
             });
         }
     }

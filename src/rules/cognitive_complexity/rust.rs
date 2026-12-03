@@ -99,7 +99,7 @@ crate::ast_check! { on ["function_item"] => |node, source, ctx, diagnostics|
                 "Cognitive complexity is {complexity} (threshold {threshold}). Simplify this function."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((node.start_byte(), node.byte_range().len())),
         });
     }
 }

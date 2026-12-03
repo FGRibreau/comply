@@ -138,6 +138,11 @@ crate::ast_check! { on ["source_file"] => |node, source, ctx, diagnostics|
         }
     }
 
+    // The first struct on each line, like `flagged_lines`.
+    let mut spans: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
+    for sf in &struct_fields {
+        spans.entry(sf.line).or_insert(sf.span);
+    }
     results.sort_by_key(|(line, _)| *line);
     for (line, message) in results {
         diagnostics.push(Diagnostic {
@@ -147,7 +152,7 @@ crate::ast_check! { on ["source_file"] => |node, source, ctx, diagnostics|
             rule_id: "data-clumps".into(),
             message,
             severity: Severity::Error,
-            span: None,
+            span: spans.get(&line).copied(),
         });
     }
 }
@@ -182,6 +187,8 @@ struct Field {
 /// Per-struct field data gathered for clump detection.
 struct StructFields {
     line: usize,
+    /// The struct's bytes, as `(offset, length)`.
+    span: (usize, usize),
     /// The struct's declared type name. Same-name structs under divergent
     /// `#[cfg]` gates are one logical type re-declared per build variant.
     name: String,
@@ -252,6 +259,7 @@ fn collect_structs(
                 .to_string();
             out.push(StructFields {
                 line: node.start_position().row + 1,
+                span: (node.start_byte(), node.byte_range().len()),
                 name,
                 cfg_gated: cfg_predicate(node, source).is_some(),
                 fields,

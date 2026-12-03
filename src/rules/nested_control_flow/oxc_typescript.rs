@@ -105,8 +105,8 @@ impl OxcCheck for Check {
 
             let total_depth = depth + 1;
             if total_depth > max_depth {
-                let start = node.kind().span().start;
-                let (line, column) = byte_offset_to_line_col(ctx.source, start as usize);
+                let span = node.kind().span();
+                let (line, column) = byte_offset_to_line_col(ctx.source, span.start as usize);
                 if flagged_lines.insert(line) {
                     diagnostics.push(Diagnostic {
                         path: Arc::clone(&ctx.path_arc),
@@ -117,7 +117,7 @@ impl OxcCheck for Check {
                             "Control-flow nesting depth is {total_depth} (max: {max_depth})."
                         ),
                         severity: super::META.severity,
-                        span: None,
+                        span: Some((span.start as usize, span.size() as usize)),
                     });
                 }
             }

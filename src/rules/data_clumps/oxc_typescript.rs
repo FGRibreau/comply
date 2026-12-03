@@ -241,6 +241,8 @@ impl OxcCheck for Check {
 
         let nodes = semantic.nodes();
         let mut fn_params: Vec<(FnLocation, Vec<String>)> = Vec::new();
+        // The parameter list of each line's first local function.
+        let mut param_spans: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
 
         // Collect function parameter sets from the AST
         for node in nodes.iter() {
@@ -278,6 +280,9 @@ impl OxcCheck for Check {
                         span.start as usize,
                     )
                     .0;
+                    param_spans
+                        .entry(line)
+                        .or_insert((params.span.start as usize, params.span.size() as usize));
                     fn_params.push((FnLocation::Local(line), names));
                 }
             }
@@ -381,7 +386,7 @@ impl OxcCheck for Check {
                 rule_id: super::META.id.into(),
                 message,
                 severity: Severity::Error,
-                span: None,
+                span: param_spans.get(&line).copied(),
             })
             .collect()
     }

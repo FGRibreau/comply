@@ -29,22 +29,59 @@ const MAX_ERROR_BYTES: usize = 4096;
 
 /// How a finding is compared with the base.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Family {
+pub(crate) enum Family {
     /// The message's first number measures the block.
     Measure,
+    /// Same, for a finding on the whole file.
+    FileMeasure,
+    /// The finding is there or not, without a measure.
+    Presence,
     /// The block copies another one, named in the message.
     Copy,
+    /// The module's importers: one more is worse.
+    FanIn,
 }
 
 /// Families of the rules compared with the base.
 /// A rule absent here keeps its findings unchanged.
-fn family(rule_id: &str) -> Option<Family> {
-    match rule_id {
-        "comment-max-block-words" => Some(Family::Measure),
-        crate::comment_duplicate_detection::RULE_ID
-        | crate::function_duplicate_detection::RULE_ID => Some(Family::Copy),
-        _ => None,
-    }
+pub(crate) const FAMILIES: &[(&str, Family)] = &[
+    ("cognitive-complexity", Family::Measure),
+    ("cyclomatic-complexity", Family::Measure),
+    ("halstead-complexity", Family::Measure),
+    ("max-params", Family::Measure),
+    ("nested-control-flow", Family::Measure),
+    ("too-many-break-or-continue", Family::Measure),
+    ("max-call-chain-depth", Family::Measure),
+    ("ts-no-large-string-union", Family::Measure),
+    ("prisma-no-nested-include-depth", Family::Measure),
+    ("comment-max-words", Family::Measure),
+    ("comment-max-block-words", Family::Measure),
+    ("rust-no-large-tuple-return", Family::Measure),
+    ("playwright-max-expects", Family::Measure),
+    ("playwright-max-nested-describe", Family::Measure),
+    ("no-large-snapshots", Family::Measure),
+    ("react-no-giant-component", Family::Measure),
+    ("react-prefer-use-reducer", Family::Measure),
+    ("file-size-limit", Family::FileMeasure),
+    ("prefer-early-return", Family::Presence),
+    ("prefer-switch-over-chained-if", Family::Presence),
+    ("no-small-switch", Family::Presence),
+    ("data-clumps", Family::Presence),
+    ("intermediate-variables", Family::Presence),
+    ("no-identical-functions", Family::Presence),
+    ("react-no-chained-filter-map-reduce", Family::Presence),
+    (crate::clone_detection::RULE_ID, Family::Copy),
+    (crate::comment_duplicate_detection::RULE_ID, Family::Copy),
+    (crate::function_duplicate_detection::RULE_ID, Family::Copy),
+    ("god-module", Family::FanIn),
+];
+
+/// The family of `rule_id`, if it has one.
+pub(crate) fn family(rule_id: &str) -> Option<Family> {
+    FAMILIES
+        .iter()
+        .find(|(id, _)| *id == rule_id)
+        .map(|(_, family)| *family)
 }
 
 /// A base file that `--diff-only` needs but cannot read.
@@ -111,14 +148,15 @@ impl<'s> Base<'s> {
     fn reports(&mut self, cand: &Diagnostic) -> Result<bool> {
         match family(cand.rule_id.as_ref()) {
             Some(Family::Copy) => self.copy_is_new(cand),
-            Some(Family::Measure) => self.measure_is_new_or_grew(cand),
+            Some(Family::FanIn) => self.fan_in_grew(cand),
+            Some(family) => self.is_new_or_grew(cand, family),
             None => Ok(true),
         }
     }
 
     /// True unless the base holds the same finding, as large.
     /// Hunks give the base line of the anchor.
-    fn measure_is_new_or_grew(&mut self, cand: &Diagnostic) -> Result<bool> {
+    fn is_new_or_grew(&mut self, cand: &Diagnostic, family: Family) -> Result<bool> {
         let path: &Path = cand.path.as_ref();
         let Some(head_source) = read_head(&self.scope.root.join(path)) else {
             return Ok(true);
@@ -128,18 +166,46 @@ impl<'s> Base<'s> {
         };
         let line = base_line(&self.hunks(path)?, cand.line);
         let base = self.findings_of(path, &base_source);
-        let old = base.iter().find(|old| {
-            old.rule_id == cand.rule_id && old.line == line && old.column == cand.column
-        });
-        Ok(new_or_grew(cand, &head_source, old, &base_source))
+        let old = base.iter().find(|old| is_base_of(family, cand, old, line));
+        Ok(new_or_grew(family, cand, &head_source, old, &base_source))
+    }
+
+    /// True when the diff adds an importer of the module.
+    /// An import line inside the diff counts as added.
+    fn fan_in_grew(&mut self, cand: &Diagnostic) -> Result<bool> {
+        let path: &Path = cand.path.as_ref();
+        if self.source(path)?.is_none() {
+            return Ok(true);
+        }
+        let index = self.scope.project.import_index();
+        let module = index.canonical(&self.scope.root.join(path));
+        let root = std::fs::canonicalize(self.scope.root)
+            .unwrap_or_else(|_| self.scope.root.to_path_buf());
+        let changed = self.scope.changed;
+        let imports_module = |import: &crate::project::import_index::ImportedSymbol| {
+            import.source_path.as_deref() == Some(module.as_path())
+        };
+        Ok(index.get_importers(&module).into_iter().any(|importer| {
+            let lines = importer
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|relative| changed.get(relative));
+            lines.is_some_and(|lines| {
+                index
+                    .get_imports(importer)
+                    .iter()
+                    .any(|import| imports_module(import) && lines.contains(&import.line))
+            })
+        }))
     }
 
     /// True unless the base held both copies of the block.
+    /// The other copy is read where the message points.
     fn copy_is_new(&mut self, cand: &Diagnostic) -> Result<bool> {
         let Some(head_source) = read_head(&self.scope.root.join(&cand.path)) else {
             return Ok(true);
         };
-        let Some(partner) = partner_path(&cand.message) else {
+        let Some((partner, partner_line)) = partner(&cand.message) else {
             return Ok(true);
         };
         let partner = normalise_path(Path::new(partner), self.scope.root);
@@ -148,13 +214,25 @@ impl<'s> Base<'s> {
             return Ok(true);
         };
         let needle = copied_text(cand, &head_source);
-        if partner == path {
-            return Ok(needle.count_in(&mine) < 2);
-        }
-        let Some(theirs) = self.source(&partner)? else {
-            return Ok(true);
+        let same_file = partner == path;
+        let (theirs, their_head) = if same_file {
+            (Arc::clone(&mine), Some(head_source))
+        } else {
+            let Some(theirs) = self.source(&partner)? else {
+                return Ok(true);
+            };
+            (theirs, read_head(&self.scope.root.join(&partner)))
         };
-        Ok(needle.count_in(&mine) == 0 || needle.count_in(&theirs) == 0)
+        // A renamed copy differs from the needle.
+        let other = their_head.map_or_else(
+            || needle.clone(),
+            |text| needle.at_line(&text, partner_line),
+        );
+        let mine_count = needle.count_in(&mine);
+        if same_file && other == needle {
+            return Ok(mine_count < 2);
+        }
+        Ok(mine_count == 0 || other.count_in(&theirs) == 0)
     }
 
     /// The base text of the file now at `path`.
@@ -285,13 +363,18 @@ impl<'s> Base<'s> {
 }
 
 /// Lints a base source with the head's config and project.
-/// Only rules of the measure family run.
+/// Only rules judged by their base finding run.
 fn lint_base(file: &Path, source: &str, scope: &Scope<'_>) -> Vec<Diagnostic> {
     let Some(language) = Language::from_path(file) else {
         return Vec::new();
     };
     let mut defs = crate::rules::all_rule_defs();
-    defs.retain(|def| family(def.meta.id) == Some(Family::Measure));
+    defs.retain(|def| {
+        matches!(
+            family(def.meta.id),
+            Some(Family::Measure | Family::FileMeasure | Family::Presence)
+        )
+    });
     let ids: FxHashSet<&str> = defs.iter().map(|def| def.meta.id).collect();
     let dispatch = crate::engine::LangDispatch::build(&defs, language, scope.project, scope.config);
     let found = crate::engine::lint_in_memory_with_dispatch(
@@ -479,10 +562,30 @@ fn read_capped(pipe: Option<impl Read>, cap: usize) -> Vec<u8> {
     buf
 }
 
+/// True when `old` is `cand`'s finding in the base.
+/// `line` is the base line of `cand`'s anchor.
+/// A whole-file finding matches by rule alone.
+fn is_base_of(family: Family, cand: &Diagnostic, old: &Diagnostic, line: usize) -> bool {
+    let same_place = old.line == line && old.column == cand.column;
+    old.rule_id == cand.rule_id && (family == Family::FileMeasure || same_place)
+}
+
 /// True when `cand` is new, or outgrew `old`.
 /// Another key means another block: the finding is new.
-fn new_or_grew(cand: &Diagnostic, head: &str, old: Option<&Diagnostic>, base: &str) -> bool {
-    old.is_none_or(|old| key(cand, head) != key(old, base) || grew(cand, old))
+fn new_or_grew(
+    family: Family,
+    cand: &Diagnostic,
+    head: &str,
+    old: Option<&Diagnostic>,
+    base: &str,
+) -> bool {
+    old.is_none_or(|old| match family {
+        Family::FileMeasure => grew(cand, old),
+        Family::Presence => key(cand, head) != key(old, base),
+        Family::Measure | Family::Copy | Family::FanIn => {
+            key(cand, head) != key(old, base) || grew(cand, old)
+        }
+    })
 }
 
 /// Tokens of the span's first non-empty line.
@@ -504,7 +607,7 @@ fn grew(now: &Diagnostic, before: &Diagnostic) -> bool {
 }
 
 /// The message's first number, decimals included.
-fn measure(message: &str) -> Option<f64> {
+pub(crate) fn measure(message: &str) -> Option<f64> {
     first_number(message)?.parse().ok()
 }
 
@@ -541,17 +644,24 @@ fn number_end(text: &str) -> usize {
     }
 }
 
-/// The other copy's path, from "in `PATH` at line N".
-fn partner_path(message: &str) -> Option<&str> {
+/// The other copy's path and line.
+/// Both come from "in `PATH` at line N".
+fn partner(message: &str) -> Option<(&str, usize)> {
     let end = message.rfind("` at line ")?;
     let start = message
         .get(..end)?
         .rfind("in `")?
         .saturating_add("in `".len());
-    message.get(start..end)
+    let after = message.get(end.saturating_add("` at line ".len())..)?;
+    let digits = after
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after.len());
+    let line = after.get(..digits)?.parse().ok()?;
+    Some((message.get(start..end)?, line))
 }
 
 /// The copied part of a block.
+#[derive(Clone, PartialEq, Debug)]
 enum Needle {
     /// Code: the span's tokens, split at whitespace.
     Code(Vec<String>),
@@ -569,6 +679,19 @@ impl Needle {
                 runs_of(&tokens, &all)
             }
             Self::Words(words) => runs_of(words, &words_of(source)),
+        }
+    }
+
+    /// The same copy, read in `source` from `line` on.
+    /// A comment copy shares its opening words verbatim.
+    fn at_line(&self, source: &str, line: usize) -> Self {
+        match self {
+            Self::Code(tokens) => {
+                let rest = source.lines().skip(line.saturating_sub(1));
+                let words = rest.flat_map(str::split_whitespace).take(tokens.len());
+                Self::Code(words.map(str::to_owned).collect())
+            }
+            Self::Words(words) => Self::Words(words.clone()),
         }
     }
 }
@@ -653,16 +776,42 @@ mod tests {
         cand.span = Some((0, head.len()));
         let mut old = finding("comment-max-block-words", 1, "spans 50 words");
         old.span = Some((0, base.len()));
+        let measure = Family::Measure;
         assert_eq!(key(&cand, head), Some(vec!["//", "Retry", "budget."]));
-        assert!(!new_or_grew(&cand, head, Some(&old), base));
-        assert!(new_or_grew(&cand, head, Some(&old), other));
-        assert!(new_or_grew(&cand, head, None, base));
+        assert!(!new_or_grew(measure, &cand, head, Some(&old), base));
+        assert!(new_or_grew(measure, &cand, head, Some(&old), other));
+        assert!(new_or_grew(measure, &cand, head, None, base));
         let grown = finding("comment-max-block-words", 2, "spans 51 words");
         let grown = Diagnostic {
             span: cand.span,
             ..grown
         };
-        assert!(new_or_grew(&grown, head, Some(&old), base));
+        assert!(new_or_grew(measure, &grown, head, Some(&old), base));
+        let presence = Family::Presence;
+        assert!(!new_or_grew(presence, &grown, head, Some(&old), base));
+        assert!(new_or_grew(presence, &grown, head, Some(&old), other));
+    }
+
+    #[test]
+    fn a_file_finding_matches_its_rule_at_any_line() {
+        let mut old = finding("file-size-limit", 1, "File has 3001 lines");
+        old.span = Some((0, 5));
+        let mut longer = finding("file-size-limit", 1, "File has 3002 lines");
+        longer.span = old.span;
+        // Two lines deleted above head line 1: its base line is 3.
+        assert!(is_base_of(Family::FileMeasure, &old, &old, 3));
+        assert!(!is_base_of(Family::Measure, &old, &old, 3));
+        // The first line changed, yet the file is the same.
+        let file = Family::FileMeasure;
+        assert!(!new_or_grew(file, &old, "a();\n", Some(&old), "b();\n"));
+        assert!(new_or_grew(
+            Family::Measure,
+            &old,
+            "a();\n",
+            Some(&old),
+            "b();\n"
+        ));
+        assert!(new_or_grew(file, &longer, "a();\n", Some(&old), "a();\n"));
     }
 
     #[test]
@@ -670,9 +819,20 @@ mod tests {
         let function = "Function `b` is a renamed copy of `a` in `src/x.ts` at line 3. Extract it.";
         let comment =
             "Near-duplicate comment: its 9-word opening also appears in `y.rs` at line 4.";
-        assert_eq!(partner_path(function), Some("src/x.ts"));
-        assert_eq!(partner_path(comment), Some("y.rs"));
-        assert_eq!(partner_path("no partner"), None);
+        assert_eq!(partner(function), Some(("src/x.ts", 3)));
+        assert_eq!(partner(comment), Some(("y.rs", 4)));
+        assert_eq!(partner("no partner"), None);
+    }
+
+    #[test]
+    fn a_renamed_copy_is_read_at_its_line() {
+        let mut cand = finding(crate::function_duplicate_detection::RULE_ID, 1, "");
+        let head = "function f(a) {\n  return a + 1;\n}\n";
+        cand.span = Some((0, head.len()));
+        let theirs = "const z = 1;\nfunction g(a) {\n  return a + 1;\n}\n";
+        let other = copied_text(&cand, head).at_line(theirs, 2);
+        assert_eq!(other.count_in(theirs), 1);
+        assert_eq!(copied_text(&cand, head).count_in(theirs), 0);
     }
 
     #[test]

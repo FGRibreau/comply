@@ -33,7 +33,7 @@ impl TextCheck for Check {
                 "File has {line_count} lines (limit: {limit}) — consider splitting into smaller modules."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((0, ctx.source.len())),
         }]
     }
 }

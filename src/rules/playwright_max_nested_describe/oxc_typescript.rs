@@ -83,7 +83,7 @@ impl OxcCheck for Check {
                     rule_id: super::META.id.into(),
                     message: format!("Describe depth {total_depth} exceeds maximum allowed {max_depth}."),
                     severity: Severity::Error,
-                    span: None,
+                    span: Some((call.span.start as usize, call.span.size() as usize)),
                 });
             }
         }

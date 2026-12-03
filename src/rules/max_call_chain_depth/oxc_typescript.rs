@@ -93,7 +93,7 @@ impl OxcCheck for Check {
                     "Nested function calls have depth {depth} (max: {max}) \u{2014} extract intermediate variables."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((call.span.start as usize, call.span.size() as usize)),
             });
         }
     }

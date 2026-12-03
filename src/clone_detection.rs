@@ -518,7 +518,7 @@ fn merge_and_emit(
         .enumerate()
         .filter(|(idx, _)| !suppressed.contains(idx))
         .map(|(_, s)| {
-            let lines = clone_line_span(file_data, s.rfi, s.rstart, s.last_rstart, min_tokens);
+            let (lines, span) = clone_extent(file_data, s.rfi, s.rstart, s.last_rstart, min_tokens);
             Diagnostic {
                 path: std::sync::Arc::from(files[s.rfi].path.as_path()),
                 line: s.rline,
@@ -530,7 +530,7 @@ fn merge_and_emit(
                     s.cline,
                 ),
                 severity: Severity::Error,
-                span: None,
+                span,
             }
         })
         .collect()
@@ -569,25 +569,25 @@ fn endpoint_in_rust_test_context(
         .is_some_and(|node| crate::rules::rust_helpers::is_in_test_context(node, &ft.source))
 }
 
-fn clone_line_span(
+/// The clone's line count and bytes, first token to last.
+fn clone_extent(
     file_data: &[Option<FileTokens>],
     fi: usize,
     first_tok: usize,
     last_window_tok: usize,
     min_tokens: usize,
-) -> usize {
+) -> (usize, Option<(usize, usize)>) {
     let Some(ref ft) = file_data[fi] else {
-        debug_assert!(false, "clone_line_span called with None file_data[{fi}]");
-        return min_tokens;
+        debug_assert!(false, "clone_extent called with None file_data[{fi}]");
+        return (min_tokens, None);
     };
-    let first_line = ft.tokens[first_tok].line;
+    let tokens = &ft.tokens;
+    let first = &tokens[first_tok];
     let last_tok_idx = last_window_tok.saturating_add(min_tokens).saturating_sub(1);
-    let last_line = if last_tok_idx < ft.tokens.len() {
-        ft.tokens[last_tok_idx].line
-    } else {
-        ft.tokens.last().map_or(first_line, |t| t.line)
-    };
-    last_line.saturating_sub(first_line) + 1
+    let last = tokens.get(last_tok_idx).or(tokens.last()).unwrap_or(first);
+    let lines = last.line.saturating_sub(first.line).saturating_add(1);
+    let len = last.end_byte.saturating_sub(first.start_byte);
+    (lines, Some((first.start_byte, len)))
 }
 
 // --- Symmetric-sibling detection ---

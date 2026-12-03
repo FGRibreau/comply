@@ -118,7 +118,7 @@ impl OxcCheck for Check {
                     "Too many assertion calls ({count}) — maximum allowed is {max_expects}."
                 ),
                 severity: Severity::Error,
-                span: None,
+                span: Some((call.span.start as usize, call.span.size() as usize)),
             });
         }
     }

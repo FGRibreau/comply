@@ -117,6 +117,8 @@ struct CollectedFn {
     name: String,
     line: usize,
     body: String,
+    /// The duplicated body, as `(offset, length)`.
+    body_span: (usize, usize),
     signature: String,
     receiver: Receiver,
     inherent_type: Option<String>,
@@ -268,7 +270,7 @@ crate::ast_check! { on ["source_file"] => |node, source, ctx, diagnostics|
                         functions[j].line,
                     ),
                     severity: Severity::Error,
-                    span: None,
+                    span: Some(functions[i].body_span),
                 });
                 break;
             }
@@ -303,10 +305,12 @@ fn collect_functions(
                 // trivial matches; comment-only and blank lines don't count, so
                 // a comment-padded single-expression stub stays below the gate.
                 if body_code_lines(&body) > 3 {
+                    let body_node = node.child_by_field_name("body").unwrap_or(node);
                     functions.push(CollectedFn {
                         name,
                         line,
                         body: normalized,
+                        body_span: (body_node.start_byte(), body_node.byte_range().len()),
                         signature: extract_signature(node, source),
                         receiver: extract_receiver(node, source),
                         inherent_type: inherent_type.map(str::to_string),

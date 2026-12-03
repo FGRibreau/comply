@@ -103,7 +103,7 @@ impl OxcCheck for Check {
             rule_id: super::META.id.into(),
             message: "`if` condition chains three or more boolean operands \u{2014} extract the inline parts into named local variables.".into(),
             severity: Severity::Error,
-            span: None,
+            span: Some((span.start as usize, span.size() as usize)),
         });
     }
 }

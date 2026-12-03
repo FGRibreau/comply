@@ -91,7 +91,7 @@ impl AstCheck for Check {
                     rule_id: "nested-control-flow".into(),
                     message: format!("Control-flow nesting depth is {depth} (max: {max_depth})."),
                     severity: Severity::Error,
-                    span: None,
+                    span: Some((node.start_byte(), node.byte_range().len())),
                 });
             }
         }

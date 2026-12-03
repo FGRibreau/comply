@@ -13,14 +13,29 @@ fn is_prisma_file(source: &str) -> bool {
         || crate::oxc_helpers::source_contains(source, "prisma.")
 }
 
-/// Walk `source` brace-by-brace, tracking how many `include:` keys are
-/// "open" on the brace stack at any point. If a new `include:` appears
-/// while `MAX_DEPTH` are already open, that's a violation.
+/// Pops the brace at byte `at`.
+/// A violation it opened ends after it.
+fn close_brace(
+    stack: &mut Vec<(bool, Option<usize>)>,
+    out: &mut [(usize, usize, usize)],
+    at: usize,
+) {
+    if let Some((_, Some(index))) = stack.pop()
+        && let Some(open) = out.get_mut(index)
+    {
+        open.1 = at.saturating_add(1);
+    }
+}
+
+/// Walk `source` brace by brace, counting open `include:` keys.
+/// One more `include:` past `max_depth` is a violation.
+/// Each is `(start, end, depth)`: bytes of its braces.
 fn find_violations(source: &str, max_depth: usize) -> Vec<(usize, usize, usize)> {
     let mut out = Vec::new();
     let bytes = source.as_bytes();
     // Stack holds `true` for braces opened immediately after `include:`.
-    let mut stack: Vec<bool> = Vec::new();
+    // Each entry also keeps the `out` index of its violation.
+    let mut stack: Vec<(bool, Option<usize>)> = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -33,18 +48,23 @@ fn find_violations(source: &str, max_depth: usize) -> Vec<(usize, usize, usize)>
                     || look_back.ends_with("include :")
                     || look_back.ends_with("\"include\":")
                     || look_back.ends_with("'include':");
+                let mut violation = None;
                 if is_include {
-                    let depth = stack.iter().filter(|&&b| b).count() + 1;
+                    let depth = stack
+                        .iter()
+                        .filter(|(include, _)| *include)
+                        .count()
+                        .saturating_add(1);
                     if depth > max_depth {
-                        let (line, col) = byte_to_line_col(source, i);
-                        out.push((line, col, depth));
+                        violation = Some(out.len());
+                        out.push((i, bytes.len(), depth));
                     }
                 }
-                stack.push(is_include);
+                stack.push((is_include, violation));
                 i += 1;
             }
             b'}' => {
-                stack.pop();
+                close_brace(&mut stack, &mut out, i);
                 i += 1;
             }
             // Skip string literals so braces inside strings don't confuse us.
@@ -116,16 +136,19 @@ impl TextCheck for Check {
         let max_depth = ctx.config.threshold("prisma-no-nested-include-depth", "max_depth", ctx.lang);
         find_violations(ctx.source, max_depth)
             .into_iter()
-            .map(|(line, column, depth)| Diagnostic {
-                path: std::sync::Arc::clone(&ctx.path_arc),
-                line,
-                column,
-                rule_id: super::META.id.into(),
-                message: format!(
-                    "`include:` is nested {depth} levels deep — keep nesting at or below {max_depth} to avoid huge join queries."
-                ),
-                severity: Severity::Error,
-                span: None,
+            .map(|(start, end, depth)| {
+                let (line, column) = byte_to_line_col(ctx.source, start);
+                Diagnostic {
+                    path: std::sync::Arc::clone(&ctx.path_arc),
+                    line,
+                    column,
+                    rule_id: super::META.id.into(),
+                    message: format!(
+                        "`include:` is nested {depth} levels deep — keep nesting at or below {max_depth} to avoid huge join queries."
+                    ),
+                    severity: Severity::Error,
+                    span: Some((start, end.saturating_sub(start))),
+                }
             })
             .collect()
     }

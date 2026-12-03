@@ -63,7 +63,7 @@ impl OxcCheck for Check {
                  missing cases for union-typed values."
             ),
             severity: Severity::Error,
-            span: None,
+            span: Some((if_stmt.span.start as usize, if_stmt.span.size() as usize)),
         });
     }
 }

@@ -540,6 +540,584 @@ diff --git a/x.rs b/x.rs
         assert_eq!(kept, ["lines-2-to-4"]);
     }
 
+    /// A block finding: its rule, its files, where it lands.
+    struct BlockCase {
+        rule: &'static str,
+        files: Vec<(String, String)>,
+        /// The file the finding lands in.
+        target: &'static str,
+        anchor: usize,
+        /// The last line of the block the finding names.
+        last: usize,
+        /// Files that make the block worse, its anchor unmoved.
+        /// Empty for a rule without a measure.
+        worse: Vec<(String, String)>,
+    }
+
+    impl BlockCase {
+        /// The case made worse: `from` becomes `to` in `file`.
+        /// Edits pile up on the same file.
+        fn worse_in(mut self, file: &str, from: &str, to: &str) -> Self {
+            let current = self
+                .worse
+                .iter()
+                .chain(&self.files)
+                .find(|(name, _)| name == file)
+                .map(|(_, source)| source.clone())
+                .unwrap();
+            let rule = self.rule;
+            assert_eq!(current.matches(from).count(), 1, "{rule}: `{from}`");
+            set_file(&mut self.worse, file, current.replacen(from, to, 1));
+            self
+        }
+
+        /// The case made worse: `from` becomes `to` in the target.
+        fn worse(self, from: &str, to: &str) -> Self {
+            let target = self.target;
+            self.worse_in(target, from, to)
+        }
+    }
+
+    /// Puts `source` at `name` in `files`, in place or added.
+    fn set_file(files: &mut Vec<(String, String)>, name: &str, source: String) {
+        files.retain(|(other, _)| other != name);
+        files.push((name.to_string(), source));
+    }
+
+    /// A case whose rule reads `target` alone.
+    fn block(
+        rule: &'static str,
+        target: &'static str,
+        source: String,
+        anchor: usize,
+        last: usize,
+    ) -> BlockCase {
+        let files = vec![(target.to_string(), source)];
+        BlockCase {
+            rule,
+            files,
+            target,
+            anchor,
+            last,
+            worse: Vec::new(),
+        }
+    }
+
+    /// `n` lines, the `i`-th one built by `line(i)`.
+    fn lines(n: usize, line: impl Fn(usize) -> String) -> String {
+        (0..n).map(line).collect()
+    }
+
+    /// Four comment lines of eight words each.
+    /// That is two past the block budget.
+    fn block_words(prefix: &str) -> String {
+        lines(4, |i| {
+            format!("{prefix} alpha{i} beta gamma delta epsilon zeta eta theta.\n")
+        })
+    }
+
+    /// Cases for the TypeScript backends, one file each.
+    fn ts_block_cases() -> Vec<BlockCase> {
+        let nested = format!("{}a(); {}", "if (a) { ".repeat(8), "} ".repeat(8));
+        let halstead = (0..200)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let deep = "function f(a) {\n  if (a) {\n    if (a) {\n      if (a) {\n        if (a) {\n          a();\n        }\n      }\n    }\n  }\n}\n";
+        let chain = "function f(a) {\n  if (a === 1) {\n    a();\n  } else if (a === 2) {\n    a();\n  } else if (a === 3) {\n    a();\n  } else if (a === 4) {\n    a();\n  }\n}\n";
+        let identical = ["f", "g"].map(|name| {
+            format!("function {name}(a) {{\n  const b = a + 1;\n  const c = b * 2;\n  const d = c - 3;\n  return d / 4;\n}}\n")
+        });
+        // A worse edit leaves the anchor line as it is.
+        // Depth rules gain an ancestor on a line above it.
+        vec![
+            block("cognitive-complexity", "t.ts", format!("function f(a) {{\n  {nested}\n}}\nf(1);\n"), 1, 3)
+                .worse("a(); ", "a(); if (a) { a(); } "),
+            block("cyclomatic-complexity", "t.ts", format!("function f(a) {{\n  {}\n}}\nf(1);\n", "if (a) a(); ".repeat(16)), 1, 3)
+                .worse("f(a) {\n", "f(a) {\n  if (a) a();\n"),
+            block("halstead-complexity", "t.ts", format!("function f() {{\n  return {halstead};\n}}\nf();\n"), 1, 3)
+                .worse("return ", "const w = v0 + v1 * v2;\n  return "),
+            block("max-params", "t.ts", "function f(a,\n  b, c, d,\n  e) {}\nf();\n".into(), 1, 3)
+                .worse("e) {}", "e, g) {}"),
+            block("nested-control-flow", "t.ts", deep.into(), 5, 7)
+                .worse("{\n  if (a) {\n", "{\n  if (a) { if (a) {\n")
+                .worse("\n  }\n}\n", "\n  } }\n}\n")
+                .worse("a();\n", "a(); \n"),
+            block("too-many-break-or-continue", "t.ts", "function f(xs) {\n  for (const x of xs) {\n    if (x) break;\n    if (!x) break;\n  }\n}\n".into(), 2, 5)
+                .worse("(!x) break;\n", "(!x) break;\n    if (x === 2) continue;\n"),
+            block("max-call-chain-depth", "t.ts", "a(\n  b(\n    c(\n      d(\n        e()))));\nf();\n".into(), 1, 5)
+                .worse("e()))))", "g(e())))))"),
+            block("prefer-early-return", "t.ts", "function f(a) {\n  if (a) {\n    a();\n    a();\n    a();\n  }\n}\n".into(), 2, 6),
+            block("prefer-switch-over-chained-if", "t.ts", chain.into(), 2, 10),
+            block("no-small-switch", "t.ts", "function f(a) {\n  switch (a) {\n    case 1:\n      a();\n      break;\n  }\n}\n".into(), 2, 6),
+            block("ts-no-large-string-union", "t.ts", format!("type U = 'a0'\n{};\nconst z = 1;\n", (1..=50).map(|i| format!("  | 'a{i}'\n")).collect::<String>()), 1, 51)
+                .worse("  | 'a50'\n", "  | 'a50'\n  | 'a51'\n"),
+            block("prisma-no-nested-include-depth", "t.ts", "prisma.user.findMany({\n  include: { a: { include: { b: { include: { c: { include: {\n    d: true,\n  } } } } } } },\n});\n".into(), 2, 4)
+                .worse("findMany({\n", "findMany({ include: { z: {\n")
+                .worse("\n});\n", "\n} } });\n")
+                .worse("d: true,\n", "d: true, \n"),
+            block("data-clumps", "t.ts", "function createUser(name,\n  email, age) {}\nfunction updateUser(name,\n  email, age) {}\nf();\n".into(), 3, 4),
+            block("intermediate-variables", "t.ts", "if (a.b()\n  && c.d()\n  && e.f()) {\n  g();\n}\n".into(), 1, 3),
+            block("no-identical-functions", "t.ts", identical.concat() + "f(1);\n", 7, 12),
+            block("comment-max-words", "t.ts", "// one two three four five six\n// seven eight nine ten eleven twelve.\nconst z = 1;\n".into(), 1, 2)
+                .worse("twelve.", "twelve thirteen."),
+            block("comment-max-block-words", "t.ts", block_words("//") + "const z = 1;\n", 1, 4)
+                .worse("alpha3 ", "alpha3 iota "),
+            block("file-size-limit", "t.ts", "a();\n".repeat(3000) + "b();\n", 1, 3001)
+                .worse("b();\n", "b();\nb();\n"),
+        ]
+    }
+
+    /// Cases for the test, React and non-TypeScript backends.
+    fn other_block_cases() -> Vec<BlockCase> {
+        let nested = format!("{}g(); {}", "if a { ".repeat(8), "} ".repeat(8));
+        let deep = "fn f(a: bool) {\n    if a {\n        if a {\n            if a {\n                if a {\n                    g();\n                }\n            }\n        }\n    }\n}\n";
+        let clump = |name: &str| {
+            format!("struct {name} {{\n    name: String,\n    email: String,\n    age: u32,\n}}\n")
+        };
+        let identical = ["f", "g"].map(|name| {
+            format!("fn {name}(a: i32) -> i32 {{\n    let b = a + 1;\n    let c = b * 2;\n    let d = c - 3;\n    d / 4\n}}\n")
+        });
+        let describes = lines(6, |i| {
+            format!("{}test.describe('d{i}', () => {{\n", "  ".repeat(i))
+        });
+        let closes: String = (0..6)
+            .rev()
+            .map(|i| format!("{}}});\n", "  ".repeat(i)))
+            .collect();
+        let words = "one two three four five six\n{0} seven eight nine ten eleven twelve.\n";
+        vec![
+            block("cognitive-complexity", "t.rs", format!("fn f(a: bool) {{\n    {nested}\n}}\nfn g() {{}}\n"), 1, 3)
+                .worse("g(); ", "g(); if a { g(); } "),
+            block("cyclomatic-complexity", "t.rs", format!("fn f(a: bool) {{\n    {}\n}}\nfn g() {{}}\n", "if a { g(); } ".repeat(16)), 1, 3)
+                .worse("bool) {\n", "bool) {\n    if a { g(); }\n"),
+            block("nested-control-flow", "t.rs", deep.into(), 5, 7)
+                .worse("{\n    if a {\n", "{\n    if a { if a {\n")
+                .worse("\n    }\n}\n", "\n    } }\n}\n")
+                .worse("g();\n", "g(); \n"),
+            block("too-many-break-or-continue", "t.rs", "fn f(xs: &[bool]) {\n    for x in xs {\n        if *x { break; }\n        if !*x { break; }\n    }\n}\n".into(), 2, 5)
+                .worse("{ break; }\n    }", "{ break; }\n        if *x { continue; }\n    }"),
+            block("rust-no-large-tuple-return", "t.rs", "pub fn f() -> (\n    String, u32,\n    bool, Vec<u8>,\n) {\n    todo!()\n}\n".into(), 1, 4)
+                .worse("Vec<u8>,", "Vec<u8>, char,"),
+            block("data-clumps", "t.rs", clump("CreateUser") + &clump("UpdateUser") + "fn f() {}\n", 6, 10),
+            block("intermediate-variables", "t.rs", "fn f() {\n    if a.is_open()\n        && b.len() > 0\n        && c.ready\n    {\n        x();\n    }\n}\n".into(), 2, 4),
+            block("no-identical-functions", "t.rs", identical.concat() + "fn h() {}\n", 7, 12),
+            block("comment-max-words", "t.rs", format!("// {}fn z() {{}}\n", words.replace("{0}", "//")), 1, 2)
+                .worse("twelve.", "twelve thirteen."),
+            block("comment-max-words", "t.sql", format!("-- {}SELECT 1;\n", words.replace("{0}", "--")), 1, 2)
+                .worse("twelve.", "twelve thirteen."),
+            block("comment-max-block-words", "t.rs", block_words("//") + "fn z() {}\n", 1, 4)
+                .worse("alpha3 ", "alpha3 iota "),
+            block("comment-max-block-words", "t.sql", block_words("--") + "SELECT 1;\n", 1, 4)
+                .worse("alpha3 ", "alpha3 iota "),
+            block("playwright-max-expects", "t.spec.ts", format!("import {{ test, expect }} from '@playwright/test';\ntest('x', async () => {{\n{}}});\ntest('y', async () => {{}});\n", "  expect(1).toBe(1);\n".repeat(6)), 2, 9)
+                .worse("});\ntest('y'", "  expect(1).toBe(1);\n});\ntest('y'"),
+            block("playwright-max-nested-describe", "t.spec.ts", format!("import {{ test }} from '@playwright/test';\n{describes}{}test('t', () => {{}});\n{closes}", "  ".repeat(6)), 7, 9)
+                .worse("('d0', () => {\n", "('d0', () => { test.describe('dx', () => {\n")
+                .worse("\n});\n", "\n}); });\n")
+                .worse("{});\n", "{}); \n"),
+            block("no-large-snapshots", "t.test.ts", format!("test('x', () => {{\n  expect(v).toMatchInlineSnapshot(`\n{}  `);\n}});\n", "    row\n".repeat(51)), 2, 54)
+                .worse("  `);", "    row\n  `);"),
+            block("react-no-giant-component", "t.tsx", format!("function Big() {{\n{}  return <div />;\n}}\nf();\n", "  a();\n".repeat(300)), 1, 303)
+                .worse("  return <div />;", "  a();\n  return <div />;"),
+            block("react-prefer-use-reducer", "t.tsx", format!("function C() {{\n{}  return <div />;\n}}\nf();\n", lines(5, |i| format!("  const [s{i}] = useState(0);\n"))), 1, 8)
+                .worse("  return <div />;", "  const [s5] = useState(0);\n  return <div />;"),
+        ]
+    }
+
+    /// Cases whose rule reads several files.
+    fn cross_file_block_cases() -> Vec<BlockCase> {
+        let files = |pairs: &[(&str, String)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, source)| (name.to_string(), source.clone()))
+                .collect()
+        };
+        let clone = lines(20, |i| {
+            format!("const value_{i} = computeExpensive({i}, \"param_{i}\");\n")
+        });
+        let tail_a = lines(8, |i| format!("  const a_{i} = buildA({i}, \"a_{i}\");\n"));
+        let tail_b = lines(8, |i| format!("  b_{i} = buildB({i}, \"b_{i}\");\n"));
+        let total = |name: &str| {
+            format!(
+                "export function {name}(items) {{\n  let sum = 0;\n  for (const item of items) {{\n    sum += item.price * item.qty;\n  }}\n  return sum;\n}}\n"
+            )
+        };
+        let comment = "// The cache keeps one entry per tenant and evicts the oldest entry\n// once the tenant quota is reached for the current billing day.\n";
+        let mut hub = vec![(
+            "hub.ts".to_string(),
+            "export function x() {\n  return 1;\n}\n".to_string(),
+        )];
+        hub.extend((0..12).map(|i| {
+            (
+                format!("u{i}.ts"),
+                "import { x } from './hub';\nx();\n".to_string(),
+            )
+        }));
+        // Not an importer yet: the worse case makes it one.
+        hub.push(("v.ts".to_string(), "export const v = 1;\n".to_string()));
+        let react = r#"{"name":"t","version":"0.0.0","dependencies":{"react":"^18.0.0"}}"#;
+        let case = |rule: &'static str,
+                    files: Vec<(String, String)>,
+                    target: &'static str,
+                    anchor: usize,
+                    last: usize| {
+            BlockCase {
+                rule,
+                files,
+                target,
+                anchor,
+                last,
+                worse: Vec::new(),
+            }
+        };
+        vec![
+            case("god-module", hub, "hub.ts", 1, 3)
+                .worse_in(
+                    "v.ts",
+                    "export const v",
+                    "import { x } from './hub';\nx();\nexport const v",
+                )
+                .worse("}\n", "} \n"),
+            case(
+                "react-no-chained-filter-map-reduce",
+                files(&[
+                    ("package.json", react.into()),
+                    (
+                        "t.tsx",
+                        "xs.filter(f)\n  .map(g)\n  .reduce(h);\ny();\n".into(),
+                    ),
+                ]),
+                "t.tsx",
+                1,
+                3,
+            ),
+            case(
+                "no-clones",
+                files(&[
+                    ("a.ts", format!("{clone}function tailA() {{\n{tail_a}}}\n")),
+                    ("b.ts", format!("{clone}class TailB {{\n{tail_b}}}\n")),
+                ]),
+                "b.ts",
+                1,
+                20,
+            ),
+            case(
+                "no-duplicate-function",
+                files(&[
+                    ("a.ts", total("total") + "export const z = 1;\n"),
+                    ("b.ts", total("sumAll") + "export class Z {}\n"),
+                ]),
+                "b.ts",
+                1,
+                7,
+            ),
+            case(
+                "no-duplicate-comments",
+                files(&[
+                    ("a.ts", format!("{comment}export const a = 1;\n")),
+                    ("b.ts", format!("{comment}export class B {{}}\n")),
+                ]),
+                "b.ts",
+                1,
+                2,
+            ),
+        ]
+    }
+
+    /// Every case of the block inventory.
+    fn all_block_cases() -> Vec<BlockCase> {
+        let mut cases = ts_block_cases();
+        cases.extend(other_block_cases());
+        cases.extend(cross_file_block_cases());
+        cases
+    }
+
+    /// Writes `files` in `root`, then lints them for `rule` alone.
+    /// Goes through the production entry points.
+    fn lint_files(
+        root: &Path,
+        rule: &str,
+        sources: &[(String, String)],
+    ) -> (Vec<Diagnostic>, Arc<crate::project::ProjectCtx>) {
+        let mut files = Vec::new();
+        for (name, source) in sources {
+            let path = root.join(name);
+            std::fs::write(&path, source).unwrap();
+            if let Some(language) = crate::files::Language::from_path(&path) {
+                files.push(crate::files::SourceFile { path, language });
+            }
+        }
+        let refs: Vec<&crate::files::SourceFile> = files.iter().collect();
+        let config = crate::config::Config::default();
+        let project = Arc::new(crate::project::ProjectCtx::load(&refs, &config));
+        let filter = [rule.to_string()];
+        let mut found =
+            crate::engine::lint_files_with_project(&refs, &config, &project, Some(&filter))
+                .unwrap();
+        found.extend(crate::run_cross_file_rules(&filter, &refs, &config));
+        found.retain(|d| d.rule_id == rule);
+        (found, project)
+    }
+
+    /// A diff that changes `line` of `path` and nothing else.
+    fn changed_on(path: &Path, line: usize) -> ChangedLines {
+        ChangedLines::from_iter([(path.to_path_buf(), BTreeSet::from([line]))])
+    }
+
+    /// Why `case` fails, or `None` when it passes.
+    fn block_case_failure(case: &BlockCase) -> Option<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join(case.target);
+        let (mut found, _) = lint_files(&root, case.rule, &case.files);
+        let Some(index) = found
+            .iter()
+            .position(|d| &*d.path == target.as_path() && d.line == case.anchor)
+        else {
+            let got: Vec<_> = found.iter().map(|d| (d.path.file_name(), d.line)).collect();
+            return Some(format!(
+                "{} {}: no finding on line {}, got {got:?}",
+                case.rule, case.target, case.anchor
+            ));
+        };
+        let finding = found.swap_remove(index);
+        let Some(span) = finding.span else {
+            return Some(format!(
+                "{} {}: the finding has no span",
+                case.rule, case.target
+            ));
+        };
+        let mut kept = vec![finding];
+        retain_in_diff(&mut kept, &changed_on(&target, case.last), Path::new(""));
+        if kept.is_empty() {
+            return Some(format!(
+                "{} {}: span {span:?} misses line {}",
+                case.rule, case.target, case.last
+            ));
+        }
+        let after = case.last.saturating_add(1);
+        retain_in_diff(&mut kept, &changed_on(&target, after), Path::new(""));
+        (!kept.is_empty()).then(|| {
+            format!(
+                "{} {}: span {span:?} reaches line {after}",
+                case.rule, case.target
+            )
+        })
+    }
+
+    /// A diff on any block line keeps the finding.
+    /// A diff on the line after the block drops it.
+    #[test]
+    fn diff_only_keeps_a_block_finding_through_its_last_line() {
+        let cases = all_block_cases();
+        assert!(
+            cases.iter().all(|case| case.anchor < case.last),
+            "each block ends past its anchor"
+        );
+        let failures: Vec<String> = cases.iter().filter_map(block_case_failure).collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Each in-process backend of a block rule has a case.
+    #[test]
+    fn block_cases_cover_every_backend_of_their_rule() {
+        use crate::rules::backend::Backend;
+        let cases = all_block_cases();
+        let mut missing = Vec::new();
+        for rule in crate::rules::all_rule_defs_static() {
+            let languages: Vec<_> = cases
+                .iter()
+                .filter(|case| case.rule == rule.meta.id)
+                .map(|case| crate::files::Language::from_path(Path::new(case.target)))
+                .collect();
+            let covered: Vec<_> = rule
+                .backends
+                .iter()
+                .filter(|(language, _)| languages.contains(&Some(*language)))
+                .map(|(_, backend)| std::mem::discriminant(backend))
+                .collect();
+            if languages.is_empty() {
+                continue;
+            }
+            for (language, backend) in &rule.backends {
+                let in_process = matches!(
+                    backend,
+                    Backend::Oxc(_) | Backend::TreeSitter(_) | Backend::Text(_)
+                );
+                if in_process && !covered.contains(&std::mem::discriminant(backend)) {
+                    missing.push(format!("{} {language:?}", rule.meta.id));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "block rules without a case: {missing:?}"
+        );
+    }
+
+    /// The family table names exactly the block rules.
+    /// A measured rule has a worse case, and a measure.
+    #[test]
+    fn every_block_rule_has_a_family() {
+        use crate::diff_baseline::{FAMILIES, Family, family, measure};
+        let cases = all_block_cases();
+        let mut failures: Vec<String> = FAMILIES
+            .iter()
+            .filter(|(id, _)| !cases.iter().any(|case| case.rule == *id))
+            .map(|(id, _)| format!("{id}: a family, but no case"))
+            .collect();
+        for case in &cases {
+            let label = format!("{} {}", case.rule, case.target);
+            let Some(kind) = family(case.rule) else {
+                failures.push(format!("{label}: no family"));
+                continue;
+            };
+            let measured = matches!(kind, Family::Measure | Family::FileMeasure | Family::FanIn);
+            if measured && case.worse.is_empty() {
+                failures.push(format!("{label}: measured, but no worse case"));
+            }
+            if matches!(kind, Family::Measure | Family::FileMeasure) {
+                let dir = tempfile::TempDir::new().unwrap();
+                let (found, _) = lint_files(dir.path(), case.rule, &case.files);
+                if found.is_empty() || found.iter().any(|d| measure(&d.message).is_none()) {
+                    failures.push(format!("{label}: a message without a measure"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Runs `git` in `root` and returns what it prints.
+    fn git_in(root: &Path, args: &[&str]) -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {stderr}");
+        out.stdout
+    }
+
+    /// `source` with a space after the text of line `n`.
+    fn touched(source: &str, n: usize) -> String {
+        (1..)
+            .zip(source.split_inclusive('\n'))
+            .map(|(at, line)| match at == n {
+                true => format!("{} \n", line.trim_end_matches('\n')),
+                false => line.to_owned(),
+            })
+            .collect()
+    }
+
+    /// How a block changes between the index and the disk.
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        /// A space after the block's last line.
+        /// Its debt is old.
+        Touched,
+        /// The case's worse files, the anchor line untouched.
+        Worse,
+        /// The target was empty in the base.
+        NewBlock,
+        /// The target was absent from the base.
+        NewFile,
+    }
+
+    /// Why `--working-tree --diff-only` misjudges `case` after `change`.
+    /// Only touched debt may go.
+    fn change_failure(case: &BlockCase, change: Change) -> Option<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = case.target;
+        let mut base = case.files.clone();
+        match change {
+            Change::NewBlock => set_file(&mut base, target, String::new()),
+            Change::NewFile => base.retain(|(name, _)| name != target),
+            Change::Touched | Change::Worse => {}
+        }
+        for (name, source) in &base {
+            std::fs::write(root.join(name), source).unwrap();
+        }
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["add", "-A"]);
+        let mut head = case.files.clone();
+        let edits = match change {
+            Change::Touched => {
+                let source = &case
+                    .files
+                    .iter()
+                    .find(|(name, _)| name == target)
+                    .unwrap()
+                    .1;
+                vec![(target.to_string(), touched(source, case.last))]
+            }
+            Change::Worse => case.worse.clone(),
+            Change::NewBlock | Change::NewFile => Vec::new(),
+        };
+        for (name, source) in edits {
+            set_file(&mut head, &name, source);
+        }
+        let (mut found, project) = lint_files(&root, case.rule, &head);
+        let changed = match change {
+            Change::Touched | Change::Worse => {
+                parse_unified_diff(&git_in(&root, &["diff", "--unified=0", "--no-color"]))
+            }
+            Change::NewBlock | Change::NewFile => changed_on(Path::new(target), case.last),
+        };
+        for d in &mut found {
+            d.path = Arc::from(d.path.strip_prefix(&root).unwrap());
+        }
+        retain_in_diff(&mut found, &changed, &root);
+        let at_anchor = |d: &Diagnostic| &*d.path == Path::new(target) && d.line == case.anchor;
+        let label = format!("{} {target} {change:?}", case.rule);
+        let Some(cand) = found.iter().find(|d| at_anchor(d)) else {
+            return Some(format!("{label}: no finding kept on line {}", case.anchor));
+        };
+        if diag_in_diff(cand, &changed) {
+            return Some(format!("{label}: the diff changes the anchor line"));
+        }
+        let config = crate::config::Config::default();
+        let scope = crate::diff_baseline::Scope {
+            mode: &ScanMode::WorkingTree,
+            changed: &changed,
+            root: &root,
+            config: &config,
+            project: &project,
+        };
+        if let Err(error) = crate::diff_baseline::drop_old_debt(&mut found, &scope) {
+            return Some(format!("{label}: {error}"));
+        }
+        let kept = found.iter().any(at_anchor);
+        let expected = !matches!(change, Change::Touched);
+        (kept != expected).then(|| format!("{label}: kept {kept}, expected {expected}"))
+    }
+
+    /// Under `--diff-only`, old debt in a touched block goes.
+    /// A worse block stays.
+    /// So do a new block and a new file.
+    #[test]
+    fn diff_only_judges_each_block_against_its_base() {
+        use crate::diff_baseline::{Family, family};
+        let mut failures = Vec::new();
+        for case in all_block_cases() {
+            let mut changes = vec![Change::Touched, Change::NewFile];
+            if !case.worse.is_empty() {
+                changes.push(Change::Worse);
+            }
+            // Importers, not the module's own text, make a god module.
+            if family(case.rule) != Some(Family::FanIn) {
+                changes.push(Change::NewBlock);
+            }
+            let failing = changes
+                .into_iter()
+                .filter_map(|change| change_failure(&case, change));
+            failures.extend(failing);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[test]
     fn normalise_path_strips_repo_root() {
         let got = normalise_path(Path::new("/repo/src/f.rs"), Path::new("/repo"));
