@@ -868,6 +868,53 @@ fn a_judged_file_under_a_clean_filter_is_refused() {
     gate(root).assert_refused(HIDDEN);
 }
 
+// git converts these before comparing, so no diff shows.
+#[test]
+fn a_judged_file_under_a_converting_attribute_is_refused() {
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(GOOD_CM.encode_utf16().flat_map(u16::to_le_bytes));
+    for (attribute, bytes) in [
+        ("working-tree-encoding=UTF-16LE-BOM", utf16),
+        ("ident", GOOD_CM.as_bytes().to_vec()),
+    ] {
+        let dir = repo();
+        let root = dir.path();
+        write(
+            root,
+            ".git/info/attributes",
+            &format!("*.yaml {attribute}\n"),
+        );
+        fs::write(root.join("cm.yaml"), bytes).unwrap();
+        git(root, &["add", "--", "cm.yaml"]);
+        assert_eq!(git(root, &["diff", "--name-only"]), "", "{attribute}");
+        let verdict = gate(root);
+        verdict.assert_refused(HIDDEN);
+        assert!(
+            verdict.out.contains("cm.yaml"),
+            "{attribute}: {}",
+            verdict.out
+        );
+    }
+}
+
+// A tool reads the filtered file by its exact name.
+// APFS refuses such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_filtered_name_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = ts_repo();
+    let root = dir.path();
+    let name = std::ffi::OsStr::from_bytes(b"c-\xff.ts");
+    fs::write(root.join(name), TWO_TS).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "name"]);
+    write(root, ".git/info/attributes", "c-* filter=x\n");
+    git(root, &["config", "filter.x.clean", "cat"]);
+    stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused(HIDDEN);
+}
+
 #[test]
 fn an_assume_unchanged_config_is_refused() {
     let dir = repo();

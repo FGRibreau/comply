@@ -1184,9 +1184,9 @@ const UNTRACKED_TOOL_READ: &str = "a tool reads it, but git does not track it";
 
 /// How git hides a change, and the remedy.
 const HIDDEN_HOW: &str = "marked assume-unchanged or skip-worktree, rewritten by a filter, \
-     or staged from other bytes than the disk holds. Clear the mark with \
-     `git update-index --no-assume-unchanged --no-skip-worktree`, drop the filter, then stage \
-     the file again";
+     a working-tree-encoding or ident attribute, or staged from other bytes than the disk \
+     holds. Clear the mark with `git update-index --no-assume-unchanged --no-skip-worktree`, \
+     drop the attribute, then stage the file again";
 
 /// Whether an external linter reads files of `language`.
 fn is_read_by_tool(language: Language) -> bool {

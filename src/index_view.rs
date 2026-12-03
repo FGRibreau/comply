@@ -325,7 +325,8 @@ fn over_cap(name: &str, caps: Caps, cause: &str) -> ToolchainError {
     ToolchainError::Unusable { what }
 }
 
-/// The entries that a filter attribute runs through.
+/// The entries that a converting attribute runs through.
+/// A filter, an encoding or `ident` rewrites the disk copy.
 /// The disk then differs from the blob unseen.
 pub(crate) fn filtered(top: &Path, entries: &Entries) -> Result<FxHashSet<PathBuf>> {
     let mut input = Vec::new();
@@ -336,9 +337,10 @@ pub(crate) fn filtered(top: &Path, entries: &Entries) -> Result<FxHashSet<PathBu
     if input.is_empty() {
         return Ok(FxHashSet::default());
     }
-    let label = "git check-attr filter";
+    let label = "git check-attr";
     let mut cmd = git_in(top);
-    cmd.args(["check-attr", "-z", "--stdin", "filter"]);
+    cmd.args(["check-attr", "-z", "--stdin"]);
+    cmd.args(["filter", "working-tree-encoding", "ident"]);
     let timeout = crate::runner_helpers::GIT_TIMEOUT;
     let cap = crate::runner_helpers::OUTPUT_BYTES;
     let ran = crate::runner_helpers::run_capped(&mut cmd, Some(input), timeout, label, cap)?;
@@ -354,9 +356,14 @@ pub(crate) fn filtered(top: &Path, entries: &Entries) -> Result<FxHashSet<PathBu
     let (triples, _) = fields.as_chunks::<3>();
     for [path, _attribute, value] in triples {
         let is_unfiltered = matches!(*value, b"unspecified" | b"unset");
-        if !is_unfiltered {
-            found.insert(PathBuf::from(String::from_utf8_lossy(path).into_owned()));
+        if is_unfiltered {
+            continue;
         }
+        let Some(path) = path_of(path) else {
+            let what = format!("{label} printed a path that is not UTF-8");
+            return Err(ToolchainError::Unusable { what }.into());
+        };
+        found.insert(path);
     }
     Ok(found)
 }
