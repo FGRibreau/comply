@@ -15,7 +15,7 @@
 //! suppresses nothing.
 
 mod eslint_config;
-mod language_comments;
+pub(crate) mod language_comments;
 mod line;
 mod payload;
 
