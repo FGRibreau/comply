@@ -61,7 +61,19 @@ pub fn comply() -> assert_cmd::Command {
     command.env_remove("CARGO_TARGET_DIR");
     // comply finds rustup there, not under the fake `$HOME`.
     command.env("CARGO_HOME", cargo_home());
+    for key in hook_vars() {
+        command.env_remove(key);
+    }
     command
+}
+
+/// The `GIT_*` variables of this process, set by git hooks.
+/// They would point git at the outer repository.
+pub fn hook_vars() -> Vec<std::ffi::OsString> {
+    std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| key.to_string_lossy().starts_with("GIT_"))
+        .collect()
 }
 
 /// The `CARGO_HOME` the tests run under.

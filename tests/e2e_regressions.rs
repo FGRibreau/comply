@@ -4,6 +4,8 @@
 #[path = "common/cargo_home.rs"]
 mod cargo_home;
 mod common;
+#[path = "common/hermetic_git.rs"]
+mod hermetic_git;
 
 use common::write_ts_file;
 use predicates::prelude::*;
@@ -2058,7 +2060,7 @@ fn undeclared_dependency_reports_once_per_import_site_at_the_import() {
 
 /// Run git in `dir` and fail the test with its stderr if it does not succeed.
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = hermetic_git::command()
         .args(args)
         .current_dir(dir)
         .output()
@@ -2818,7 +2820,7 @@ fn a_merge_commit_is_refused_with_diff_only() {
     commit("SELECT id FROM side;\n", "side");
     git(root, &["checkout", "-q", "main"]);
     commit("SELECT id FROM main;\n", "main");
-    let merged = std::process::Command::new("git")
+    let merged = hermetic_git::command()
         .args(["merge", "-q", "side"])
         .current_dir(root)
         .output()
@@ -3375,8 +3377,9 @@ fn fix_rewrites_copy_in_ts_strings_issue_1478() {
     );
 }
 
+// A staged run refuses `--fix`. This one fixes the working tree.
 #[test]
-fn staged_diff_only_fix_leaves_unchanged_lines_issue_8610() {
+fn working_tree_diff_only_fix_leaves_unchanged_lines_issue_8610() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);

@@ -1,7 +1,7 @@
 //! k8s-hpa-min-three-replicas tree-sitter backend (YAML AST).
 //!
-//! Flags `HorizontalPodAutoscaler` manifests whose `spec.minReplicas` is
-//! a number strictly less than 3, or no number at all.
+//! Flags `HorizontalPodAutoscaler` manifests with `spec.minReplicas` below 3.
+//! A value that is no number counts too.
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;

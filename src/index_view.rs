@@ -191,6 +191,12 @@ fn parse_record(record: &[u8], layout: Layout, label: &str) -> Result<Record> {
         (Layout::Tree, [mode, _kind, oid]) => (*mode, *oid, "0"),
         _ => return Err(fail().into()),
     };
+    // A record of the other layout swaps these fields.
+    let is_oid = !oid.is_empty() && oid.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let is_stage = matches!(stage, "0" | "1" | "2" | "3");
+    if !is_oid || !is_stage {
+        return Err(fail().into());
+    }
     let mode = u32::from_str_radix(mode, 8).map_err(|_| fail())?;
     let entry = Entry {
         mode,
@@ -937,6 +943,9 @@ mod tests {
         );
         let read = view.read(&top.join("comply.toml")).expect("read");
         assert_eq!(read, b"policy");
+        // A relative path starts from the working directory.
+        let read = view.read(Path::new("config/../comply.toml")).expect("read");
+        assert_eq!(read, b"policy");
         let kind = |path: &str| view.read(&top.join(path)).map_err(|error| error.kind());
         assert_eq!(kind("out.toml"), Err(std::io::ErrorKind::InvalidData));
         assert_eq!(kind("sub"), Err(std::io::ErrorKind::IsADirectory));
@@ -952,17 +961,25 @@ mod tests {
         std::fs::write(&outside, "disk").expect("written");
         let view = snapshot(
             &top,
-            &[("a.ts", REGULAR_TYPE, b"x"), ("sub", GITLINK_TYPE, b"")],
+            &[
+                ("a.ts", REGULAR_TYPE, b"x"),
+                ("link.ts", LINK_TYPE, b"a.ts"),
+                ("sub", GITLINK_TYPE, b""),
+            ],
         );
         assert!(view.holds(&outside));
         assert_eq!(view.read(&outside).expect("read"), b"disk");
+        assert!(view.files_under(dir.path()).is_none());
         assert!(view.holds(&top.join("a.ts")));
+        assert!(view.holds(&top.join("link.ts")));
         assert!(!view.holds(&top.join("sub")));
         assert!(!view.holds(&top.join("b.ts")));
     }
 
+    // A masked file off the disk is still listed.
+    // Its staged bytes are what the commit holds.
     #[test]
-    fn a_walk_lists_regular_files_and_present_masked_ones() {
+    fn a_walk_lists_regular_files_masked_ones_included() {
         let dir = tempfile::TempDir::new().expect("a directory");
         let top = dir.path();
         std::fs::create_dir_all(top.join("web")).expect("created");
@@ -983,7 +1000,7 @@ mod tests {
             }
         }
         let walked = view.files_under(&top.join("web")).expect("inside");
-        let expected = [top.join("web/a.ts"), top.join("web/kept.ts")];
+        let expected = ["web/a.ts", "web/gone.ts", "web/kept.ts"].map(|path| top.join(path));
         assert_eq!(walked, expected);
     }
 }

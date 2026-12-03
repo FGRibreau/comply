@@ -5,6 +5,8 @@
 #[path = "common/cargo_home.rs"]
 mod cargo_home;
 mod common;
+#[path = "common/hermetic_git.rs"]
+mod hermetic_git;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -21,7 +23,7 @@ const USELESS_RENAME: &str =
     "export function f(o: { a: number }) { const { a: a } = o; return a; }\n";
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = hermetic_git::command()
         .args(args)
         .current_dir(dir)
         .output()

@@ -153,7 +153,7 @@ pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
         return Ok(ChangedLines::default());
     };
     let mut changed = parse_unified_diff(&run_git_diff(&mut cmd)?);
-    changed.markers = document_markers(mode)?;
+    changed.markers = document_markers(mode, &changed)?;
     Ok(changed)
 }
 
@@ -161,14 +161,8 @@ pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
 /// git shows a merge as a combined patch.
 /// Its `@@@` hunks name no line this reader can place.
 fn refuse_merge(sha: &str) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.args([
-        "--no-replace-objects",
-        "rev-list",
-        "--no-walk",
-        "--min-parents=2",
-        sha,
-    ]);
+    let mut cmd = crate::index_view::git_in(Path::new("."));
+    cmd.args(["rev-list", "--no-walk", "--min-parents=2", sha]);
     let merge = run_git_diff(&mut cmd)?;
     if merge.is_empty() {
         return Ok(());
@@ -204,9 +198,8 @@ fn git_diff(mode: &ScanMode, flags: &[&str]) -> Option<Command> {
         ScanMode::Commit(sha) => (&["show", "--pretty=format:"], vec![sha.as_str()]),
         ScanMode::Range(from, to) => (&["diff"], vec![from.as_str(), to.as_str()]),
     };
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-replace-objects")
-        .args(head)
+    let mut cmd = crate::index_view::git_in(Path::new("."));
+    cmd.args(head)
         .args(["--no-ext-diff", "--no-textconv", "--text", "--no-relative"])
         .args(flags)
         .args(revs);
@@ -331,10 +324,11 @@ fn run_git_diff(cmd: &mut Command) -> Result<Vec<u8>> {
 ///
 /// A `+++ /dev/null` line means the file was deleted — we drop it.
 ///
-/// Hunk headers are `@@ -X,Y +A,B @@` where `A` is the 1-based start
-/// line on the new side and `B` is the count (default 1 when omitted).
+/// A hunk header reads `@@ -X,Y +A,B @@`.
+/// `A` is its first new line, counted from 1.
+/// `B` is its line count, 1 when omitted.
 /// Only the lines git prints with `+` count as changed.
-/// A line git prints with `-` marks the gap it leaves.
+/// A line printed with `-` marks where it was removed.
 ///
 /// Every `+++` file gets an entry, even one that adds nothing.
 /// `refuse_unread` tells a file git showed from one it hid.
@@ -544,9 +538,17 @@ fn hunk_range(range: &str) -> Option<(usize, usize)> {
 /// Pattern of a line opening or closing a YAML document.
 const MARKER_PATTERN: &str = r"^(---|\.\.\.)([[:space:]]|$)";
 
+/// The most paths one `git grep` names.
+/// It keeps the command line under every system's limit.
+const GREP_PATHS: usize = 100;
+
 /// Document-opening lines per YAML file, on the side `mode` judges.
 /// A document runs to the next marker.
-fn document_markers(mode: &ScanMode) -> Result<FxHashMap<PathBuf, BTreeSet<usize>>> {
+/// Only the YAML files the change touches are read.
+fn document_markers(
+    mode: &ScanMode,
+    changed: &ChangedLines,
+) -> Result<FxHashMap<PathBuf, BTreeSet<usize>>> {
     let (scope, rev): (&[&str], Option<&str>) = match mode {
         ScanMode::All(_) => return Ok(FxHashMap::default()),
         ScanMode::WorkingTree => (&[], None),
@@ -555,29 +557,49 @@ fn document_markers(mode: &ScanMode) -> Result<FxHashMap<PathBuf, BTreeSet<usize
         ScanMode::Commit(sha) => (&[], Some(sha.as_str())),
         ScanMode::Range(_, to) => (&[], Some(to.as_str())),
     };
-    let mut cmd = Command::new("git");
-    // Config could add a column field to each record.
-    cmd.args([
-        "--no-replace-objects",
-        "-c",
-        "grep.column=false",
-        "grep",
-        "--no-color",
-        "--no-textconv",
-        "--full-name",
-    ])
-    .args(["-I", "-z", "-n", "-o", "-E", "-e", MARKER_PATTERN])
-    .args(scope)
-    .args(rev)
-    .args(["--", ":(top,icase)*.yaml", ":(top,icase)*.yml"]);
-    let out = crate::files::run_git(&mut cmd, "git grep for --diff-only")?;
-    // Git exits 1 when no line matches.
-    let is_unmatched = out.status.code() == Some(1) && out.stdout.is_empty();
-    if !out.status.success() && !is_unmatched {
-        return Err(crate::files::git_failure("git grep for --diff-only", &out).into());
-    }
+    let mut specs: Vec<String> = changed
+        .added
+        .keys()
+        .filter(|path| Language::from_path(path) == Some(Language::Yaml))
+        .filter_map(|path| path.to_str())
+        .map(|path| format!(":(top,literal){path}"))
+        .collect();
+    specs.sort_unstable();
     let prefix = rev.map(|rev| format!("{rev}:")).unwrap_or_default();
-    Ok(parse_markers(&out.stdout, &prefix))
+    let mut markers = FxHashMap::default();
+    for batch in specs.chunks(GREP_PATHS) {
+        let mut cmd = crate::index_view::git_in(Path::new("."));
+        // Config could add a column field to each record.
+        cmd.args([
+            "-c",
+            "grep.column=false",
+            "grep",
+            "--no-color",
+            "--no-textconv",
+        ])
+        .args([
+            "--full-name",
+            "-I",
+            "-z",
+            "-n",
+            "-o",
+            "-E",
+            "-e",
+            MARKER_PATTERN,
+        ])
+        .args(scope)
+        .args(rev)
+        .arg("--")
+        .args(batch);
+        let out = crate::files::run_git(&mut cmd, "git grep for --diff-only")?;
+        // Git exits 1 when no line matches.
+        let is_unmatched = out.status.code() == Some(1) && out.stdout.is_empty();
+        if !out.status.success() && !is_unmatched {
+            return Err(crate::files::git_failure("git grep for --diff-only", &out).into());
+        }
+        markers.extend(parse_markers(&out.stdout, &prefix));
+    }
+    Ok(markers)
 }
 
 /// Marker lines per file, read from `git grep` output.

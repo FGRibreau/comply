@@ -278,8 +278,21 @@ fn cuts_search(dir: &Path) -> bool {
 #[cfg(test)]
 pub(crate) fn git_init(dir: &Path) {
     std::fs::create_dir_all(dir).expect("a test directory");
-    let status = Command::new("git").args(["init", "-q"]).arg(dir).status();
+    let status = test_git().args(["init", "-q"]).arg(dir).status();
     assert!(status.is_ok_and(|status| status.success()), "git init");
+}
+
+/// Git for tests, without the `GIT_*` variables a hook sets.
+/// Under a hook, a test stays in its own repository.
+#[cfg(test)]
+pub(crate) fn test_git() -> Command {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
 }
 
 /// Whether git opens `dir` as a working tree root.
@@ -401,7 +414,7 @@ fn commit_of(rev: &str) -> Result<String> {
         );
         return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::index_view::git_in(Path::new("."));
     cmd.args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("{rev}^{{commit}}"));
     let output = run_git(&mut cmd, "git rev-parse --verify")?;
@@ -1652,10 +1665,9 @@ pub fn pruned_ancestor(root: &Path, file: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Build the directory walker comply uses to scan a project: standard ignore
-/// files plus the project's own `.complyignore`, with
-/// `EXCLUDED_DIRS` and non-config hidden paths pruned. Shared by every
-/// directory-scan entry point so they observe identical exclusion semantics.
+/// The directory walker every directory scan shares.
+/// It obeys the standard ignore files and `.complyignore`.
+/// It prunes `EXCLUDED_DIRS` and hidden paths other than configs.
 fn project_walker(path: &Path) -> ignore::Walk {
     // The root itself may be a hidden/absolute path; only entries *below* it are
     // checked against the hidden filter, so strip the root prefix first.
@@ -1800,22 +1812,18 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
 /// last-commit, and range modes.
 /// Paths come from the repository root, whatever the working directory.
 fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
-    let mut cmd = Command::new("git");
-    cmd.args(["--no-replace-objects", "diff"]).args(args).args([
-        "-z",
-        "--name-only",
-        "--diff-filter=d",
-        "--no-relative",
-    ]);
+    let mut cmd = crate::index_view::git_in(Path::new("."));
+    cmd.arg("diff")
+        .args(args)
+        .args(["-z", "--name-only", "--diff-filter=d", "--no-relative"]);
     capture_git_output(cmd, "git diff")
 }
 
 /// `git show --name-only` for a single commit — handles initial and merge
 /// commits, which `git diff <sha>~1 <sha>` cannot.
 fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::index_view::git_in(Path::new("."));
     cmd.args([
-        "--no-replace-objects",
         "show",
         "-z",
         "--name-only",
@@ -1969,13 +1977,8 @@ mod tests {
     use super::*;
 
     /// Runs git in `dir`, which must succeed.
-    fn git_in(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .status()
-            .unwrap();
+    fn git_at(dir: &Path, args: &[&str]) {
+        let status = test_git().arg("-C").arg(dir).args(args).status().unwrap();
         assert!(status.success(), "git {args:?}");
     }
 
@@ -1986,34 +1989,34 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let main = dir.path().canonicalize().unwrap().join("main");
         std::fs::create_dir_all(&main).unwrap();
-        git_in(&main, &["init", "-q"]);
+        git_at(&main, &["init", "-q"]);
         let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
         let commit = [
             identity.as_slice(),
             &["commit", "-q", "--allow-empty", "-m", "a"],
         ]
         .concat();
-        git_in(&main, &commit);
-        git_in(&main, &["worktree", "add", "-q", "--detach", "wt"]);
+        git_at(&main, &commit);
+        git_at(&main, &["worktree", "add", "-q", "--detach", "wt"]);
         std::fs::create_dir_all(main.join("wt/member")).unwrap();
         let member = main.join("wt/member");
         let last = ancestors_in_scan(&member).last();
         assert_eq!(last, Some(main.join("wt").as_path()));
     }
 
-    // F7: a `.git` that git cannot open cuts no search.
+    // A `.git` that git cannot open cuts no search.
     #[test]
     fn an_empty_git_file_is_no_repository_root() {
         let dir = tempfile::tempdir().expect("tempdir");
         let top = dir.path().canonicalize().unwrap();
-        git_in(&top, &["init", "-q"]);
+        git_at(&top, &["init", "-q"]);
         std::fs::create_dir_all(top.join("sub/inner")).unwrap();
         std::fs::write(top.join("sub/.git"), "").unwrap();
         let inner = top.join("sub/inner");
         assert_eq!(ancestors_in_repo(&inner).last(), Some(top.as_path()));
     }
 
-    // F4: an ESLint ignore keeps every other language.
+    // An ESLint ignore keeps every other language.
     #[test]
     fn eslint_ignores_drop_the_typescript_family_only() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2034,15 +2037,7 @@ mod tests {
     fn a_walk_refuses_only_the_divergence_it_is_given() {
         let repo_dir = tempfile::tempdir().expect("tempdir");
         let top = repo_dir.path().canonicalize().unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&top)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
+        let git = |args: &[&str]| git_at(&top, args);
         git(&["init", "-q"]);
         std::fs::write(top.join("a.ts"), "export const A = 1;\n").unwrap();
         git(&["add", "a.ts"]);
@@ -2308,13 +2303,7 @@ mod tests {
     fn subdirectory_scan_honors_complyignore_above_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let top = tmp.path().canonicalize().unwrap();
-        let init = Command::new("git")
-            .arg("init")
-            .arg("-q")
-            .arg(&top)
-            .status()
-            .unwrap();
-        assert!(init.success());
+        git_init(&top);
         std::fs::create_dir_all(top.join("app/vendored")).unwrap();
         std::fs::write(top.join("app/kept.ts"), "x").unwrap();
         std::fs::write(top.join("app/vendored/skipped.ts"), "x").unwrap();

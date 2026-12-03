@@ -2,11 +2,12 @@
 //! Each case once let a faulty index pass.
 
 mod common;
+#[path = "common/hermetic_git.rs"]
+mod hermetic_git;
 
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
 
 /// A ConfigMap with no namespace and no standard labels.
@@ -81,7 +82,7 @@ fn hpa(kind: &str, min: &str) -> String {
 
 /// Runs git in `dir`; a failure fails the test.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = hermetic_git::command()
         .args(args)
         .current_dir(dir)
         .output()
@@ -203,7 +204,11 @@ fn gate_with(root: &Path, extra: &[&str], env: &[(&str, &str)]) -> Verdict {
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command.output().unwrap();
+    verdict_of(&command.output().unwrap())
+}
+
+/// The verdict of a finished comply run.
+fn verdict_of(output: &std::process::Output) -> Verdict {
     let out = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -215,10 +220,10 @@ fn gate_with(root: &Path, extra: &[&str], env: &[(&str, &str)]) -> Verdict {
     }
 }
 
-// F1: a config off the index never applies.
+// A config off the index never applies.
 
 #[test]
-fn a1_an_ignored_root_config_is_refused() {
+fn an_ignored_root_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -228,7 +233,7 @@ fn a1_an_ignored_root_config_is_refused() {
 }
 
 #[test]
-fn a2_an_ignored_complyignore_is_refused() {
+fn an_ignored_complyignore_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -238,7 +243,7 @@ fn a2_an_ignored_complyignore_is_refused() {
 }
 
 #[test]
-fn a4_a_self_ignoring_gitignore_hides_no_config() {
+fn a_self_ignoring_gitignore_hides_no_config() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -250,7 +255,7 @@ fn a4_a_self_ignoring_gitignore_hides_no_config() {
 }
 
 #[test]
-fn a5_an_ignored_subdirectory_config_is_refused() {
+fn an_ignored_subdirectory_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("sub/cm.yaml", BAD_CM)]);
@@ -260,7 +265,7 @@ fn a5_an_ignored_subdirectory_config_is_refused() {
 }
 
 #[test]
-fn a6_a_committed_subdirectory_config_applies() {
+fn a_committed_subdirectory_config_applies() {
     let dir = repo();
     let root = dir.path();
     commit(root, &[("sub/comply.toml", DISABLE_TOML)]);
@@ -269,7 +274,7 @@ fn a6_a_committed_subdirectory_config_applies() {
 }
 
 #[test]
-fn a7_an_ignored_subdirectory_complyignore_is_refused() {
+fn an_ignored_subdirectory_complyignore_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("sub/cm.yaml", BAD_CM)]);
@@ -279,7 +284,7 @@ fn a7_an_ignored_subdirectory_complyignore_is_refused() {
 }
 
 #[test]
-fn a8_a_config_hidden_by_a_global_excludes_file_is_refused() {
+fn a_config_hidden_by_a_global_excludes_file_is_refused() {
     let dir = repo();
     let root = dir.path();
     let outside = TempDir::new().unwrap();
@@ -294,10 +299,10 @@ fn a8_a_config_hidden_by_a_global_excludes_file_is_refused() {
     gate(root).assert_excluded("comply.toml");
 }
 
-// F5: the committed config decides; a config change goes alone.
+// The committed config decides; a config change goes alone.
 
 #[test]
-fn c12_a_config_staged_with_judged_files_is_refused() {
+fn a_config_staged_with_judged_files_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("comply.toml", DISABLE_TOML), ("cm.yaml", BAD_CM)]);
@@ -305,7 +310,7 @@ fn c12_a_config_staged_with_judged_files_is_refused() {
 }
 
 #[test]
-fn c13_a_complyignore_staged_with_judged_files_is_refused() {
+fn a_complyignore_staged_with_judged_files_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[(".complyignore", "*.yaml\n"), ("cm.yaml", BAD_CM)]);
@@ -313,7 +318,7 @@ fn c13_a_complyignore_staged_with_judged_files_is_refused() {
 }
 
 #[test]
-fn c14_a_loosened_config_staged_with_judged_files_is_refused() {
+fn a_loosened_config_staged_with_judged_files_is_refused() {
     let dir = repo();
     let root = dir.path();
     commit(root, &[("comply.toml", STRICT_HPA_TOML)]);
@@ -681,6 +686,19 @@ fn a_generated_base_that_loosens_nothing_passes() {
     gate(root).assert_passes();
 }
 
+// Nuxt 4.7.1 writes a root that only references generated configs.
+#[test]
+fn a_root_referencing_generated_configs_passes() {
+    let dir = nuxt_repo("{}\n");
+    let root = dir.path();
+    let refs = "{\"files\": [], \"references\": [{\"path\": \"./.nuxt/tsconfig.app.json\"}]}\n";
+    commit(root, &[("tsconfig.json", refs)]);
+    let app = "{\"compilerOptions\": {\"strict\": true}, \"include\": [\"../app/**/*\"]}\n";
+    write(root, ".nuxt/tsconfig.app.json", app);
+    stage(root, &[("app/two.ts", TWO_TS)]);
+    gate(root).assert_passes();
+}
+
 /// The repository's link to the workspace package `@org/tsconfig`.
 #[cfg(unix)]
 fn link_workspace_package(root: &Path) {
@@ -816,10 +834,10 @@ fn clippy_lints_allowed_in_cargo_toml_with_code_are_refused() {
     gate(root).assert_refused(CONFIG_ALONE);
 }
 
-// F2 and F3: git hides how the disk differs.
+// git hides how the disk differs.
 
 #[test]
-fn i1_an_assume_unchanged_judged_file_is_refused() {
+fn an_assume_unchanged_judged_file_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -829,7 +847,7 @@ fn i1_an_assume_unchanged_judged_file_is_refused() {
 }
 
 #[test]
-fn i2_a_skip_worktree_judged_file_is_refused() {
+fn a_skip_worktree_judged_file_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -839,7 +857,7 @@ fn i2_a_skip_worktree_judged_file_is_refused() {
 }
 
 #[test]
-fn i4_a_judged_file_under_a_clean_filter_is_refused() {
+fn a_judged_file_under_a_clean_filter_is_refused() {
     let dir = repo();
     let root = dir.path();
     write(root, ".git/info/attributes", "*.yaml filter=strip\n");
@@ -851,7 +869,7 @@ fn i4_a_judged_file_under_a_clean_filter_is_refused() {
 }
 
 #[test]
-fn i9_an_assume_unchanged_config_is_refused() {
+fn an_assume_unchanged_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     let three = "[rules.k8s-hpa-min-three-replicas]\nmin_replicas = 3\n";
@@ -889,6 +907,55 @@ fn an_edit_behind_a_faked_stat_is_refused() {
     let verdict = gate(root);
     assert!(matches!(verdict.code, Some(1 | 2)), "{}", verdict.out);
     assert!(!verdict.out.contains("all clear"), "{}", verdict.out);
+}
+
+// A working tree run sees that edit too.
+#[test]
+fn a_working_tree_edit_behind_a_faked_stat_is_judged() {
+    let dir = ts_repo();
+    let root = dir.path();
+    git(root, &["config", "core.checkStat", "minimal"]);
+    git(root, &["config", "core.trustctime", "false"]);
+    let path = root.join("b.ts");
+    fs::write(&path, NESTED_TERNARY.replace("b ? 1 : 2", "b + 1 + 2")).unwrap();
+    backdate(&path);
+    git(root, &["add", "b.ts"]);
+    git(root, &["commit", "-qm", "b"]);
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    // A new inode, under the old size and second.
+    let fresh = root.join("b.ts.new");
+    fs::write(&fresh, NESTED_TERNARY).unwrap();
+    let file = fs::File::options().write(true).open(&fresh).unwrap();
+    file.set_modified(mtime).unwrap();
+    fs::rename(&fresh, &path).unwrap();
+    let output = common::comply()
+        .current_dir(root)
+        .args(["--working-tree", "--diff-only"])
+        .output()
+        .unwrap();
+    verdict_of(&output).assert_finding("no-nested-ternary");
+}
+
+// A replaced tag object cannot redirect `--commit`.
+#[test]
+fn a_replaced_tag_judges_the_commit_it_names() {
+    let dir = ts_repo();
+    let root = dir.path();
+    commit(root, &[("b.ts", NESTED_TERNARY)]);
+    git(root, &["tag", "-a", "v1", "-m", "v1"]);
+    commit(root, &[("README.txt", "two\n")]);
+    git(root, &["tag", "-a", "v2", "-m", "v2"]);
+    let (v1, v2) = (
+        git(root, &["rev-parse", "v1"]),
+        git(root, &["rev-parse", "v2"]),
+    );
+    git(root, &["replace", &v1, &v2]);
+    let output = common::comply()
+        .current_dir(root)
+        .args(["--commit", "v1"])
+        .output()
+        .unwrap();
+    verdict_of(&output).assert_finding("no-nested-ternary");
 }
 
 // A filter dropped after `git add` leaves only the bytes.
@@ -942,7 +1009,7 @@ fn hook_commit_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Verdict
     write(root, ".git/hooks/pre-commit", &script);
     let hook = root.join(".git/hooks/pre-commit");
     fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new("git")
+    let output = hermetic_git::command()
         .current_dir(root)
         .env("HOME", env!("CARGO_TARGET_TMPDIR"))
         .env(
@@ -956,16 +1023,13 @@ fn hook_commit_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Verdict
         .args(args)
         .output()
         .unwrap();
-    let out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let code = out
+    let verdict = verdict_of(&output);
+    let code = verdict
+        .out
         .lines()
         .find_map(|line| line.strip_prefix(HOOK_EXIT))
         .and_then(|code| code.parse().ok());
-    Verdict { code, out }
+    Verdict { code, ..verdict }
 }
 
 // `git commit --only` judges HEAD plus the named paths.
@@ -1048,7 +1112,7 @@ fn a_hooked_commit_of_another_index_judges_that_index() {
     write(root, "cm.yaml", BAD_CM);
     fs::copy(root.join(".git/index"), root.join(".git/other")).unwrap();
     let env = [("GIT_INDEX_FILE", ".git/other")];
-    let added = Command::new("git")
+    let added = hermetic_git::command()
         .current_dir(root)
         .envs(env)
         .args(["add", "cm.yaml"])
@@ -1069,10 +1133,10 @@ fn a_run_from_a_subdirectory_judges_the_whole_commit() {
     gate(&root.join("sub")).assert_finding(NAMESPACE);
 }
 
-// F8: the blob of a link is its text.
+// The blob of a link is its text.
 #[cfg(unix)]
 #[test]
-fn l1_a_config_linked_to_an_ignored_file_is_refused() {
+fn a_config_linked_to_an_ignored_file_is_refused() {
     let dir = repo();
     let root = dir.path();
     write(root, ".gitignore", ".local/\n");
@@ -1155,10 +1219,10 @@ fn a_staged_link_to_an_unchanged_module_is_judged() {
     gate(root).assert_finding("no-nested-ternary");
 }
 
-// F4: an ESLint config never drops a manifest.
+// An ESLint config never drops a manifest.
 
 #[test]
-fn x1_an_ignored_eslintrc_is_refused() {
+fn an_ignored_eslintrc_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -1172,7 +1236,7 @@ fn x1_an_ignored_eslintrc_is_refused() {
 }
 
 #[test]
-fn x2_an_ignored_flat_eslint_config_is_refused() {
+fn an_ignored_flat_eslint_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -1194,9 +1258,9 @@ fn a_committed_eslint_ignore_pattern_drops_no_manifest() {
     gate(root).assert_finding(NAMESPACE);
 }
 
-// F7: an empty `.git` cuts no config search.
+// An empty `.git` cuts no config search.
 #[test]
-fn s1b_an_empty_git_file_keeps_the_root_config() {
+fn an_empty_git_file_keeps_the_root_config() {
     let dir = repo();
     let root = dir.path();
     commit(
@@ -1262,18 +1326,18 @@ fn a_judged_file_under_a_nested_repository_is_refused() {
     gate(root).assert_refused("no submodule");
 }
 
-// F15: an upper-case extension is still a manifest.
+// An upper-case extension is still a manifest.
 #[test]
-fn p4_an_upper_case_extension_is_judged() {
+fn an_upper_case_extension_is_judged() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.YAML", BAD_CM)]);
     gate(root).assert_finding(NAMESPACE);
 }
 
-// F12: removing the namespace line is a finding.
+// Removing the namespace line is a finding.
 #[test]
-fn d1_removing_the_namespace_line_is_reported() {
+fn removing_the_namespace_line_is_reported() {
     let dir = repo();
     let root = dir.path();
     commit(root, &[("cm.yaml", GOOD_CM)]);
@@ -1288,7 +1352,7 @@ fn d1_removing_the_namespace_line_is_reported() {
 // The disk splits it into a document of its own.
 // That divergence is refused; set aside, the index decides.
 #[test]
-fn d2_the_document_markers_come_from_the_index() {
+fn the_document_markers_come_from_the_index() {
     let dir = repo();
     let root = dir.path();
     let labelled = GOOD_CM.replace("  namespace: prod\n", "");
@@ -1304,7 +1368,7 @@ fn d2_the_document_markers_come_from_the_index() {
 // A stale stat and held lock make diff read it.
 // The diff must still place the added line.
 #[test]
-fn d3_a_replaced_blob_moves_no_added_line() {
+fn a_replaced_blob_moves_no_added_line() {
     let dir = repo();
     let root = dir.path();
     let kept = "SELECT a FROM t;\n";
@@ -1327,7 +1391,7 @@ fn d3_a_replaced_blob_moves_no_added_line() {
 // HEAD splits the added line into its own document.
 // A range judges its last revision, which the disk holds.
 #[test]
-fn d4_range_markers_come_from_the_judged_revision() {
+fn range_markers_come_from_the_judged_revision() {
     let dir = repo();
     let root = dir.path();
     let labelled = GOOD_CM.replace("  namespace: prod\n", "");
@@ -1343,21 +1407,13 @@ fn d4_range_markers_come_from_the_judged_revision() {
         .args(["--range", &from, &to, "--diff-only"])
         .output()
         .unwrap();
-    let verdict = Verdict {
-        code: output.status.code(),
-        out: format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    };
-    verdict.assert_finding(NAMESPACE);
+    verdict_of(&output).assert_finding(NAMESPACE);
 }
 
-// F10 and F11: other spellings of one manifest.
+// Other spellings of one manifest.
 
 #[test]
-fn k3_a_flow_mapping_manifest_is_judged() {
+fn a_flow_mapping_manifest_is_judged() {
     let dir = repo();
     let root = dir.path();
     let flow = "{apiVersion: v1, kind: ConfigMap, metadata: {name: c}, data: {a: b}}\n";
@@ -1366,7 +1422,7 @@ fn k3_a_flow_mapping_manifest_is_judged() {
 }
 
 #[test]
-fn k6_a_json_manifest_is_judged() {
+fn a_json_manifest_is_judged() {
     let dir = repo();
     let root = dir.path();
     let json = "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"c\"},\
@@ -1376,7 +1432,7 @@ fn k6_a_json_manifest_is_judged() {
 }
 
 #[test]
-fn k9_a_list_of_flow_items_is_judged() {
+fn a_list_of_flow_items_is_judged() {
     let dir = repo();
     let root = dir.path();
     let flow_items = "apiVersion: v1\nkind: List\nitems: [{apiVersion: v1, kind: ConfigMap, \
@@ -1386,7 +1442,7 @@ fn k9_a_list_of_flow_items_is_judged() {
 }
 
 #[test]
-fn y3_a_manifest_split_by_line_separators_is_judged() {
+fn a_manifest_split_by_line_separators_is_judged() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", &BAD_CM.replace('\n', "\u{2028}"))]);
@@ -1394,14 +1450,14 @@ fn y3_a_manifest_split_by_line_separators_is_judged() {
 }
 
 #[test]
-fn y4_a_manifest_split_by_next_line_marks_is_judged() {
+fn a_manifest_split_by_next_line_marks_is_judged() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", &BAD_CM.replace('\n', "\u{85}"))]);
     gate(root).assert_finding("cm.yaml");
 }
 
-// F9: a kind or a value spelled another way.
+// A kind or a value spelled another way.
 
 /// Stages a low autoscaler of the committed Deployment.
 fn low_hpa(kind: &str, min: &str) -> Verdict {
@@ -1413,34 +1469,34 @@ fn low_hpa(kind: &str, min: &str) -> Verdict {
 }
 
 #[test]
-fn k15_a_tagged_kind_is_judged() {
+fn a_tagged_kind_is_judged() {
     low_hpa("kind: !!str HorizontalPodAutoscaler", "  minReplicas: 1").assert_finding(HPA_MIN);
 }
 
 #[test]
-fn k16_an_anchored_kind_is_judged() {
+fn an_anchored_kind_is_judged() {
     low_hpa("kind: &k HorizontalPodAutoscaler", "  minReplicas: 1").assert_finding(HPA_MIN);
 }
 
 #[test]
-fn k17_an_escaped_kind_is_judged() {
+fn an_escaped_kind_is_judged() {
     let kind = "kind: \"Horizontal\\u0050odAutoscaler\"";
     low_hpa(kind, "  minReplicas: 1").assert_finding(HPA_MIN);
 }
 
 #[test]
-fn k18_a_hexadecimal_minimum_is_judged() {
+fn a_hexadecimal_minimum_is_judged() {
     let kind = "kind: HorizontalPodAutoscaler";
     low_hpa(kind, "  minReplicas: 0x1").assert_finding(HPA_MIN);
 }
 
 #[test]
-fn k19_a_tagged_minimum_is_judged() {
+fn a_tagged_minimum_is_judged() {
     let kind = "kind: HorizontalPodAutoscaler";
     low_hpa(kind, "  minReplicas: !!int 1").assert_finding(HPA_MIN);
 }
 
-// F14: a staged run never rewrites the disk.
+// A staged run never rewrites the disk.
 #[test]
 fn a_staged_fix_is_refused() {
     let dir = repo();
@@ -1449,7 +1505,7 @@ fn a_staged_fix_is_refused() {
     gate_with(root, &["--fix"], &[]).assert_refused("--fix");
 }
 
-// F6: cargo runs no wrapper and no other rustc.
+// cargo runs no wrapper and no other rustc.
 
 /// A wrapper that leaves `marker`, then runs the real command.
 #[cfg(unix)]

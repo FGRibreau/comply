@@ -195,14 +195,31 @@ comply --range <from> <to>    # files changed between two commits
 comply --working-tree --diff-only   # restrict findings to changed lines only
 ```
 
-`--staged`, `--last-commit`, `--commit` and `--range` judge a revision: the index, or a commit. comply reads the working tree, so it refuses the run, naming each file, when a file it reads differs from that revision:
-- a judged file;
+`--staged`, `--last-commit`, `--commit` and `--range` judge a revision: the index, or a commit. With `--staged`, comply's own rules read the index: the staged bytes of the judged files and of the configs they read. The linters comply runs (clippy, cargo-shear, oxlint, the TypeScript checker) read the working tree, and so does comply in the other modes. So comply refuses the run, naming each file, when a file it reads differs from that revision:
+- a judged file, so that what you see is what comply judges;
 - a config or exclusion file (`comply.toml`, `.complyignore`, `.gitignore`, `Cargo.toml`, `package.json`, `tsconfig.json`…) in a judged file's directory or above it, up to the repository root;
-- a config file, or a source file, in a directory the cross-file rules walk;
+- a config file, or a source file, in a directory the cross-file rules walk (with `--staged`, only the Rust and TypeScript files a linter reads);
 - a locale `.json` file beside a judged one;
-- a file cargo compiles, or a Rust file cargo-shear reads.
+- a file cargo compiles, or a Rust file cargo-shear reads;
+- a file a linter's config reaches: the base a `tsconfig.json` extends or references, a module an ESLint config imports, the target of a link.
+
+git can hide how a file differs: assume-unchanged, skip-worktree, or a clean or smudge filter. comply refuses such a file when it or a linter reads it, and says how to clear the mark. A Rust or TypeScript file a linter reads must be on the disk, so a sparse checkout that leaves it out of the cone gets this refusal.
 
 A file comply never reads, such as one in a hidden directory or in another package, does not count. The message says how to set the rest aside.
+
+A file a linter reads but git does not track (a `clippy.toml`, a `.cargo/config.toml`, a `tsconfig.json`) is refused too: commit it alone, or delete it. Only tracked `.gitignore` files decide what is ignored, not `.git/info/exclude`, `core.excludesFile` or an untracked `.gitignore`: no commit holds those.
+
+A framework may write a tsconfig a linter reads, such as Nuxt's `.nuxt/tsconfig.json`. List its directory under `generated` in comply.toml, and comply accepts that untracked tsconfig as long as it loosens nothing the tracked chain sets (`strict`, a `noImplicit*` option…) and drops no judged file. To pin strictness, set it in the tracked tsconfig: options in a generated directory are rewritten by the framework, so comply cannot treat them as a policy.
+
+```toml
+generated = [".nuxt"]
+```
+
+`--staged` refuses two more cases:
+- `--fix`: fixers edit the working tree, not the index. Run `comply --fix`, stage what it changed, then run `comply --staged`.
+- a commit that changes the lint policy (`comply.toml`, `.complyignore`, a linter config…) along with files that policy governs: a policy change must not judge its own files. Commit the config change alone, then the rest.
+
+ESLint's ignores (`ignores`, `ignorePatterns`, `.eslintignore`) skip TypeScript and JavaScript files only: their globs often name files ESLint never lints. A file extension counts whatever its case: `a.TS` is TypeScript.
 
 A git run applies one `comply.toml`: the nearest one above its first file. In any of these git modes, `--working-tree` included, a judged file under another `comply.toml` is refused: the message names that `comply.toml`, its files, and the directory to run comply from.
 

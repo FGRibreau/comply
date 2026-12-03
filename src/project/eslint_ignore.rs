@@ -43,9 +43,9 @@ const LEGACY_CONFIGS: &[&str] = &[
     ".eslintrc.yml",
 ];
 
-/// ESLint's file-based path-exclusion files, gitignore syntax. A project often
-/// symlinks `.eslintignore` to `.prettierignore`; the reader follows the link,
-/// inside the index for a staged run.
+/// ESLint's path-exclusion files, in gitignore syntax.
+/// A project often links `.eslintignore` to `.prettierignore`.
+/// The reader follows the link, in the index when staged.
 const IGNORE_FILES: &[&str] = &[".eslintignore", ".eslint-ignore"];
 
 /// Build a matcher from ESLint's config-based ignore mechanisms, anchored at
