@@ -229,7 +229,7 @@ fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
     };
     crate::files::ancestors_in_scan(manifest_dir)
         .skip(1)
-        .any(|dir| dir.join("Cargo.toml").is_file())
+        .any(|dir| crate::index_view::is_file(&dir.join("Cargo.toml")))
 }
 
 #[cfg(test)]

@@ -162,7 +162,7 @@ pub fn detect_frameworks(
                     .detection
                     .files
                     .iter()
-                    .any(|file| root.join(file).metadata().is_ok());
+                    .any(|file| crate::index_view::exists(&root.join(file)));
             }
             false
         })

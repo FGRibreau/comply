@@ -5,7 +5,6 @@
 //! `block-on-in-async`, `sync-io-in-async`). Rule of three: extract.
 
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use rustc_hash::FxHashMap;
@@ -1372,7 +1371,7 @@ pub fn import_source_references_db_crate(
     else {
         return false;
     };
-    let Ok(source) = std::fs::read_to_string(declaring) else {
+    let Ok(source) = crate::index_view::read_to_string(declaring) else {
         return false;
     };
     // A file naming no database crate at all cannot reach one; skip the parse.
@@ -3702,7 +3701,7 @@ fn file_is_non_library_target(path: &Path) -> bool {
         return true;
     }
     path.file_name().and_then(|n| n.to_str()) == Some("main.rs")
-        && path.with_file_name("lib.rs").is_file()
+        && crate::index_view::is_file(&path.with_file_name("lib.rs"))
 }
 
 /// True when a consumer outside this crate can name its `pub` items at all.
@@ -3931,7 +3930,7 @@ fn module_chain_confines(path: &Path, names: &[String], depth: usize) -> bool {
         if candidate == path {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&candidate) else {
+        let Ok(content) = crate::index_view::read_to_string(&candidate) else {
             continue;
         };
         match declaring_mod_exposure(&content, &candidate, &stem, path, names) {
@@ -11325,15 +11324,9 @@ pub fn has_workspace_above(manifest: &Path) -> bool {
         return false;
     };
     crate::files::ancestors_in_scan(dir).skip(1).any(|dir| {
-        let Ok(file) = std::fs::File::open(dir.join("Cargo.toml")) else {
-            return false;
-        };
-        let mut source = String::new();
-        let is_read = file
-            .take(ANCESTOR_MANIFEST_CAP)
-            .read_to_string(&mut source)
-            .is_ok();
-        is_read && is_workspace_manifest(&source)
+        let manifest = dir.join("Cargo.toml");
+        crate::index_view::read_head(&manifest, ANCESTOR_MANIFEST_CAP)
+            .is_ok_and(|source| is_workspace_manifest(&source))
     })
 }
 

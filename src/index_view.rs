@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use ignore::gitignore::GitignoreBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{OnceLock, RwLock};
@@ -623,31 +624,35 @@ pub(crate) fn install(snapshot: Snapshot) -> Result<()> {
 /// A staged run reads the index; others read the disk.
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     match STAGED.get() {
-        Some(snapshot) => snapshot.read(path),
+        Some(snapshot) => snapshot.read_loaded(path),
         None => std::fs::read(path),
     }
 }
 
 /// The text comply judges at `path`.
+/// A found file that fails to read is noted.
 pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
-    let bytes = read(path)?;
-    String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    let text = text_at(path);
+    if let Err(error) = &text {
+        note_unreadable(path, error);
+    }
+    text
 }
 
 /// Appends the text comply judges at `path` to `buf`.
 pub(crate) fn read_into(path: &Path, buf: &mut String) -> std::io::Result<()> {
-    let bytes = read(path)?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    buf.push_str(text);
+    if STAGED.get().is_none() {
+        let mut file = std::fs::File::open(path)?;
+        return file.read_to_string(buf).map(drop);
+    }
+    buf.push_str(&text_at(path)?);
     Ok(())
 }
 
 /// Whether comply finds a file at `path`.
 pub(crate) fn is_file(path: &Path) -> bool {
     match STAGED.get() {
-        Some(snapshot) => snapshot.holds(path),
+        Some(snapshot) => snapshot.sees_file(path),
         None => path.is_file(),
     }
 }
@@ -682,6 +687,172 @@ pub(crate) fn load(paths: &[PathBuf]) -> Result<()> {
         Some(snapshot) => snapshot.load_blobs(paths),
         None => Ok(()),
     }
+}
+
+/// The most unreadable files one staged run records.
+const UNREADABLE_FILES: usize = 64;
+
+/// Files a staged run found but could not read.
+static UNREADABLE: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The directories of the staged index, from the root.
+static INDEXED_DIRS: OnceLock<FxHashSet<PathBuf>> = OnceLock::new();
+
+impl Snapshot {
+    /// The blob at `path`, loaded on its first read.
+    /// An installed package is read from disk.
+    fn read_loaded(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if is_installed(path) {
+            return std::fs::read(path);
+        }
+        let wanted = [path.to_path_buf()];
+        self.load_blobs(&wanted).map_err(std::io::Error::other)?;
+        self.read(path)
+    }
+
+    /// Whether this run finds a file at `path`.
+    /// An installed package lives on disk only.
+    fn sees_file(&self, path: &Path) -> bool {
+        if is_installed(path) {
+            return path.is_file();
+        }
+        self.holds(path)
+    }
+
+    /// Whether the index holds a directory at `path`.
+    /// A submodule reads like a directory, as on disk.
+    fn holds_dir(&self, path: &Path) -> bool {
+        let Some(inside) = self.relative(path) else {
+            return false;
+        };
+        let dirs = INDEXED_DIRS.get_or_init(|| {
+            let mut dirs = FxHashSet::default();
+            for (at, entry) in &self.entries {
+                let dir = if entry.is_gitlink() {
+                    Some(at.as_path())
+                } else {
+                    at.parent()
+                };
+                let above = dir.into_iter().flat_map(Path::ancestors);
+                dirs.extend(above.map(Path::to_path_buf));
+            }
+            dirs
+        });
+        dirs.contains(&inside)
+    }
+
+    /// The indexed paths right under `dir`, in `dir`'s form.
+    fn children(&self, dir: &Path) -> Option<Vec<PathBuf>> {
+        let inside = self.relative(&dir.join("."))?;
+        let mut found: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter_map(|at| at.strip_prefix(&inside).ok())
+            .filter_map(|below| below.components().next())
+            .map(|first| dir.join(first))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
+    }
+}
+
+/// The text at `path`, as comply reads it.
+fn text_at(path: &Path) -> std::io::Result<String> {
+    let bytes = read(path)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// The text at `path`, at most `cap` bytes from disk.
+/// The index bounds its blobs already.
+pub(crate) fn read_head(path: &Path, cap: u64) -> std::io::Result<String> {
+    if is_viewed(path) {
+        return read_to_string(path);
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(cap)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Whether `path` lies in an installed package.
+/// No index holds one, so the disk answers.
+fn is_installed(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == "node_modules")
+}
+
+/// Whether a staged run reads `path` from the index.
+/// Installed packages and outside paths stay on disk.
+pub(crate) fn is_viewed(path: &Path) -> bool {
+    let is_inside = STAGED
+        .get()
+        .is_some_and(|snapshot| snapshot.relative(path).is_some());
+    is_inside && !is_installed(path)
+}
+
+/// Whether comply finds a directory at `path`.
+pub(crate) fn is_dir(path: &Path) -> bool {
+    match STAGED.get() {
+        Some(snapshot) if !is_installed(path) => snapshot.holds_dir(path),
+        _ => path.is_dir(),
+    }
+}
+
+/// Whether comply finds a file or directory at `path`.
+pub(crate) fn exists(path: &Path) -> bool {
+    is_file(path) || is_dir(path)
+}
+
+/// The paths right under `dir`, as comply sees them.
+/// Outside the repository, a staged run lists the disk.
+pub(crate) fn read_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let staged = STAGED.get().filter(|_| !is_installed(dir));
+    if let Some(found) = staged.and_then(|snapshot| snapshot.children(dir)) {
+        return Ok(found);
+    }
+    let entries = std::fs::read_dir(dir)?;
+    Ok(entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect())
+}
+
+/// Notes `path`, found in the index but unreadable.
+fn note_unreadable(path: &Path, error: &std::io::Error) {
+    let is_indexed = STAGED.get().is_some_and(|snapshot| snapshot.holds(path));
+    if !is_indexed {
+        return;
+    }
+    let mut found = UNREADABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let is_new = found.iter().all(|(seen, _)| seen != path);
+    if is_new && found.len() < UNREADABLE_FILES {
+        found.push((path.to_path_buf(), error.to_string()));
+    }
+}
+
+/// Refuses a staged run that found unreadable files.
+/// A rule would have judged them absent.
+pub(crate) fn refuse_unreadable() -> Result<()> {
+    let found = UNREADABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_, why)) = found.first() else {
+        return Ok(());
+    };
+    let shown: Vec<&Path> = found.iter().map(|(path, _)| path.as_path()).collect();
+    let what = format!(
+        "comply found these file(s) in the index but could not read them:{}\n\
+         The first failed with: {}. Stage them as UTF-8 text, or remove them \
+         with `git rm --cached`",
+        crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES),
+        crate::output::one_line(why)
+    );
+    Err(ToolchainError::Unusable { what }.into())
 }
 
 #[cfg(test)]

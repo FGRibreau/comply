@@ -115,6 +115,18 @@ mod tests {
         const { assert!(RAYON_WORKER_STACK_SIZE_BYTES >= 32 * 1024 * 1024) };
     }
 
+    // A directory named `package.json` roots no package.
+    #[test]
+    fn package_root_skips_a_directory_named_package_json() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        crate::files::git_init(&repo);
+        std::fs::write(repo.join("package.json"), "{}\n").unwrap();
+        let src = repo.join("src");
+        std::fs::create_dir_all(src.join("package.json")).unwrap();
+        assert_eq!(package_root(&src), repo);
+    }
+
     fn write_ts(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
@@ -911,6 +923,8 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     }
     timings.post = t_post.elapsed();
 
+    // A rule that read nothing would print a false verdict.
+    crate::index_view::refuse_unreadable()?;
     let has_violations = !after_suppressions.is_empty();
 
     // Total is taken before the output step.

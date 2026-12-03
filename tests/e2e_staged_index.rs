@@ -876,6 +876,58 @@ fn a_toolchain_file_staged_with_code_is_refused() {
     gate(root).assert_refused(CONFIG_ALONE);
 }
 
+// A rule reads its other files from the index too.
+
+/// A module that reads one secret from the environment.
+const ENV_READ: &str = "export const token = process.env.SECRET_TOKEN;\n";
+
+/// The rule a read missing from `.env.example` breaks.
+const UNDECLARED_ENV: &str = "no-undeclared-env-var";
+
+/// Turns off the other rules `ENV_READ` breaks.
+const ENV_ONLY_TOML: &str = "\n[rules.no-process-global]\ndisabled = true\n\n\
+    [rules.node-no-process-env]\ndisabled = true\n";
+
+/// A TypeScript package with `env_example` committed at its root.
+fn env_repo(env_example: &[u8]) -> TempDir {
+    let dir = ts_repo();
+    let root = dir.path();
+    append(root, "comply.toml", ENV_ONLY_TOML);
+    fs::write(root.join(".env.example"), env_example).unwrap();
+    git(root, &["add", "--", "comply.toml", ".env.example"]);
+    git(root, &["commit", "-qm", "env"]);
+    dir
+}
+
+#[test]
+fn an_ignored_env_example_declares_no_variable() {
+    let dir = env_repo(b"PORT=\n");
+    let root = dir.path();
+    write(root, "src/.env.example", "SECRET_TOKEN=\n");
+    append(root, ".git/info/exclude", "/src/.env.example\n");
+    stage(root, &[("src/app.ts", ENV_READ)]);
+    gate(root).assert_finding(UNDECLARED_ENV);
+}
+
+#[test]
+fn a_directory_named_env_example_hides_no_finding() {
+    let dir = env_repo(b"PORT=\n");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/.env.example")).unwrap();
+    stage(root, &[("src/app.ts", ENV_READ)]);
+    let verdict = gate(root);
+    assert!(matches!(verdict.code, Some(1 | 2)), "{}", verdict.out);
+    assert!(!verdict.out.contains("all clear"), "{}", verdict.out);
+}
+
+#[test]
+fn an_indexed_env_example_that_is_not_text_is_refused() {
+    let dir = env_repo(b"PORT=\n\xff\xfeSECRET_TOKEN=\n");
+    let root = dir.path();
+    stage(root, &[("src/app.ts", ENV_READ)]);
+    gate(root).assert_refused(".env.example");
+}
+
 // No false refusal.
 
 #[test]

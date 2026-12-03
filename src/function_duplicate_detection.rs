@@ -436,7 +436,7 @@ fn extract_functions(
     file_idx: usize,
     min_body_tokens: usize,
 ) -> FileExtraction {
-    let Ok(source) = std::fs::read_to_string(&file.path) else {
+    let Ok(source) = crate::index_view::read_to_string(&file.path) else {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     };
     // Minified/bundled files (e.g. `*-min.js`, `*.min.js`, webpack bundles, or a

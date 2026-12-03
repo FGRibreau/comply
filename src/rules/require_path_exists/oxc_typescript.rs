@@ -1,6 +1,7 @@
 //! require-path-exists OxcCheck backend — flag imports pointing to non-existent files.
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::index_view::exists;
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
 use std::path::{Component, Path, PathBuf};
@@ -80,11 +81,11 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
 
     for ext in EXTENSIONS {
         if ext.is_empty() {
-            if resolved.exists() {
+            if exists(&resolved) {
                 return true;
             }
         } else if let Some(dir_ext) = ext.strip_prefix('/') {
-            if resolved.join(dir_ext).exists() {
+            if exists(&resolved.join(dir_ext)) {
                 return true;
             }
         } else if let Some(file_ext) = ext.strip_prefix('.') {
@@ -95,7 +96,7 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
             // to its source (`./foo.mjs` → `foo.mts`). Both are valid resolution
             // targets, so probe each.
             let appended = format!("{}.{}", resolved.display(), file_ext);
-            if Path::new(&appended).exists() || resolved.with_extension(file_ext).exists() {
+            if exists(Path::new(&appended)) || exists(&resolved.with_extension(file_ext)) {
                 return true;
             }
         }
@@ -103,7 +104,7 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
 
     let with_ts = format!("{}.ts", resolved.display());
     let with_tsx = format!("{}.tsx", resolved.display());
-    if Path::new(&with_ts).exists() || Path::new(&with_tsx).exists() {
+    if exists(Path::new(&with_ts)) || exists(Path::new(&with_tsx)) {
         return true;
     }
 
@@ -113,7 +114,7 @@ fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
     // specifier back to its declaration (`./hooks.js` → `./hooks.d.ts`).
     let base = resolved.display().to_string();
     DECL_EXTS.iter().any(|decl| {
-        Path::new(&format!("{base}.{decl}")).exists() || resolved.with_extension(decl).exists()
+        exists(Path::new(&format!("{base}.{decl}"))) || exists(&resolved.with_extension(decl))
     })
 }
 

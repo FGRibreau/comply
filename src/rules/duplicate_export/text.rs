@@ -360,7 +360,7 @@ fn display_path(path: &Path, root: Option<&Path>) -> String {
 fn collect_type_only_reexports(indexed: &FxHashSet<&Path>) -> FxHashSet<(PathBuf, String)> {
     let mut out = FxHashSet::default();
     for &file in indexed {
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = crate::index_view::read_to_string(file) else {
             continue;
         };
         for name in type_only_reexport_names(&source) {
@@ -436,7 +436,7 @@ fn type_only_reexport_names(source: &str) -> Vec<String> {
 fn collect_namespace_wrapped_barrels(indexed: &FxHashSet<&Path>) -> FxHashSet<PathBuf> {
     let mut wrapped = FxHashSet::default();
     for &file in indexed {
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = crate::index_view::read_to_string(file) else {
             continue;
         };
         for spec in namespace_reexport_specifiers(&source) {

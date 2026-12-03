@@ -586,6 +586,25 @@ mod tests {
         }))
     }
 
+    // A directory named `tsconfig.json` is no project config.
+    #[test]
+    fn find_tsconfig_skips_a_directory_named_tsconfig() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        crate::files::git_init(&repo);
+        std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo.join("src/tsconfig.json")).unwrap();
+        let path = repo.join("src/a.ts");
+        std::fs::write(&path, "export const A = 1;\n").unwrap();
+        let file = SourceFile {
+            path,
+            language: crate::files::Language::TypeScript,
+        };
+        let found = find_tsconfig(&[&file]).expect("the root tsconfig");
+        let root = std::fs::canonicalize(&repo).unwrap();
+        assert_eq!(found, root.join("tsconfig.json"));
+    }
+
     #[test]
     fn map_diagnostics_remaps_canonical_path_to_discovered() {
         let m = meta();

@@ -68,7 +68,7 @@ fn app_directory(package_dir: &Path) -> String {
     EXTENSIONS
         .iter()
         .map(|ext| package_dir.join(format!("react-router.config.{ext}")))
-        .find_map(|path| Some((std::fs::read_to_string(&path).ok()?, path)))
+        .find_map(|path| Some((crate::index_view::read_to_string(&path).ok()?, path)))
         .and_then(|(source, path)| {
             with_oxc_parse(&source, &path, |semantic| {
                 semantic.nodes().iter().find_map(|node| {
@@ -97,7 +97,7 @@ fn route_modules(app_dir: &Path, routes_file: &Path) -> FxHashSet<PathBuf> {
             continue;
         }
         // A file that cannot be read names no route module.
-        let config = std::fs::read_to_string(&file)
+        let config = crate::index_view::read_to_string(&file)
             .map(|source| RouteConfig::parse(&source, &file))
             .unwrap_or_default();
         modules.extend(
@@ -268,18 +268,17 @@ impl FlatRoutes {
         let Ok(ignored) = ignored.build() else {
             return Vec::new();
         };
-        let Ok(entries) = std::fs::read_dir(app_dir.join(&self.root_directory)) else {
+        let Ok(entries) = crate::index_view::read_dir(&app_dir.join(&self.root_directory)) else {
             return Vec::new();
         };
         entries
-            .flatten()
-            .map(|entry| entry.path())
+            .into_iter()
             .filter(|path| {
                 path.strip_prefix(app_dir)
                     .is_ok_and(|relative| !ignored.is_match(relative))
             })
             .filter_map(|path| {
-                if !path.is_dir() {
+                if !crate::index_view::is_dir(&path) {
                     return canonical(&path);
                 }
                 ["route", "index"].iter().find_map(|stem| {
@@ -317,12 +316,13 @@ fn resolve_import(dir: &Path, specifier: &str) -> Option<PathBuf> {
                 .iter()
                 .map(|ext| base.join(format!("index.{ext}"))),
         )
-        .find(|path| path.is_file())
+        .find(|path| crate::index_view::is_file(path))
         .and_then(|path| canonical(&path))
 }
 
 fn canonical(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path)
-        .ok()
-        .filter(|path| path.is_file())
+    if !crate::index_view::is_file(path) {
+        return None;
+    }
+    std::fs::canonicalize(path).ok()
 }

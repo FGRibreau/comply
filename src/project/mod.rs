@@ -2122,6 +2122,18 @@ impl Tsconfig {
 /// resolver's `read_path_aliases_rec`. Guards against pathological cycles.
 pub(crate) const TSCONFIG_MAX_DEPTH: u8 = 10;
 
+/// The npm package manifest.
+const PACKAGE_JSON: &str = "package.json";
+
+/// The pnpm workspace file.
+const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
+
+/// The Prisma schema file.
+const PRISMA_SCHEMA: &str = "schema.prisma";
+
+/// The library root Cargo finds by default.
+const LIB_ROOT: &str = "src/lib.rs";
+
 /// Read a tsconfig.json at `path`, follow its `extends` chain and project
 /// `references`, and return the merged result. Depth-tracked to bound recursion
 /// (shared across both `extends` and `references`) by [`TSCONFIG_MAX_DEPTH`].
@@ -2129,7 +2141,7 @@ fn load_tsconfig_file(path: &Path, depth: u8) -> Option<Tsconfig> {
     if depth >= TSCONFIG_MAX_DEPTH {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = crate::index_view::read_to_string(path).ok()?;
     let json: Value = parse_jsonc(&raw)?;
 
     let mut merged = parse_tsconfig_value(&json);
@@ -2223,7 +2235,7 @@ fn resolve_extends(referrer: &Path, extends: &str) -> Option<PathBuf> {
     if extends.starts_with('.') || Path::new(extends).is_absolute() {
         let dir = referrer.parent().unwrap_or_else(|| Path::new("."));
         let mut candidate = dir.join(extends);
-        if candidate.extension().is_none() && !candidate.is_file() {
+        if candidate.extension().is_none() && !crate::index_view::is_file(&candidate) {
             candidate.set_extension("json");
         }
         return Some(candidate);
@@ -2692,7 +2704,7 @@ impl CargoManifest {
     /// True when the crate builds no library target: no `[lib]` table and no
     /// `src/lib.rs` next to the manifest.
     pub fn is_binary_only(&self) -> bool {
-        !self.has_lib_table && !self.manifest_dir.join("src/lib.rs").is_file()
+        !self.has_lib_table && !crate::index_view::is_file(&self.manifest_dir.join(LIB_ROOT))
     }
 
     /// True when the crate builds at least one binary target: a `[[bin]]`
@@ -2710,20 +2722,20 @@ impl CargoManifest {
     ///
     /// [`is_binary_only`]: CargoManifest::is_binary_only
     pub fn declares_binary(&self) -> bool {
-        if self.has_bin_table || self.manifest_dir.join("src/main.rs").is_file() {
+        if self.has_bin_table || crate::index_view::is_file(&self.manifest_dir.join("src/main.rs"))
+        {
             return true;
         }
         // Only direct children of `src/bin/` are targets, in either of Cargo's
         // two shapes: the `foo.rs` file and the `foo/main.rs` directory. A
         // missing `src/bin/` yields `Err` and no match.
-        let Ok(entries) = std::fs::read_dir(self.manifest_dir.join("src/bin")) else {
+        let Ok(entries) = crate::index_view::read_dir(&self.manifest_dir.join("src/bin")) else {
             return false;
         };
-        entries.filter_map(Result::ok).any(|entry| {
-            let path = entry.path();
-            let names_rs_file = entry.file_type().is_ok_and(|file_type| file_type.is_file())
-                && path.extension().is_some_and(|ext| ext == "rs");
-            names_rs_file || path.join("main.rs").is_file()
+        entries.iter().any(|path| {
+            let names_rs_file =
+                crate::index_view::is_file(path) && path.extension().is_some_and(|ext| ext == "rs");
+            names_rs_file || crate::index_view::is_file(&path.join("main.rs"))
         })
     }
 
@@ -2801,7 +2813,7 @@ impl CargoManifest {
         self.module_reach.get_or_init(|| {
             let lib = self.lib_path.clone();
             let mut release_roots = vec![
-                lib.unwrap_or_else(|| PathBuf::from("src/lib.rs")),
+                lib.unwrap_or_else(|| PathBuf::from(LIB_ROOT)),
                 PathBuf::from("src/main.rs"),
             ];
             release_roots.extend(self.bin_paths.iter().cloned());
@@ -2842,7 +2854,7 @@ impl CargoManifest {
     ///
     /// [`is_binary_only`]: CargoManifest::is_binary_only
     pub fn declares_library(&self) -> bool {
-        self.has_lib_table || self.manifest_dir.join("src/lib.rs").is_file()
+        self.has_lib_table || crate::index_view::is_file(&self.manifest_dir.join(LIB_ROOT))
     }
 
     /// True when the crate depends on an async runtime.
@@ -3603,7 +3615,7 @@ impl ProjectCtx {
         let root = detect_project_root(files);
         let pkg = root
             .as_ref()
-            .and_then(|r| load_manifest_at(r, "package.json", PackageJson::parse))
+            .and_then(|r| load_manifest_at(r, PACKAGE_JSON, PackageJson::parse))
             .map(Arc::new);
         let tsc = root.as_ref().and_then(|r| Tsconfig::load(r)).map(Arc::new);
         let framework = pkg.as_deref().map(detect_framework).unwrap_or_default();
@@ -3820,7 +3832,7 @@ impl ProjectCtx {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             if !source.contains("Debug") {
@@ -3887,7 +3899,7 @@ impl ProjectCtx {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             if !source.contains("trait") {
@@ -3951,7 +3963,7 @@ impl ProjectCtx {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Ok(source) = crate::index_view::read_to_string(path) else {
                 continue;
             };
             let declares_enum = source.lines().any(|line| {
@@ -4038,7 +4050,7 @@ impl ProjectCtx {
             ];
             MARKERS
                 .iter()
-                .any(|name| root.join(name).metadata().is_ok())
+                .any(|name| crate::index_view::exists(&root.join(name)))
         })
     }
 
@@ -4063,7 +4075,7 @@ impl ProjectCtx {
                 .any(|root| {
                     CONFIG_NAMES
                         .iter()
-                        .any(|name| root.join(name).metadata().is_ok())
+                        .any(|name| crate::index_view::exists(&root.join(name)))
                 });
             if has_config {
                 return true;
@@ -4119,7 +4131,7 @@ impl ProjectCtx {
             if self.nearest_package_json_dir(indexed) != boundary {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(indexed) else {
+            let Ok(source) = crate::index_view::read_to_string(indexed) else {
                 continue;
             };
             if !source.contains(".use(") {
@@ -4631,9 +4643,8 @@ impl ProjectCtx {
     /// gate conservative rather than resolving to a wrong version.
     fn resolve_pnpm_catalog(&self, path: &Path, catalog_name: &str, dep: &str) -> Option<String> {
         let start_dir = path.parent()?;
-        let dir =
-            walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "pnpm-workspace.yaml")?;
-        let raw = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).ok()?;
+        let dir = walk_up_finding_cached(&self.manifest_dir_cache, start_dir, PNPM_WORKSPACE)?;
+        let raw = crate::index_view::read_to_string(&dir.join(PNPM_WORKSPACE)).ok()?;
         let value = serde_yaml::from_str::<serde_yaml::Value>(&raw).ok()?;
         let catalog = if catalog_name.is_empty() || catalog_name == "default" {
             value.get("catalog")?
@@ -4665,14 +4676,14 @@ impl ProjectCtx {
             // No further manifest above the last marker: fall back to the
             // nearest one found rather than losing the boundary entirely.
             let Some(dir) =
-                walk_up_finding_cached(&self.manifest_dir_cache, &start_dir, "package.json")
+                walk_up_finding_cached(&self.manifest_dir_cache, &start_dir, PACKAGE_JSON)
             else {
                 break;
             };
             let Some(pkg) = nearest_parsed_at(
                 &self.package_json_cache,
                 &dir,
-                "package.json",
+                PACKAGE_JSON,
                 PackageJson::parse,
             ) else {
                 break;
@@ -4962,7 +4973,7 @@ impl ProjectCtx {
             .iter()
             .chain(self.workspace_roots.iter())
             .filter_map(|dir| {
-                load_manifest_at(dir, "package.json", PackageJson::parse).map(|pkg| (dir, pkg))
+                load_manifest_at(dir, PACKAGE_JSON, PackageJson::parse).map(|pkg| (dir, pkg))
             })
             .any(|(dir, pkg)| {
                 pkg.config_referenced_files
@@ -5187,7 +5198,7 @@ impl ProjectCtx {
         if let Some(hit) = self.ng_package_entry_cache.lock().ok()?.get(manifest_dir) {
             return hit.clone();
         }
-        let raw = std::fs::read_to_string(manifest_dir.join("ng-package.json")).ok();
+        let raw = crate::index_view::read_to_string(&manifest_dir.join("ng-package.json")).ok();
         let entry = raw.as_deref().and_then(parse_ng_package_entry_file);
         if let Ok(mut map) = self.ng_package_entry_cache.lock() {
             map.entry(manifest_dir.to_path_buf())
@@ -5210,7 +5221,7 @@ impl ProjectCtx {
         {
             return hit;
         }
-        let declares = std::fs::read_to_string(manifest_dir.join("BUILD.bazel"))
+        let declares = crate::index_view::read_to_string(&manifest_dir.join("BUILD.bazel"))
             .ok()
             .is_some_and(|raw| build_bazel_declares_ng_package(&raw));
         self.bazel_ng_package_cache
@@ -5321,7 +5332,7 @@ impl ProjectCtx {
             let mut d = path.parent();
             loop {
                 let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
+                if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                     break Some(dir.to_path_buf());
                 }
                 d = dir.parent();
@@ -5332,7 +5343,7 @@ impl ProjectCtx {
         while let Some(d) = dir {
             if VITEST_CONFIG_FILES
                 .iter()
-                .any(|name| d.join(name).is_file())
+                .any(|name| crate::index_view::is_file(&d.join(name)))
             {
                 return true;
             }
@@ -5374,7 +5385,7 @@ impl ProjectCtx {
             let mut d = path.parent();
             loop {
                 let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
+                if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                     break Some(dir.to_path_buf());
                 }
                 d = dir.parent();
@@ -5385,10 +5396,10 @@ impl ProjectCtx {
         while let Some(d) = dir {
             for name in TEST_CONFIG_FILES {
                 let cfg = d.join(name);
-                if !cfg.is_file() {
+                if !crate::index_view::is_file(&cfg) {
                     continue;
                 }
-                if let Ok(raw) = std::fs::read_to_string(&cfg)
+                if let Ok(raw) = crate::index_view::read_to_string(&cfg)
                     && config_global_setup_references(&raw, d, path)
                 {
                     return true;
@@ -5476,7 +5487,7 @@ impl ProjectCtx {
         if let Some(&v) = self.index_html_dir_cache.lock().unwrap().get(&dir) {
             return v;
         }
-        let v = dir.join("index.html").is_file();
+        let v = crate::index_view::is_file(&dir.join("index.html"));
         self.index_html_dir_cache.lock().unwrap().insert(dir, v);
         v
     }
@@ -5517,7 +5528,7 @@ impl ProjectCtx {
             let mut d = path.parent();
             loop {
                 let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
+                if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                     break Some(dir.to_path_buf());
                 }
                 d = dir.parent();
@@ -5528,10 +5539,10 @@ impl ProjectCtx {
         while let Some(d) = dir {
             for name in COMPILER_CONFIG_FILES {
                 let cfg = d.join(name);
-                if !cfg.is_file() {
+                if !crate::index_view::is_file(&cfg) {
                     continue;
                 }
-                if let Ok(raw) = std::fs::read_to_string(&cfg)
+                if let Ok(raw) = crate::index_view::read_to_string(&cfg)
                     && raw.contains(REACT_COMPILER_DEP)
                 {
                     return true;
@@ -5811,14 +5822,14 @@ impl ProjectCtx {
         let Some(start_dir) = path.parent() else {
             return ModuleType::CommonJs;
         };
-        let Some(dir) = walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "package.json")
+        let Some(dir) = walk_up_finding_cached(&self.manifest_dir_cache, start_dir, PACKAGE_JSON)
         else {
             return ModuleType::CommonJs;
         };
         nearest_parsed_at(
             &self.package_json_cache,
             &dir,
-            "package.json",
+            PACKAGE_JSON,
             PackageJson::parse,
         )
         .map_or(ModuleType::CommonJs, |pkg| pkg.module_type)
@@ -5897,9 +5908,9 @@ impl ProjectCtx {
             // An `include` entry naming a single file (`src/index.ts`) points at
             // its directory; one naming a path the checkout does not hold — a
             // directory left behind in the config — names no root.
-            let root = if candidate.is_dir() {
+            let root = if crate::index_view::is_dir(&candidate) {
                 candidate
-            } else if candidate.is_file() {
+            } else if crate::index_view::is_file(&candidate) {
                 match candidate.parent() {
                     Some(parent) => parent.to_path_buf(),
                     None => continue,
@@ -5950,12 +5961,12 @@ impl ProjectCtx {
             return false;
         }
         let declared = manifest_dir.join(entry_rel);
-        if declared.is_file() {
+        if crate::index_view::is_file(&declared) {
             return lexical_normalize(&declared) == target;
         }
         // Anchor the tsconfig lookup on the manifest, not on the artifact path:
         // the artifact's directory need not exist.
-        let probe = manifest_dir.join("package.json");
+        let probe = manifest_dir.join(PACKAGE_JSON);
         let under_out_dir = self
             .nearest_tsconfig(&probe)
             .and_then(|tsc| tsc.out_dir.clone())
@@ -5981,7 +5992,7 @@ impl ProjectCtx {
         self.typescript_source_roots(&probe).iter().any(|root| {
             TS_SOURCE_EXTENSIONS.iter().any(|ext| {
                 let candidate = root.join(format!("{base_str}.{ext}"));
-                candidate.is_file() && lexical_normalize(&candidate) == target
+                crate::index_view::is_file(&candidate) && lexical_normalize(&candidate) == target
             })
         })
     }
@@ -6090,7 +6101,7 @@ impl ProjectCtx {
         }
 
         let candidate = manifest_dir.join("Cargo.toml");
-        let raw = std::fs::read_to_string(&candidate).ok()?;
+        let raw = crate::index_view::read_to_string(&candidate).ok()?;
         let mut manifest = match CargoManifest::parse(&raw, manifest_dir.clone()) {
             Some(manifest) => manifest,
             None => {
@@ -6146,7 +6157,7 @@ impl ProjectCtx {
         let mut dir = member_dir.parent();
         while let Some(current) = dir {
             let candidate = current.join("Cargo.toml");
-            if let Ok(raw) = std::fs::read_to_string(&candidate)
+            if let Ok(raw) = crate::index_view::read_to_string(&candidate)
                 && let Ok(value) = raw.parse::<toml::Value>()
                 && value.get("workspace").is_some()
             {
@@ -6181,8 +6192,8 @@ impl ProjectCtx {
             return *hit;
         }
 
-        let is_no_std = ["src/lib.rs", "src/main.rs"].iter().any(|root| {
-            std::fs::read_to_string(crate_dir.join(root))
+        let is_no_std = [LIB_ROOT, "src/main.rs"].iter().any(|root| {
+            crate::index_view::read_to_string(&crate_dir.join(root))
                 .is_ok_and(|src| source_declares_no_std(&src))
         });
 
@@ -6217,7 +6228,7 @@ impl ProjectCtx {
         };
 
         for candidate in candidates {
-            let Ok(src) = std::fs::read_to_string(&candidate) else {
+            let Ok(src) = crate::index_view::read_to_string(&candidate) else {
                 continue;
             };
             match source_declares_module_private(&src, &module_name) {
@@ -6331,7 +6342,7 @@ impl ProjectCtx {
             self.workspace_roots
                 .iter()
                 .filter_map(|root| {
-                    let raw = std::fs::read_to_string(root.join("package.json")).ok()?;
+                    let raw = crate::index_view::read_to_string(&root.join(PACKAGE_JSON)).ok()?;
                     let pkg = PackageJson::parse(&raw)?;
                     pkg.name
                 })
@@ -6435,7 +6446,9 @@ impl ProjectCtx {
             let declares_npm_workspaces = self
                 .nearest_package_json(&probe)
                 .is_some_and(|pkg| !pkg.workspaces.is_empty());
-            if declares_npm_workspaces || manifest_dir.join("pnpm-workspace.yaml").is_file() {
+            if declares_npm_workspaces
+                || crate::index_view::is_file(&manifest_dir.join(PNPM_WORKSPACE))
+            {
                 return Some(manifest_dir);
             }
             probe = manifest_dir.parent()?.join("_");
@@ -6453,7 +6466,7 @@ impl ProjectCtx {
         let mut topmost: Option<PathBuf> = None;
         let mut dir = importer.parent();
         while let Some(d) = dir {
-            if d.join("package.json").is_file() {
+            if crate::index_view::is_file(&d.join(PACKAGE_JSON)) {
                 topmost = Some(d.to_path_buf());
             }
             dir = d.parent();
@@ -6563,7 +6576,7 @@ impl ProjectCtx {
             return empty();
         };
         let Some(schema_dir) =
-            walk_up_finding_cached(&self.manifest_dir_cache, start_dir, "schema.prisma")
+            walk_up_finding_cached(&self.manifest_dir_cache, start_dir, PRISMA_SCHEMA)
         else {
             return empty();
         };
@@ -6577,7 +6590,7 @@ impl ProjectCtx {
             return hit;
         }
 
-        let dirs = std::fs::read_to_string(schema_dir.join("schema.prisma"))
+        let dirs = crate::index_view::read_to_string(&schema_dir.join(PRISMA_SCHEMA))
             .ok()
             .map(|schema| {
                 parse_prisma_generator_outputs(&schema)
@@ -6697,33 +6710,29 @@ fn collect_prisma_soft_delete_models(root: &Path) -> Option<FxHashMap<String, St
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if let Ok(schema) = std::fs::read_to_string(dir.join("schema.prisma")) {
+        if let Ok(schema) = crate::index_view::read_to_string(&dir.join(PRISMA_SCHEMA)) {
             found_schema = true;
             models.extend(parse_prisma_soft_delete_models(&schema));
         }
         if depth >= MAX_DEPTH {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::index_view::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let skip = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-            if skip {
-                continue;
-            }
-            stack.push((path, depth + 1));
-        }
+        let below = entries.into_iter().filter(|path| is_walked_dir(path));
+        stack.extend(below.map(|path| (path, depth.saturating_add(1))));
     }
 
     found_schema.then_some(models)
+}
+
+/// Whether a tree walk descends into `path`.
+/// It skips installed packages and dot directories.
+fn is_walked_dir(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let is_skipped = name.is_none_or(|n| n == "node_modules" || n.starts_with('.'));
+    !is_skipped && crate::index_view::is_dir(path)
 }
 
 /// Parse a `schema.prisma` text and map each soft-delete model's lowercase name
@@ -6907,7 +6916,7 @@ fn resolve_workspace_roots(project_root: Option<&Path>, pkg: &PackageJson) -> Ve
     let mut roots = Vec::new();
     for pattern in &patterns {
         for dir in expand_workspace_glob(root, pattern) {
-            if dir.join("package.json").exists() {
+            if crate::index_view::is_file(&dir.join(PACKAGE_JSON)) {
                 roots.push(dir);
             }
         }
@@ -6924,7 +6933,7 @@ fn resolve_workspace_roots(project_root: Option<&Path>, pkg: &PackageJson) -> Ve
 /// be expanded as if they selected members. Returns an empty list when the file
 /// is absent, unparseable, or declares no `packages:` sequence.
 fn read_pnpm_workspace_globs(dir: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")) else {
+    let Ok(raw) = crate::index_view::read_to_string(&dir.join(PNPM_WORKSPACE)) else {
         return Vec::new();
     };
     let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
@@ -6948,19 +6957,17 @@ fn expand_workspace_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
         let mut next = Vec::new();
         if segment.contains('*') {
             for base in &current {
-                if let Ok(entries) = std::fs::read_dir(base) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            next.push(path);
-                        }
-                    }
-                }
+                let entries = crate::index_view::read_dir(base).unwrap_or_default();
+                next.extend(
+                    entries
+                        .into_iter()
+                        .filter(|path| crate::index_view::is_dir(path)),
+                );
             }
         } else {
             for base in &current {
                 let path = base.join(segment);
-                if path.is_dir() {
+                if crate::index_view::is_dir(&path) {
                     next.push(path);
                 }
             }
@@ -6981,14 +6988,14 @@ fn expand_workspace_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
 /// walk — so the cost is bounded by the number of workspace packages.
 fn collect_workspace_member_deps(root: &Path) -> FxHashSet<String> {
     let mut names = FxHashSet::default();
-    let Some(pkg) = std::fs::read_to_string(root.join("package.json"))
+    let Some(pkg) = crate::index_view::read_to_string(&root.join(PACKAGE_JSON))
         .ok()
         .and_then(|raw| PackageJson::parse(&raw))
     else {
         return names;
     };
     for member in resolve_workspace_roots(Some(root), &pkg) {
-        if let Ok(raw) = std::fs::read_to_string(member.join("package.json"))
+        if let Ok(raw) = crate::index_view::read_to_string(&member.join(PACKAGE_JSON))
             && let Some(member_pkg) = PackageJson::parse(&raw)
         {
             names.extend(member_pkg.all_deps().map(str::to_string));
@@ -7004,14 +7011,14 @@ fn collect_workspace_member_deps(root: &Path) -> FxHashSet<String> {
 /// `name` is skipped and the first directory wins for a duplicated name.
 fn collect_workspace_member_name_dirs(root: &Path) -> FxHashMap<String, PathBuf> {
     let mut map = FxHashMap::default();
-    let Some(pkg) = std::fs::read_to_string(root.join("package.json"))
+    let Some(pkg) = crate::index_view::read_to_string(&root.join(PACKAGE_JSON))
         .ok()
         .and_then(|raw| PackageJson::parse(&raw))
     else {
         return map;
     };
     for member in resolve_workspace_roots(Some(root), &pkg) {
-        if let Ok(raw) = std::fs::read_to_string(member.join("package.json"))
+        if let Ok(raw) = crate::index_view::read_to_string(&member.join(PACKAGE_JSON))
             && let Some(member_pkg) = PackageJson::parse(&raw)
             && let Some(name) = member_pkg.name
         {
@@ -7039,11 +7046,12 @@ fn nearest_story_dir(path: &Path) -> Option<PathBuf> {
 /// `.story.` or `.stories.` infix (`ComboboxBasic.story.vue`). Both infixes are
 /// the evidence [`crate::rules::file_ctx::scan_path`] reads from a filename.
 fn dir_holds_story_file(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = crate::index_view::read_dir(dir) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        entry.file_name().to_str().is_some_and(|name| {
+    entries.iter().any(|entry| {
+        let name = entry.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| {
             let lower = name.to_ascii_lowercase();
             lower.contains(".story.") || lower.contains(".stories.")
         })
@@ -7059,7 +7067,7 @@ fn collect_tree_dep_names(root: &Path) -> FxHashSet<String> {
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if let Ok(raw) = std::fs::read_to_string(dir.join("package.json"))
+        if let Ok(raw) = crate::index_view::read_to_string(&dir.join(PACKAGE_JSON))
             && let Some(pkg) = PackageJson::parse(&raw)
         {
             names.extend(pkg.all_deps().map(str::to_string));
@@ -7068,23 +7076,11 @@ fn collect_tree_dep_names(root: &Path) -> FxHashSet<String> {
         if depth >= MAX_DEPTH {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::index_view::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let skip = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-            if skip {
-                continue;
-            }
-            stack.push((path, depth + 1));
-        }
+        let below = entries.into_iter().filter(|path| is_walked_dir(path));
+        stack.extend(below.map(|path| (path, depth.saturating_add(1))));
     }
     names
 }
@@ -7105,29 +7101,22 @@ fn for_each_plugin_source(root: &Path, mut visit: impl FnMut(&Path, &str)) {
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::index_view::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if depth >= MAX_DEPTH {
-                    continue;
-                }
-                let skip = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-                if !skip {
-                    stack.push((path, depth + 1));
-                }
-                continue;
-            }
+        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = entries
+            .into_iter()
+            .partition(|path| crate::index_view::is_dir(path));
+        if depth < MAX_DEPTH {
+            let below = dirs.into_iter().filter(|path| is_walked_dir(path));
+            stack.extend(below.map(|path| (path, depth.saturating_add(1))));
+        }
+        for path in files {
             let is_plugin_source = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| PLUGIN_SOURCE_EXTS.contains(&e));
-            if is_plugin_source && let Ok(source) = std::fs::read_to_string(&path) {
+            if is_plugin_source && let Ok(source) = crate::index_view::read_to_string(&path) {
                 visit(&path, &source);
             }
         }
@@ -7383,7 +7372,7 @@ fn nearest_parsed_at<T>(
     }
 
     let candidate = manifest_dir.join(filename);
-    let raw = std::fs::read_to_string(&candidate).ok()?;
+    let raw = crate::index_view::read_to_string(&candidate).ok()?;
     let parsed = match parse(&raw) {
         Some(parsed) => parsed,
         None => {
@@ -7401,7 +7390,7 @@ fn nearest_parsed_at<T>(
 
 fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
     let start = common_ancestor(files)?;
-    if let Some(dir) = walk_up_finding(&start, "package.json") {
+    if let Some(dir) = walk_up_finding(&start, PACKAGE_JSON) {
         return Some(dir);
     }
     if let Some(dir) = walk_up_finding(&start, ".git") {
@@ -7506,7 +7495,7 @@ fn rust_module_chain_is_cfg_test_gated(path: &Path, gate: CfgTestGate) -> bool {
             let declarations: Vec<(PathBuf, bool)> = candidates
                 .into_iter()
                 .filter_map(|candidate| {
-                    let src = std::fs::read_to_string(&candidate).ok()?;
+                    let src = crate::index_view::read_to_string(&candidate).ok()?;
                     let gated = source_gates_module_on_cfg_test(&src, &module_name, gate)?;
                     Some((candidate, gated))
                 })
@@ -7612,14 +7601,16 @@ fn walk_module_tree<'r>(
     // A file can be loaded both ways, and then names other files.
     let mut visited = FxHashSet::default();
     while let Some((file, owns_dir)) = pending.pop() {
-        if !manifest_dir.join(&file).is_file() || !visited.insert((file.clone(), owns_dir)) {
+        if !crate::index_view::is_file(&manifest_dir.join(&file))
+            || !visited.insert((file.clone(), owns_dir))
+        {
             continue;
         }
         reached.insert(file.clone());
         if reached.len() > MODULE_TREE_MAX_FILES {
             return false;
         }
-        let Ok(src) = std::fs::read_to_string(manifest_dir.join(&file)) else {
+        let Ok(src) = crate::index_view::read_to_string(&manifest_dir.join(&file)) else {
             continue;
         };
         let Some(tree) = parse_rust_source(&src) else {
@@ -7841,14 +7832,15 @@ fn fold_relative(path: &Path) -> Option<PathBuf> {
 /// The targets Cargo finds in `dir`: each `*.rs` and each `*/main.rs`.
 /// Paths are relative to `manifest_dir`.
 fn auto_target_roots(manifest_dir: &Path, dir: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(manifest_dir.join(dir)) else {
+    let Ok(entries) = crate::index_view::read_dir(&manifest_dir.join(dir)) else {
         return Vec::new();
     };
     entries
-        .filter_map(Result::ok)
+        .iter()
+        .filter_map(|entry| entry.file_name())
         .take(MODULE_TREE_MAX_FILES)
-        .map(|entry| {
-            let root = Path::new(dir).join(entry.file_name());
+        .map(|name| {
+            let root = Path::new(dir).join(name);
             if root.extension().is_some_and(|ext| ext == "rs") {
                 root
             } else {
@@ -8034,10 +8026,21 @@ fn debug_impl_base_type_name<'a>(target: tree_sitter::Node, source: &'a [u8]) ->
 
 /// The nearest directory at or above `start` that holds `target`.
 /// The walk stops at the repository root.
+/// A staged run finds files in the index.
 pub(crate) fn walk_up_finding(start: &Path, target: &str) -> Option<PathBuf> {
     crate::files::ancestors_in_repo(start)
-        .find(|dir| dir.join(target).exists())
+        .find(|dir| holds_marker(dir, target))
         .map(Path::to_path_buf)
+}
+
+/// Whether `dir` holds the file `target`, as comply reads it.
+/// No index holds `.git`, so the disk answers.
+fn holds_marker(dir: &Path, target: &str) -> bool {
+    let marker = dir.join(target);
+    if target == ".git" {
+        return marker.exists();
+    }
+    crate::index_view::is_file(&marker)
 }
 
 /// Names of the TypeScript/JavaScript compiler-config file, in precedence order.
@@ -8056,7 +8059,7 @@ fn walk_up_finding_ts_js_config(start: &Path) -> Option<PathBuf> {
         TS_JS_CONFIG_FILES
             .iter()
             .map(|name| dir.join(name))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| crate::index_view::is_file(candidate))
     })
 }
 
@@ -8099,7 +8102,7 @@ const TS_SOURCE_EXTENSIONS: &[&str] = &[
 /// resolved to its on-disk TS counterpart, or as a directory containing an
 /// `index.*` entry.
 fn local_source_exists(candidate: &Path) -> bool {
-    if candidate.is_file() {
+    if crate::index_view::is_file(candidate) {
         return true;
     }
     // TypeScript ESM (`"module": "NodeNext"`/`"Bundler"`) requires writing the
@@ -8108,7 +8111,7 @@ fn local_source_exists(candidate: &Path) -> bool {
     // JS-family extension and probe its TS counterparts on the stem.
     if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
         for ts_ext in crate::project::import_index::ts_counterpart_exts(ext) {
-            if candidate.with_extension(ts_ext).is_file() {
+            if crate::index_view::is_file(&candidate.with_extension(ts_ext)) {
                 return true;
             }
         }
@@ -8117,14 +8120,14 @@ fn local_source_exists(candidate: &Path) -> bool {
         && let Some(parent) = candidate.parent()
     {
         for ext in TS_SOURCE_EXTENSIONS {
-            if parent.join(format!("{name}.{ext}")).is_file() {
+            if crate::index_view::is_file(&parent.join(format!("{name}.{ext}"))) {
                 return true;
             }
         }
     }
-    if candidate.is_dir() {
+    if crate::index_view::is_dir(candidate) {
         for ext in TS_SOURCE_EXTENSIONS {
-            if candidate.join(format!("index.{ext}")).is_file() {
+            if crate::index_view::is_file(&candidate.join(format!("index.{ext}"))) {
                 return true;
             }
         }
@@ -8138,7 +8141,7 @@ fn load_manifest_at<T>(
     parse: impl Fn(&str) -> Option<T>,
 ) -> Option<T> {
     let path = root.join(filename);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = crate::index_view::read_to_string(&path).ok()?;
     let parsed = parse(&raw);
     if parsed.is_none() {
         crate::output::warn(&format!("ignoring malformed {}", path.display()));
@@ -8226,7 +8229,7 @@ fn normalize_rel_path(rel: &str) -> String {
 /// probing as the import resolver. `None` when no matching file exists.
 fn resolve_local_source_path(base: &Path, rel: &str) -> Option<PathBuf> {
     let candidate = base.join(rel);
-    if candidate.is_file() {
+    if crate::index_view::is_file(&candidate) {
         return Some(candidate);
     }
     if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
@@ -8234,7 +8237,7 @@ fn resolve_local_source_path(base: &Path, rel: &str) -> Option<PathBuf> {
     {
         for ext in TS_SOURCE_EXTENSIONS {
             let with_ext = parent.join(format!("{name}.{ext}"));
-            if with_ext.is_file() {
+            if crate::index_view::is_file(&with_ext) {
                 return Some(with_ext);
             }
         }
@@ -8440,6 +8443,22 @@ mod tests {
         assert_eq!(walk_up_finding(&src, ".git"), Some(repo.clone()));
         std::fs::write(repo.join("package.json"), "{}").unwrap();
         assert_eq!(walk_up_finding(&src, "package.json"), Some(repo));
+    }
+
+    // A directory named like a marker holds no marker.
+    #[test]
+    fn a_walk_up_skips_a_directory_named_like_its_target() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        crate::files::git_init(&repo);
+        let src = repo.join("src");
+        for name in ["package.json", "tsconfig.json", ".env.example"] {
+            std::fs::create_dir_all(src.join(name)).unwrap();
+            std::fs::write(repo.join(name), "{}").unwrap();
+            assert_eq!(walk_up_finding(&src, name), Some(repo.clone()), "{name}");
+        }
+        let config = walk_up_finding_ts_js_config(&src);
+        assert_eq!(config, Some(repo.join("tsconfig.json")));
     }
 
     #[test]

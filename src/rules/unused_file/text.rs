@@ -158,7 +158,7 @@ fn gecko_dynamic_loaded_module_names(
         ) {
             continue;
         }
-        let Ok(source) = std::fs::read_to_string(path) else {
+        let Ok(source) = crate::index_view::read_to_string(path) else {
             continue;
         };
         if !source.contains("ChromeUtils.importESModule")
@@ -264,7 +264,7 @@ fn is_typeorm_glob_loaded_file(path: &Path) -> bool {
     if !has_typeorm_artifact_path_shape(path) {
         return false;
     }
-    let Ok(source) = std::fs::read_to_string(path) else {
+    let Ok(source) = crate::index_view::read_to_string(path) else {
         return false;
     };
     source_has_typeorm_artifact_marker(&source)

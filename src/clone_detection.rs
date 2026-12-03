@@ -1264,7 +1264,7 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile) -> Option<FileTokens> {
         return None;
     }
     let grammar_tag = grammar_family(file.language)?;
-    let source_str = std::fs::read_to_string(&file.path).ok()?;
+    let source_str = crate::index_view::read_to_string(&file.path).ok()?;
     // Header markers (`@generated`, blanket `eslint-disable`, …) flag a file as
     // machine-emitted even when its name and directory carry no codegen signal.
     // The path-based filter in `lint_files` cannot see these, so drop them here
