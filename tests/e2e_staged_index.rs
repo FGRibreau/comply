@@ -624,6 +624,16 @@ fn s1b_an_empty_git_file_keeps_the_root_config() {
     gate(root).assert_finding("must be >= 5");
 }
 
+// A moved file adds each line it holds.
+#[test]
+fn a_moved_manifest_is_judged_whole() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("cm.yaml", BAD_CM)]);
+    git(root, &["mv", "cm.yaml", "moved.yaml"]);
+    gate(root).assert_finding(NAMESPACE);
+}
+
 // A `.git` file naming no repository is no root.
 #[test]
 fn a_forged_git_file_keeps_the_root_config() {

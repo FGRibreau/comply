@@ -2225,8 +2225,9 @@ fn diff_only_from_a_subdirectory_ignores_the_relative_config() {
     gate_reports_the_staged_ternary(&dir.path().join("b"), &[]);
 }
 
-// A rename, a mode change, an empty file: no line.
+// A mode change and an empty file add no line.
 // Their old findings stay out, and nothing is refused.
+// A moved file adds each of its lines instead.
 #[cfg(unix)]
 #[test]
 fn diff_only_passes_a_change_that_adds_no_line() {
@@ -2238,11 +2239,9 @@ fn diff_only_passes_a_change_that_adds_no_line() {
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "user.name", "t"]);
     let ternary = "export const two = a ? b ? 1 : 2 : 3;\n";
-    fs::write(root.join("moved.ts"), ternary).unwrap();
     fs::write(root.join("mode.ts"), ternary).unwrap();
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "init"]);
-    git(root, &["mv", "moved.ts", "renamed.ts"]);
     fs::set_permissions(root.join("mode.ts"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(root.join("empty.ts"), "").unwrap();
     git(root, &["add", "mode.ts", "empty.ts"]);
