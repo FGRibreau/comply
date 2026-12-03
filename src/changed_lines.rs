@@ -9,18 +9,21 @@
 //! Rules still run on the full file so context-dependent checks work;
 //! only the reporting step is filtered.
 //!
-//! A rule of `ABSENCE_RULES` flags a setting an object lacks.
-//! Its finding may sit on a line the change keeps.
-//! It stays when the change touches the object's YAML document.
+//! Each rule declares which lines can make its finding.
+//! A finding may sit on a line the change keeps.
+//! It stays when the change touches what its scope names.
 
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::cli::ScanMode;
 use crate::diagnostic::Diagnostic;
+use crate::files::Language;
+use crate::rules::backend::{ANY_KIND, FindingScope};
 
 /// What the selected scan mode changed, per repo-relative file.
 /// Lines are 1-based, on the new side.
@@ -33,6 +36,65 @@ pub struct ChangedLines {
     removed: FxHashMap<PathBuf, BTreeSet<usize>>,
     /// Lines opening a YAML document.
     markers: FxHashMap<PathBuf, BTreeSet<usize>>,
+    /// Kinds of the documents the change touches.
+    kinds: TouchedKinds,
+}
+
+/// Kinds of the manifests a change touches.
+/// The index reads YAML files only.
+#[derive(Debug, Default)]
+struct TouchedKinds {
+    /// Kinds named by a deleted file.
+    named: BTreeSet<String>,
+    /// Whether a touched document's kind is unknown.
+    is_unknown: bool,
+}
+
+impl TouchedKinds {
+    /// Reads `body`, a line the change adds or removes.
+    /// `path` holds it; `None` for a deleted file.
+    fn read(&mut self, path: Option<&Path>, body: &[u8]) {
+        if let Some(path) = path {
+            // The patch hides the kind of a document it edits.
+            self.is_unknown |= Language::from_path(path) == Some(Language::Yaml);
+            return;
+        }
+        let Some(value) = body.strip_prefix(b"kind:") else {
+            // A kind written otherwise hides its value.
+            self.is_unknown |= memchr::memmem::find(body, b"kind").is_some();
+            return;
+        };
+        match kind_value(value) {
+            Some(kind) => {
+                self.named.insert(kind);
+            }
+            None => self.is_unknown = true,
+        }
+    }
+
+    /// Whether a touched document may be of one of `kinds`.
+    fn may_hold(&self, kinds: &[&str]) -> bool {
+        let is_named = |kind: &&str| {
+            let is_any = *kind == ANY_KIND && !self.named.is_empty();
+            is_any || self.named.contains(*kind)
+        };
+        self.is_unknown || kinds.iter().any(is_named)
+    }
+}
+
+/// The kind a top-level `kind:` line names.
+/// `None` when it names none plainly.
+fn kind_value(value: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(value).ok()?;
+    let plain = text.split(" #").next()?.trim();
+    let unquoted = plain
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| plain.strip_prefix('\'')?.strip_suffix('\''))
+        .unwrap_or(plain);
+    let is_plain =
+        !unquoted.is_empty() && unquoted.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_plain.then(|| unquoted.to_owned())
 }
 
 impl ChangedLines {
@@ -59,29 +121,25 @@ impl ChangedLines {
     }
 }
 
-/// Rules whose finding marks a setting an object lacks.
-const ABSENCE_RULES: &[&str] = &[
-    "k8s-deployment-anti-affinity",
-    "k8s-disallow-privilege-escalation",
-    "k8s-dnsconfig-options",
-    "k8s-job-ttl-required",
-    "k8s-min-replicas-two",
-    "k8s-no-default-service-account",
-    "k8s-pdb-eviction-policy",
-    "k8s-priority-class-name",
-    "k8s-require-drop-all-caps",
-    "k8s-require-explicit-namespace",
-    "k8s-require-ingress-tls",
-    "k8s-require-liveness-probe",
-    "k8s-require-read-only-root",
-    "k8s-require-readiness-probe",
-    "k8s-require-resource-limits",
-    "k8s-require-resource-requests",
-    "k8s-require-run-as-non-root",
-    "k8s-require-standard-labels",
-    "k8s-restart-policy-required",
-    "k8s-rolling-update-zero-unavailable",
-];
+/// Scope of the findings of rule `id`.
+/// `Line` for a rule that declares none.
+fn finding_scope(id: &str) -> FindingScope {
+    static SCOPES: OnceLock<FxHashMap<&'static str, FindingScope>> = OnceLock::new();
+    let scopes = SCOPES.get_or_init(|| {
+        let rules = crate::rules::all_rule_defs_static().iter();
+        rules
+            .filter_map(|rule| {
+                let mut scopes = rule
+                    .backends
+                    .iter()
+                    .filter_map(|(_, backend)| backend.finding_scope());
+                let wide = scopes.find(|scope| *scope != FindingScope::Line)?;
+                Some((rule.meta.id, wide))
+            })
+            .collect()
+    });
+    scopes.get(id).copied().unwrap_or(FindingScope::Line)
+}
 
 /// Compute the set of changed lines per file for the given scan mode.
 /// `ScanMode::All` has no associated diff — returns an empty map and
@@ -124,7 +182,9 @@ fn refuse_merge(sha: &str) -> Result<()> {
 
 /// Flags of the patch `--diff-only` reads.
 /// They undo the config that reshapes hunks or their paths.
+/// A moved file shows each line it holds as added.
 const PATCH_FLAGS: &[&str] = &[
+    "--no-renames",
     "--unified=0",
     "--inter-hunk-context=0",
     "--no-color",
@@ -167,7 +227,7 @@ pub fn refuse_unread(mode: &ScanMode, scope: &[PathBuf], changed: &ChangedLines)
     if unread.is_empty() {
         return Ok(());
     }
-    let Some(mut cmd) = git_diff(mode, &["--numstat", "-z"]) else {
+    let Some(mut cmd) = git_diff(mode, &["--numstat", "-z", "--no-renames"]) else {
         return Ok(());
     };
     let added = parse_numstat(&run_git_diff(&mut cmd)?);
@@ -213,19 +273,23 @@ fn parse_numstat(listing: &[u8]) -> FxHashMap<PathBuf, Option<usize>> {
     out
 }
 
-/// True if `diag` falls on a line that appears in the changed-lines set
-/// for its file. Missing file entry → dropped (the file didn't change).
-/// An absence finding stays when its document is touched.
+/// Whether the change makes `diag`, per its scope.
+/// An added line makes any finding.
+/// A touched document makes its findings.
+/// A touched kind makes linked findings naming it.
 #[must_use]
 pub fn diag_in_diff(diag: &Diagnostic, changed: &ChangedLines) -> bool {
     let path = diag.path.as_ref() as &Path;
-    let Some(lines) = changed.added.get(path) else {
-        return false;
-    };
-    if lines.contains(&diag.line) {
-        return true;
+    let is_added = changed
+        .added
+        .get(path)
+        .is_some_and(|lines| lines.contains(&diag.line));
+    let is_touched = || is_added || changed.touches_document(path, diag.line);
+    match finding_scope(&diag.rule_id) {
+        FindingScope::Line => is_added,
+        FindingScope::Document => is_touched(),
+        FindingScope::Linked(kinds) => is_touched() || changed.kinds.may_hold(kinds),
     }
-    ABSENCE_RULES.contains(&diag.rule_id.as_ref()) && changed.touches_document(path, diag.line)
 }
 
 /// Return the absolute path to the git repository root (`git rev-parse
@@ -296,6 +360,8 @@ fn parse_unified_diff(diff: &[u8]) -> ChangedLines {
                 continue;
             }
         };
+        let body = line.get(1..).unwrap_or_default();
+        out.kinds.read(current.as_deref(), body);
         if let Some(path) = current.as_ref() {
             lines.entry(path.clone()).or_default().insert(n);
         }
@@ -554,7 +620,7 @@ pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines)
 /// Otherwise returns the path unchanged.
 #[must_use]
 pub fn normalise_path(path: &Path, repo_root: &Path, base: &Path) -> PathBuf {
-    base.join(path)
+    crate::files::absolute(base, path)
         .strip_prefix(repo_root)
         .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
 }
@@ -935,14 +1001,14 @@ diff --git a/x.rs b/x.rs
             .collect()
     }
 
-    // The bench's D1: only the namespace line goes.
+    // Only the namespace line goes.
     #[test]
     fn keeps_an_absence_finding_of_a_manifest_that_lost_a_line() {
         let diff = "+++ b/cm.yaml\n@@ -4 +3,0 @@\n-  namespace: prod\n";
         let changed = parse_unified_diff(diff.as_bytes());
         let diags = vec![
             finding("cm.yaml", 2, "k8s-require-explicit-namespace"),
-            finding("cm.yaml", 2, "k8s-no-latest-image-tag"),
+            finding("cm.yaml", 2, "no-console"),
         ];
         assert_eq!(kept(diags, &changed), ["k8s-require-explicit-namespace"]);
     }
@@ -958,12 +1024,53 @@ diff --git a/x.rs b/x.rs
         assert_eq!((gaps, added), (vec![0, 2, 5], vec![6]));
     }
 
+    /// Findings on an untouched Deployment of `deploy.yaml`.
+    /// Each rule reads its own kinds elsewhere.
+    fn deployment_findings() -> Vec<Diagnostic> {
+        vec![
+            finding("deploy.yaml", 15, "k8s-non-existent-service-account"),
+            finding("deploy.yaml", 20, "k8s-env-value-from-resolves"),
+            finding("deploy.yaml", 1, "k8s-require-network-policy"),
+            finding("deploy.yaml", 1, "k8s-require-standard-labels"),
+        ]
+    }
+
+    // The Deployment's file is untouched; another loses its account.
     #[test]
-    fn absence_rules_name_registered_rules() {
-        let rules = crate::rules::all_rule_defs_static();
-        for id in ABSENCE_RULES {
-            assert!(rules.iter().any(|rule| rule.meta.id == *id), "{id}");
-        }
+    fn keeps_a_linked_finding_when_a_deleted_file_held_its_kind() {
+        let diff = "--- a/sa.yaml\n+++ /dev/null\n@@ -1,4 +0,0 @@\n\
+                    -apiVersion: v1\n-kind: ServiceAccount # The pod's.\n-metadata:\n-  name: sa\n";
+        let changed = parse_unified_diff(diff.as_bytes());
+        assert_eq!(
+            kept(deployment_findings(), &changed),
+            ["k8s-non-existent-service-account"]
+        );
+    }
+
+    // The Deployment's document is untouched; its file loses its policy.
+    #[test]
+    fn keeps_linked_findings_when_a_yaml_file_changes() {
+        let diff = "+++ b/deploy.yaml\n@@ -40,6 +39,0 @@\n\
+                    ----\n-apiVersion: networking.k8s.io/v1\n-kind: NetworkPolicy\n\
+                    -metadata:\n-  name: web\n-spec: {}\n";
+        let mut changed = parse_unified_diff(diff.as_bytes());
+        changed.markers = parse_markers(b"deploy.yaml\x0030\x00---\n", "");
+        assert_eq!(
+            kept(deployment_findings(), &changed),
+            [
+                "k8s-non-existent-service-account",
+                "k8s-env-value-from-resolves",
+                "k8s-require-network-policy"
+            ]
+        );
+    }
+
+    // A script changes; no manifest can.
+    #[test]
+    fn drops_linked_findings_when_no_manifest_changes() {
+        let diff = "+++ b/app.ts\n@@ -1 +1 @@\n-const kind = 1;\n+const kind = 2;\n";
+        let changed = parse_unified_diff(diff.as_bytes());
+        assert_eq!(kept(deployment_findings(), &changed), Vec::<String>::new());
     }
 
     // Two manifests; the change touches the second only.
@@ -1013,6 +1120,17 @@ diff --git a/x.rs b/x.rs
             Path::new("/else"),
         );
         assert_eq!(got, PathBuf::from("src/f.rs"));
+    }
+
+    // A path out of a subdirectory climbs by name.
+    #[test]
+    fn normalise_path_resolves_a_path_out_of_a_subdirectory() {
+        let got = normalise_path(
+            Path::new("../lib/f.rs"),
+            Path::new("/repo"),
+            Path::new("/repo/src"),
+        );
+        assert_eq!(got, PathBuf::from("lib/f.rs"));
     }
 
     #[test]

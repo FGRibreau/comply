@@ -4,6 +4,7 @@ mod text;
 
 use crate::diagnostic::Severity;
 use crate::rules::RuleDef;
+use crate::rules::backend::FindingScope;
 use crate::rules::meta::RuleMeta;
 use crate::rules::yaml_k8s_helpers as y;
 
@@ -22,7 +23,7 @@ pub const META: RuleMeta = RuleMeta {
 pub fn register() -> RuleDef {
     RuleDef {
         meta: META,
-        backends: crate::rules::yaml_k8s_helpers::manifest_backends(|| text::Check),
+        backends: crate::rules::yaml_k8s_helpers::manifest_backends(FindingScope::Document, || text::Check),
     }
 }
 

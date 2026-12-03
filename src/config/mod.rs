@@ -88,6 +88,18 @@ impl Config {
             .with_context(|| format!("failed to read {}", path.display()))?;
         let user: ComplyToml = toml::from_str(&user_text)
             .with_context(|| format!("failed to parse {}", path.display()))?;
+        let is_inside = |dir: &String| {
+            let mut parts = Path::new(dir).components().peekable();
+            parts.peek().is_some()
+                && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+        };
+        if let Some(dir) = user.generated.iter().find(|dir| !is_inside(dir)) {
+            anyhow::bail!(
+                "{}: `generated` entry {dir:?} must name a directory below this file, \
+                 without `..`",
+                path.display()
+            );
+        }
         let merged = merge(defaults::build_default_config(), user);
         let mut config = Self::from_raw(merged)?;
         config.dir = path.parent().map(Path::to_path_buf);
@@ -120,6 +132,19 @@ impl Config {
     #[must_use]
     pub fn entrypoints(&self) -> &[String] {
         &self.raw.entrypoints
+    }
+
+    /// The directories a tool writes, as absolute paths.
+    #[must_use]
+    pub fn generated_dirs(&self) -> Vec<PathBuf> {
+        let Some(dir) = self.dir.as_deref() else {
+            return Vec::new();
+        };
+        self.raw
+            .generated
+            .iter()
+            .map(|path| dir.join(path))
+            .collect()
     }
 
     /// The `[clippy]` table, copied as-is into the generated clippy.toml.
@@ -485,6 +510,7 @@ fn merge(mut base: ComplyToml, user: ComplyToml) -> ComplyToml {
     if !user.entrypoints.is_empty() {
         base.entrypoints = user.entrypoints;
     }
+    base.generated = user.generated;
     for (rule_id, user_rule) in user.rules {
         let entry = base.rules.entry(rule_id).or_default();
         if let Some(d) = user_rule.disabled {

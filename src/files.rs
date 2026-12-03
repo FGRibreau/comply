@@ -18,12 +18,13 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::cli::ScanMode;
+use crate::config_files::{self, Role};
+use crate::index_view::Entries;
 
 const TS_EXTENSIONS: &[&str] = &["ts", "mts", "cts"];
 const TSX_EXTENSIONS: &[&str] = &["tsx", "jsx"];
@@ -162,11 +163,7 @@ impl Language {
     /// the buffer is in scope before running the lint pass.
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?;
-        let lower_name = name.to_ascii_lowercase();
-        let is_declaration = DECLARATION_SUFFIXES
-            .iter()
-            .any(|suffix| lower_name.ends_with(suffix));
-        if is_declaration {
+        if config_files::is_declaration(path) {
             return None;
         }
         // Files with no extension (e.g. `Dockerfile`, `Dockerfile.prod`) must be
@@ -434,13 +431,10 @@ pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)
         ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
     };
     let top = git_toplevel(Path::new("."))?;
-    // `git show` lists paths from the repository root, `git diff --relative`
-    // from the working directory.
-    let base = if matches!(mode, ScanMode::Commit(_)) {
-        top.clone()
-    } else {
-        working_directory()?
-    };
+    let base = working_directory()?;
+    // git lists paths from the repository root.
+    // comply names them from the working directory.
+    let files = from_working_directory(files, &top, &base)?;
     // comply reads the configs of an ignored file too.
     let listed: Vec<PathBuf> = files
         .iter()
@@ -451,16 +445,55 @@ pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)
     if let Some(divergence) = divergence.as_mut()
         && matches!(mode, ScanMode::Staged)
     {
-        divergence.read_index(&listed)?;
+        let policy = divergence.read_index(&listed)?;
+        policy.refuse(&listed)?;
     }
     let files = drop_complyignored(files, &base, &top);
-    let files = drop_eslint_ignored(files, &working_directory()?, &base);
+    let files = drop_eslint_ignored(files, &base, &base);
     if let Some(divergence) = &divergence {
-        divergence.refuse_loosened(&listed)?;
         divergence.refuse_stale(&base, &files)?;
         divergence.refuse_decisive(&listed)?;
     }
     Ok((files, divergence))
+}
+
+/// `files`, listed from `top`, named from the directory `cwd`.
+fn from_working_directory(
+    files: Vec<SourceFile>,
+    top: &Path,
+    cwd: &Path,
+) -> Result<Vec<SourceFile>> {
+    let real_top = top
+        .canonicalize()
+        .with_context(|| format!("comply cannot resolve {}", top.display()))?;
+    let real_cwd = cwd
+        .canonicalize()
+        .context("comply cannot resolve its working directory")?;
+    let prefix = real_cwd.strip_prefix(&real_top).unwrap_or(Path::new(""));
+    Ok(files
+        .into_iter()
+        .map(|file| SourceFile {
+            path: relative_to(&file.path, prefix),
+            language: file.language,
+        })
+        .collect())
+}
+
+/// `path`, from the repository root, named from the directory `prefix`.
+fn relative_to(path: &Path, prefix: &Path) -> PathBuf {
+    let mut rest = path.components().peekable();
+    let mut ups = PathBuf::new();
+    for part in prefix.components() {
+        if rest.peek() == Some(&part) {
+            rest.next();
+        } else {
+            ups.push("..");
+        }
+    }
+    // A shared lead resolved, a mismatch climbs back out.
+    let mut shown = ups;
+    shown.extend(rest);
+    shown
 }
 
 /// The files a path scan of `path` finds.
@@ -482,29 +515,49 @@ pub fn walk(path: &Path, divergence: Option<&Divergence>) -> Result<Vec<SourceFi
     let files = drop_complyignored(files, &working_directory()?, &top);
     // A git-scoped run walks here to index files.
     // What it reads must match the judged revision.
-    let read = files.iter().map(|file| file.path.as_path());
+    // A staged run reads comply's own files from the index.
+    let is_staged = divergence.is_some_and(|divergence| divergence.is_staged);
+    let read = files
+        .iter()
+        .filter(|file| !is_staged || is_read_by_tool(file.language))
+        .map(|file| file.path.as_path());
     refuse_divergent(divergence, read, "reads them for its cross-file rules")?;
     refuse_divergent_configs(divergence, &entered)?;
     Ok(files)
 }
 
 /// What differs on disk from the revision comply judges.
-/// comply reads the disk.
-/// So no file it reads may differ.
+/// The linters comply runs read the disk.
+/// So no file they read may differ.
 pub struct Divergence {
-    /// The repository root.
+    /// The repository root, as git names it.
     top: PathBuf,
+    /// The repository root, by its real path.
+    real_top: PathBuf,
+    /// Whether comply judges the index.
+    is_staged: bool,
+    /// The judged files, as absolute paths.
+    listed: Vec<PathBuf>,
     /// The differing files, untracked ones included, as absolute paths.
     paths: FxHashSet<PathBuf>,
+    /// The untracked files among them.
+    untracked: FxHashSet<PathBuf>,
     /// Files whose changes git hides from its diff.
     /// Paths are absolute.
     hidden: FxHashSet<PathBuf>,
     /// The index entries, until a staged run reads them.
-    entries: crate::index_view::Entries,
-    /// The policy files a staged commit changes, as absolute paths.
-    loosened: Vec<PathBuf>,
-    /// What a staged commit starts from, in words.
-    base: String,
+    entries: Entries,
+    /// The entries of the judged revision.
+    judged: Entries,
+    /// The policy files tools read on disk.
+    closure: crate::staged_policy::DiskClosure,
+    /// Untracked files tools read, from the repository root.
+    /// The config says which ones a tool generates.
+    unindexed: Vec<PathBuf>,
+    /// The tracked files hashed at the start, as absolute paths.
+    checked: Vec<PathBuf>,
+    /// The index files of a staged run, with their digests.
+    index_digests: Vec<(PathBuf, Option<[u8; 32]>)>,
     /// The judged revision: the index, or a commit.
     against: String,
     /// How to make the disk match it.
@@ -551,13 +604,13 @@ impl Divergence {
             "--no-relative",
         ]);
         changed.args(rev);
-        let mut untracked = crate::index_view::git_in(top);
-        untracked.args(["ls-files", "-z", "--others", "--exclude-standard"]);
-        let mut paths = FxHashSet::default();
-        for (cmd, label) in [(changed, "git diff"), (untracked, "git ls-files --others")] {
-            let stdout = git_stdout(cmd, label)?;
-            paths.extend(git_names(&stdout)?.into_iter().map(|name| top.join(name)));
-        }
+        let mut others = crate::index_view::git_in(top);
+        others.args(["ls-files", "-z", "--others", "--exclude-standard"]);
+        let untracked: FxHashSet<PathBuf> =
+            git_paths(top, &git_stdout(others, "git ls-files --others")?).collect();
+        let mut paths: FxHashSet<PathBuf> =
+            git_paths(top, &git_stdout(changed, "git diff")?).collect();
+        paths.extend(untracked.iter().cloned());
         let entries = crate::index_view::entries(top)?;
         let filtered = crate::index_view::filtered(top, &entries)?;
         let masked = entries
@@ -567,98 +620,56 @@ impl Divergence {
         let hidden: FxHashSet<PathBuf> =
             masked.chain(filtered).map(|path| top.join(path)).collect();
         paths.extend(hidden.iter().cloned());
-        paths.extend(unseen(top, &entries, listed));
-        if paths.len() > DIVERGENT_PATHS {
+        let dirs = dirs_above(listed);
+        let judged = match rev {
+            None => entries.clone(),
+            Some(rev) => crate::index_view::tree(top, rev)?,
+        };
+        let index_digests = match rev {
+            None => index_digests(top)?,
+            Some(_) => Vec::new(),
+        };
+        let mut divergence = Self {
+            top: top.to_path_buf(),
+            real_top: top.canonicalize().unwrap_or_else(|_| top.to_path_buf()),
+            is_staged: rev.is_none(),
+            listed: listed.to_vec(),
+            paths,
+            untracked,
+            hidden,
+            entries,
+            judged,
+            closure: crate::staged_policy::on_disk(top, &dirs)?,
+            unindexed: Vec::new(),
+            checked: Vec::new(),
+            index_digests,
+            against,
+            remedy,
+        };
+        divergence.check_disk(listed, &dirs)?;
+        if divergence.paths.len() > DIVERGENT_PATHS {
             let what = format!(
-                "more than {DIVERGENT_PATHS} files differ from {against}, so comply cannot \
-                 tell which of them it reads. {remedy}"
+                "more than {DIVERGENT_PATHS} files differ from {}, so comply cannot \
+                 tell which of them it reads. {}",
+                divergence.against, divergence.remedy
             );
             return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
         }
-        Ok(Some(Self {
-            top: top.to_path_buf(),
-            paths,
-            hidden,
-            entries,
-            loosened: Vec::new(),
-            base: String::new(),
-            against,
-            remedy,
-        }))
+        Ok(Some(divergence))
     }
 
-    /// Makes the staged index what comply reads.
-    /// Also notes the policy files the commit changes.
-    fn read_index(&mut self, listed: &[PathBuf]) -> Result<()> {
-        let entries = std::mem::take(&mut self.entries);
-        let snapshot = crate::index_view::Snapshot::load(&self.top, entries, listed)?;
-        self.loosened = snapshot.changed().collect();
-        self.base = snapshot.base().describe();
-        crate::index_view::install(snapshot)?;
-        Ok(())
+    /// The path of `path` from the repository root.
+    /// A real path counts too.
+    fn inside<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.strip_prefix(&self.top)
+            .or_else(|_| path.strip_prefix(&self.real_top))
+            .ok()
     }
 
-    /// Refuses a commit changing the policy of its own files.
-    /// The config change goes alone, then the files.
-    fn refuse_loosened(&self, listed: &[PathBuf]) -> Result<()> {
-        let judged: Vec<PathBuf> = listed
-            .iter()
-            .filter(|path| !self.loosened.contains(path))
-            .cloned()
-            .collect();
-        let dirs = dirs_above(&judged);
-        let mut found: Vec<&Path> = self
-            .loosened
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|path| config_home(path).is_some_and(|dir| dirs.contains(dir)))
-            .collect();
-        if found.is_empty() {
-            return Ok(());
-        }
-        found.sort_unstable();
-        let shown: Vec<&Path> = found
-            .iter()
-            .map(|path| path.strip_prefix(&self.top).unwrap_or(path))
-            .collect();
-        let what = format!(
-            "these file(s) set the lint policy and differ from {}, and this commit also \
-             holds files they govern:{}\nA policy change must not judge its own files: \
-             commit the config change alone, then the rest",
-            self.base,
-            crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
-        );
-        Err(crate::toolchain::ToolchainError::Unusable { what }.into())
-    }
-
-    /// Refuses each of `files` whose disk copy differs.
-    /// comply reads the disk, not the scope it names.
-    fn refuse_stale(&self, base: &Path, files: &[SourceFile]) -> Result<()> {
-        let why = format!(
-            "their working-tree copy differs from {}, and the linters comply runs read the \
-             working tree. {}",
-            self.against, self.remedy
-        );
-        let gaps: Vec<(PathBuf, String)> = files
-            .iter()
-            .filter_map(|file| {
-                let path = absolute(base, &file.path);
-                if self.hidden.contains(&path) {
-                    return Some((file.path.clone(), HIDDEN_REMEDY.to_owned()));
-                }
-                self.paths
-                    .contains(&path)
-                    .then(|| (file.path.clone(), why.clone()))
-            })
-            .collect();
-        crate::toolchain::refuse_unanalyzed(&gaps)
-    }
-
-    /// Refuses the differing files comply reads to decide on `listed`.
-    /// Configs count in a listed file's directory and above.
-    /// So do the locale files beside a listed one.
-    fn refuse_decisive(&self, listed: &[PathBuf]) -> Result<()> {
-        let dirs = dirs_above(listed);
+    /// Checks the files the run reads against the judged revision.
+    /// git hashes each tracked one as it would stage it.
+    /// Untracked ones a tool reads wait for the config.
+    fn check_disk(&mut self, listed: &[PathBuf], dirs: &FxHashSet<PathBuf>) -> Result<()> {
         let locale_dirs: FxHashSet<&Path> = listed
             .iter()
             .filter(|path| is_read_beside(path))
@@ -667,23 +678,354 @@ impl Divergence {
         let is_beside = |path: &Path| {
             is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir))
         };
-        let mut found: Vec<&Path> = self
+        let tracked = self.judged.keys().map(|path| self.top.join(path));
+        let on_disk = dirs
+            .iter()
+            .filter(|dir| dir.starts_with(&self.top))
+            .flat_map(|dir| read_dir_paths(dir).chain(read_dir_paths(&dir.join(".cargo"))))
+            .filter(|path| path.symlink_metadata().is_ok_and(|meta| !meta.is_dir()));
+        let decisive: Vec<PathBuf> = tracked
+            .chain(on_disk)
+            .filter(|path| is_config_in(path, dirs) || is_beside(path))
+            .collect();
+        let members: FxHashSet<PathBuf> = self
+            .closure
+            .inside_paths()
+            .into_iter()
+            .map(|path| self.top.join(path))
+            .collect();
+        let mut read: Vec<PathBuf> = listed
+            .iter()
+            .cloned()
+            .chain(decisive)
+            .chain(members.iter().cloned())
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        let (tracked, untracked): (Vec<PathBuf>, Vec<PathBuf>) =
+            read.into_iter().partition(|path| {
+                self.inside(path)
+                    .is_some_and(|inside| self.judged.contains_key(inside))
+            });
+        for path in &untracked {
+            if members.contains(path) {
+                self.paths.remove(path);
+                self.untracked.remove(path);
+                self.unindexed
+                    .extend(self.inside(path).map(Path::to_path_buf));
+            }
+        }
+        let loose: Vec<PathBuf> = untracked
+            .into_iter()
+            .filter(|path| !members.contains(path) && !self.paths.contains(path))
+            .collect();
+        for path in self.unignored(&loose)? {
+            self.paths.insert(path.clone());
+            self.untracked.insert(path);
+        }
+        let fresh: Vec<PathBuf> = tracked
+            .iter()
+            .filter(|path| !self.paths.contains(*path))
+            .cloned()
+            .collect();
+        let differing = self.differing(&fresh)?;
+        self.paths.extend(differing.iter().cloned());
+        self.hidden.extend(differing);
+        self.checked = fresh;
+        Ok(())
+    }
+
+    /// The untracked files of `paths` no tracked `.gitignore` ignores.
+    /// Local and global excludes never count: no commit holds them.
+    fn unignored(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut dirs: FxHashSet<PathBuf> = FxHashSet::default();
+        for path in paths {
+            let inside = self.inside(path).unwrap_or(path);
+            dirs.extend(inside.ancestors().skip(1).map(Path::to_path_buf));
+        }
+        let files: FxHashMap<PathBuf, String> = dirs
+            .into_iter()
+            .filter_map(|dir| {
+                let entry = self.judged.get(&dir.join(".gitignore"))?;
+                entry.is_regular().then(|| (dir, entry.oid().to_owned()))
+            })
+            .collect();
+        let oids: FxHashSet<String> = files.values().cloned().collect();
+        let blobs = crate::index_view::Loader::new(&self.top).load(&oids)?;
+        let matchers: FxHashMap<PathBuf, Gitignore> = files
+            .into_iter()
+            .filter_map(|(dir, oid)| {
+                let mut builder = GitignoreBuilder::new(self.top.join(&dir));
+                let text = String::from_utf8_lossy(blobs.get(&oid)?).into_owned();
+                for line in text.lines() {
+                    // git skips such a line too.
+                    builder.add_line(None, line).ok();
+                }
+                Some((dir, builder.build().ok()?))
+            })
+            .collect();
+        let is_ignored = |path: &Path| {
+            let inside = self.inside(path).unwrap_or(path);
+            let full = self.top.join(inside);
+            inside.ancestors().skip(1).find_map(|dir| {
+                let decision = matchers.get(dir)?.matched_path_or_any_parents(&full, false);
+                (!decision.is_none()).then(|| decision.is_ignore())
+            })
+        };
+        Ok(paths
+            .iter()
+            .filter(|path| !is_ignored(path).unwrap_or(false))
+            .cloned()
+            .collect())
+    }
+
+    /// The tracked files of `read` whose disk copy differs.
+    /// A file the judged revision lacks counts as differing.
+    fn differing(&self, read: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut differing = Vec::new();
+        let mut hashed: Vec<(&PathBuf, &str)> = Vec::new();
+        let mut linked: Vec<(&PathBuf, &str)> = Vec::new();
+        for path in read {
+            let Some(entry) = self.inside(path).and_then(|inside| self.judged.get(inside)) else {
+                differing.push(path.clone());
+                continue;
+            };
+            let meta = path.symlink_metadata();
+            let is_file = meta.as_ref().is_ok_and(std::fs::Metadata::is_file);
+            let is_link = meta.as_ref().is_ok_and(std::fs::Metadata::is_symlink);
+            if entry.is_regular() && is_file {
+                hashed.push((path, entry.oid()));
+            } else if entry.is_link() && is_link {
+                linked.push((path, entry.oid()));
+            } else if !entry.is_gitlink() {
+                differing.push(path.clone());
+            }
+        }
+        differing.extend(self.differing_files(&hashed)?);
+        differing.extend(self.differing_links(&linked)?);
+        Ok(differing)
+    }
+
+    /// The regular files of `hashed` whose disk copy hashes otherwise.
+    fn differing_files(&self, hashed: &[(&PathBuf, &str)]) -> Result<Vec<PathBuf>> {
+        let mut input = Vec::new();
+        let mut asked = Vec::new();
+        let mut differing = Vec::new();
+        for (path, oid) in hashed {
+            let inside = self.inside(path).unwrap_or(path);
+            let bytes = inside.as_os_str().as_encoded_bytes();
+            // `--stdin-paths` reads one path per line.
+            if bytes.contains(&b'\n') {
+                differing.push((*path).clone());
+                continue;
+            }
+            input.extend_from_slice(bytes);
+            input.push(b'\n');
+            asked.push((*path, *oid));
+        }
+        if asked.is_empty() {
+            return Ok(differing);
+        }
+        let label = "git hash-object --stdin-paths";
+        let mut cmd = crate::index_view::git_in(&self.top);
+        cmd.args(["hash-object", "--stdin-paths"]);
+        let timeout = crate::runner_helpers::GIT_TIMEOUT;
+        let cap = crate::runner_helpers::OUTPUT_BYTES;
+        let ran = crate::runner_helpers::run_capped(&mut cmd, Some(input), timeout, label, cap)?;
+        let Some(output) = ran else {
+            let what = format!("{label} ran past {}s", timeout.as_secs());
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        };
+        if !output.status.success() {
+            return Err(git_failure(label, &output).into());
+        }
+        let oids: Vec<&[u8]> = output
+            .stdout
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        if oids.len() != asked.len() {
+            let what = format!(
+                "{label} hashed {} of {} files, so comply cannot tell what differs",
+                oids.len(),
+                asked.len()
+            );
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        }
+        let changed = asked
+            .iter()
+            .zip(oids)
+            .filter(|((_, oid), hashed)| oid.as_bytes() != *hashed)
+            .map(|((path, _), _)| (*path).clone());
+        differing.extend(changed);
+        Ok(differing)
+    }
+
+    /// The links of `linked` whose target differs on disk.
+    fn differing_links(&self, linked: &[(&PathBuf, &str)]) -> Result<Vec<PathBuf>> {
+        let oids: FxHashSet<String> = linked.iter().map(|(_, oid)| (*oid).to_owned()).collect();
+        let blobs = crate::index_view::Loader::new(&self.top).load(&oids)?;
+        let differing = linked.iter().filter(|(path, oid)| {
+            let target = std::fs::read_link(path).ok();
+            let bytes = target.map(|target| target.into_os_string().into_encoded_bytes());
+            bytes.as_deref() != blobs.get(*oid).map(Vec::as_slice)
+        });
+        Ok(differing.map(|(path, _)| (*path).clone()).collect())
+    }
+
+    /// Makes the staged index what comply reads.
+    /// Returns the policy the commit changes.
+    fn read_index(&mut self, listed: &[PathBuf]) -> Result<crate::staged_policy::StagedPolicy> {
+        let entries = std::mem::take(&mut self.entries);
+        let (snapshot, policy) =
+            crate::index_view::Snapshot::load(&self.top, entries, listed, &self.closure)?;
+        crate::index_view::install(snapshot)?;
+        Ok(policy)
+    }
+
+    /// Refuses each of `files` whose disk copy differs.
+    /// A link counts by its target too.
+    fn refuse_stale(&self, base: &Path, files: &[SourceFile]) -> Result<()> {
+        let by_tool = format!(
+            "their working-tree copy differs from {}, and the linters comply runs read \
+             the working tree. {}",
+            self.against, self.remedy
+        );
+        let by_comply = format!(
+            "their working-tree copy differs from {}, so what you see is not what comply \
+             judges. {}",
+            self.against, self.remedy
+        );
+        let gaps: Vec<(PathBuf, String)> = files
+            .iter()
+            .filter_map(|file| {
+                let path = absolute(base, &file.path);
+                let target = path.canonicalize().ok();
+                let is_hidden = self.hidden.contains(&path)
+                    || target
+                        .as_ref()
+                        .is_some_and(|target| self.hidden.contains(target));
+                if is_hidden {
+                    let why =
+                        format!("git hides how its working-tree copy differs: it is {HIDDEN_HOW}");
+                    return Some((file.path.clone(), why));
+                }
+                let is_stale = self.paths.contains(&path)
+                    || target
+                        .as_ref()
+                        .is_some_and(|target| self.paths.contains(target));
+                let why = if is_read_by_tool(file.language) {
+                    &by_tool
+                } else {
+                    &by_comply
+                };
+                is_stale.then(|| (file.path.clone(), why.clone()))
+            })
+            .collect();
+        crate::toolchain::refuse_unanalyzed(&gaps)
+    }
+
+    /// Refuses differing files read to decide on `listed`.
+    /// A staged run reads comply's own from the index.
+    /// Only those a tool reads then count.
+    fn refuse_decisive(&self, listed: &[PathBuf]) -> Result<()> {
+        let leaving = self.closure.leaving();
+        if !leaving.is_empty() {
+            let shown: Vec<&Path> = leaving.iter().map(Path::new).collect();
+            let what = format!(
+                "policy files a tool reads name files outside the repository, which comply \
+                 cannot check:{}\nMove those files into the repository",
+                crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
+            );
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        }
+        let named = self.closure.named_dirs();
+        if !named.is_empty() {
+            let shown: Vec<&Path> = named.iter().map(PathBuf::as_path).collect();
+            let what = format!(
+                "these directories bear the name of a file comply or a tool reads, so the \
+                 file looks present but cannot be read:{}\nRename or remove them",
+                crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
+            );
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        }
+        let dirs = dirs_above(listed);
+        let locale_dirs: FxHashSet<&Path> = listed
+            .iter()
+            .filter(|path| is_read_beside(path))
+            .filter_map(|path| path.parent())
+            .collect();
+        let members: FxHashSet<PathBuf> = self
+            .closure
+            .inside_paths()
+            .into_iter()
+            .map(|path| self.top.join(path))
+            .collect();
+        let is_read = |path: &Path| {
+            let is_beside =
+                is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir));
+            let is_comply_read = !self.is_staged && (is_config_in(path, &dirs) || is_beside);
+            is_comply_read || members.contains(path)
+        };
+        let (mut untracked, mut found): (Vec<&Path>, Vec<&Path>) = self
             .paths
             .iter()
             .map(PathBuf::as_path)
-            .filter(|path| is_config_in(path, &dirs) || is_beside(path))
-            .collect();
+            .filter(|path| is_read(path))
+            .partition(|path| self.untracked.contains(*path));
+        untracked.sort_unstable();
+        if !untracked.is_empty() {
+            let shown: Vec<&Path> = untracked
+                .iter()
+                .map(|path| self.inside(path).unwrap_or(path))
+                .collect();
+            let what = format!(
+                "comply reads these file(s) to decide what it lints and how, but git does \
+                 not track them:{}\nCommit them, or ignore them in a tracked .gitignore",
+                crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
+            );
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        }
         found.sort_unstable();
         self.refuse(&found, TO_DECIDE)
     }
 
+    /// Refuses the untracked files tools read, outside `generated` directories.
+    /// A generated file may extend the policy, never loosen it.
+    fn refuse_unindexed(&self, generated: &[PathBuf]) -> Result<()> {
+        let unindexed: FxHashSet<PathBuf> = self.unindexed.iter().cloned().collect();
+        let generated: Vec<PathBuf> = generated
+            .iter()
+            .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+            .collect();
+        let gaps: Vec<(PathBuf, String)> = self
+            .unindexed
+            .iter()
+            .filter_map(|inside| {
+                let real = self.real_top.join(inside);
+                let is_generated = generated.iter().any(|dir| real.starts_with(dir));
+                if !is_generated {
+                    return Some((inside.clone(), UNTRACKED_TOOL_READ.to_owned()));
+                }
+                let why = self.closure.loosening(inside, &unindexed, &self.listed)?;
+                Some((
+                    inside.clone(),
+                    format!("a tool reads it from a generated directory, but {why}"),
+                ))
+            })
+            .collect();
+        crate::toolchain::refuse_unanalyzed(&gaps)
+    }
+
     /// Refuses the differing configs of `dirs`.
+    /// A staged run reads its own configs from the index.
     fn refuse_configs_in(&self, dirs: &FxHashSet<PathBuf>) -> Result<()> {
         let mut found: Vec<&Path> = self
             .paths
             .iter()
             .map(PathBuf::as_path)
             .filter(|path| is_config_in(path, dirs))
+            .filter(|path| !self.is_staged || config_files::has_role(path, Role::ReadByTool))
             .collect();
         found.sort_unstable();
         self.refuse(&found, TO_DECIDE)
@@ -696,10 +1038,14 @@ impl Divergence {
         }
         let shown: Vec<&Path> = read
             .iter()
-            .map(|path| path.strip_prefix(&self.top).unwrap_or(path))
+            .map(|path| self.inside(path).unwrap_or(path))
             .collect();
         let is_hidden = read.iter().any(|path| self.hidden.contains(*path));
-        let hides = if is_hidden { HIDDEN_REMEDY } else { "" };
+        let hides = if is_hidden {
+            format!(" git hides how some of them differ: they are {HIDDEN_HOW}")
+        } else {
+            String::new()
+        };
         let what = format!(
             "these file(s) differ from {}, and comply {how}:{}\n{}{hides}",
             self.against,
@@ -710,14 +1056,149 @@ impl Divergence {
     }
 }
 
-/// The remedy for a change git hides from its diff.
-const HIDDEN_REMEDY: &str = " git hides how some of them differ: they are marked \
-     assume-unchanged or skip-worktree, or a filter attribute rewrites them. Clear the mark \
-     with `git update-index --no-assume-unchanged --no-skip-worktree`, or drop the filter";
+/// Why an untracked file a tool reads is refused.
+const UNTRACKED_TOOL_READ: &str = "a tool reads it, but git does not track it. Commit it, \
+     or list its directory under `generated` in comply.toml if a tool writes it";
+
+/// How git hides a change, and the remedy.
+const HIDDEN_HOW: &str = "marked assume-unchanged or skip-worktree, rewritten by a filter, \
+     or staged from other bytes than the disk holds. Clear the mark with \
+     `git update-index --no-assume-unchanged --no-skip-worktree`, drop the filter, then stage \
+     the file again";
+
+/// Whether an external linter reads files of `language`.
+fn is_read_by_tool(language: Language) -> bool {
+    language == Language::Rust || language.is_typescript_family()
+}
+
+/// The entry paths of `dir`; none if it is unreadable.
+pub(crate) fn read_dir_paths(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(std::result::Result::ok)
+        .map(|child| child.path())
+}
+
+/// The index files a staged commit reads, with their digests.
+/// The inherited `GIT_INDEX_FILE` comes first, then the repository's own.
+fn index_digests(top: &Path) -> Result<Vec<(PathBuf, Option<[u8; 32]>)>> {
+    let mut found: Vec<(PathBuf, Option<[u8; 32]>)> = Vec::new();
+    for is_inherited in [true, false] {
+        let mut cmd = crate::index_view::git_in(top);
+        cmd.args(["rev-parse", "--git-path", "index"]);
+        if !is_inherited {
+            cmd.env_remove("GIT_INDEX_FILE");
+        }
+        let stdout = crate::index_view::stdout_of(cmd, "git rev-parse --git-path index")?;
+        let printed = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
+        let path = top.join(crate::index_view::path_of(printed).unwrap_or_default());
+        if found.iter().all(|(known, _)| *known != path) {
+            let digest = digest_of(&path)?;
+            found.push((path, digest));
+        }
+    }
+    Ok(found)
+}
+
+/// The sha256 of the file at `path`, read in chunks.
+/// `None` when no file is there.
+fn digest_of(path: &Path) -> Result<Option<[u8; 32]>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("comply cannot read {}", path.display()));
+        }
+    };
+    let mut hasher = hmac_sha256::Hash::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .with_context(|| format!("comply cannot read {}", path.display()))?;
+        let Some(bytes) = chunk.get(..read).filter(|bytes| !bytes.is_empty()) else {
+            break;
+        };
+        hasher.update(bytes);
+    }
+    Ok(Some(hasher.finalize()))
+}
+
+/// Refuses what `Divergence::refuse_unindexed` refuses.
+/// `generated` holds absolute directories, from comply.toml.
+/// `None`, for a run judging the disk, refuses nothing.
+pub fn refuse_unindexed(divergence: Option<&Divergence>, generated: &[PathBuf]) -> Result<()> {
+    match divergence {
+        Some(divergence) => divergence.refuse_unindexed(generated),
+        None => Ok(()),
+    }
+}
+
+/// Refuses compiled sources that differ from the judged revision.
+/// Then refuses a run that changed what it judged.
+/// A build script may write the disk or the index.
+pub fn recheck<'a>(
+    divergence: Option<&Divergence>,
+    compiled: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let Some(divergence) = divergence else {
+        return Ok(());
+    };
+    let mut sources: Vec<PathBuf> = compiled
+        .into_iter()
+        .filter(|path| divergence.inside(path).is_some())
+        .map(Path::to_path_buf)
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    let (tracked, untracked): (Vec<PathBuf>, Vec<PathBuf>) =
+        sources.into_iter().partition(|path| {
+            divergence
+                .inside(path)
+                .is_some_and(|inside| divergence.judged.contains_key(inside))
+        });
+    let mut stale = divergence.differing(&tracked)?;
+    stale.extend(divergence.unignored(&untracked)?);
+    stale.sort_unstable();
+    let stale: Vec<&Path> = stale.iter().map(PathBuf::as_path).collect();
+    divergence.refuse(&stale, "had cargo compile them")?;
+    let mut changed = divergence.differing(&divergence.checked)?;
+    for (path, digest) in &divergence.index_digests {
+        if digest_of(path)? != *digest {
+            changed.push(path.clone());
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    changed.sort_unstable();
+    let shown: Vec<&Path> = changed
+        .iter()
+        .map(|path| divergence.inside(path).unwrap_or(path))
+        .collect();
+    let what = format!(
+        "these file(s) changed while comply ran, after it read them:{}\nCode the run \
+         executed, such as a build script, may have written them. Check what wrote them, \
+         then run comply again",
+        crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
+    );
+    Err(crate::toolchain::ToolchainError::Unusable { what }.into())
+}
+
+/// The absolute paths of `-z` git output, listed from `top`.
+/// A name need not be UTF-8.
+fn git_paths<'a>(top: &'a Path, stdout: &'a [u8]) -> impl Iterator<Item = PathBuf> + 'a {
+    stdout
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(crate::index_view::path_of)
+        .map(|path| top.join(path))
+}
 
 /// The directories of `listed` and their ancestors.
 /// They stop at the repository root.
-fn dirs_above(listed: &[PathBuf]) -> FxHashSet<PathBuf> {
+pub(crate) fn dirs_above(listed: &[PathBuf]) -> FxHashSet<PathBuf> {
     let mut dirs: FxHashSet<PathBuf> = FxHashSet::default();
     for dir in listed.iter().filter_map(|path| path.parent()) {
         for up in ancestors_in_repo(dir) {
@@ -728,76 +1209,6 @@ fn dirs_above(listed: &[PathBuf]) -> FxHashSet<PathBuf> {
         }
     }
     dirs
-}
-
-/// Names of files external linters read beside a judged file.
-/// comply finds them in every directory above it.
-const TOOL_READ_NAMES: &[&str] = &[
-    ".eslintignore",
-    "package.json",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-    "clippy.toml",
-    ".clippy.toml",
-];
-
-/// Name prefixes of files the external linters read.
-const TOOL_READ_PREFIXES: &[&str] = &[".oxlintrc", "oxlint.config."];
-
-/// Whether an external linter reads the file `name`.
-fn is_tool_read(name: &str) -> bool {
-    TOOL_READ_NAMES.contains(&name)
-        || TOOL_READ_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        || crate::index_view::is_tsconfig(name)
-}
-
-/// Files external linters read above `listed`.
-/// git cannot vouch for them.
-/// Ignored files never show in its diff.
-fn unseen(top: &Path, entries: &crate::index_view::Entries, listed: &[PathBuf]) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for dir in dirs_above(listed).iter().filter(|dir| dir.starts_with(top)) {
-        let Ok(children) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let named = children
-            .filter_map(std::result::Result::ok)
-            .filter(|child| child.file_type().is_ok_and(|kind| !kind.is_dir()))
-            .filter(|child| child.file_name().to_str().is_some_and(is_tool_read))
-            .map(|child| child.path());
-        let cargo = CARGO_CONFIG_NAMES
-            .iter()
-            .map(|name| dir.join(".cargo").join(name))
-            .filter(|path| path.symlink_metadata().is_ok());
-        found.extend(
-            named
-                .chain(cargo)
-                .filter(|path| !is_vouched(top, entries, path)),
-        );
-    }
-    found
-}
-
-/// Whether git compares `path` with its index copy.
-/// A link counts when it leads to a tracked file.
-fn is_vouched(top: &Path, entries: &crate::index_view::Entries, path: &Path) -> bool {
-    let tracked = |path: &Path| {
-        let inside = path.strip_prefix(top).ok()?;
-        entries.get(inside)
-    };
-    let Some(entry) = tracked(path) else {
-        return false;
-    };
-    if !entry.is_link() {
-        return true;
-    }
-    let target = path.canonicalize().ok();
-    target
-        .as_deref()
-        .and_then(tracked)
-        .is_some_and(crate::index_view::Entry::is_regular)
 }
 
 /// Refuses the differing files of `read`.
@@ -872,12 +1283,7 @@ pub fn refuse_foreign_configs(
     }
     let cwd = working_directory()?;
     let top = git_toplevel(&cwd)?;
-    // `git show` lists paths from the repository root.
-    let base = if matches!(mode, ScanMode::Commit(_)) {
-        &top
-    } else {
-        &cwd
-    };
+    let base = &cwd;
     let applied = applied.map(|dir| absolute(&cwd, &dir.join(crate::config::CONFIG_FILE_NAME)));
     let shown = |path: &Path| crate::output::path_line(path.strip_prefix(&top).unwrap_or(path));
     let applied_name = applied
@@ -918,84 +1324,23 @@ pub fn refuse_foreign_configs(
     crate::toolchain::refuse_unanalyzed(&gaps)
 }
 
-/// The files comply reads to decide, by name.
-/// Their directory does not matter.
-/// Each list comes from the code that opens files.
-const DECISION_NAMES: &[&str] = &[
-    "comply.toml",
-    ".complyignore",
-    ".ignore",
-    ".gitignore",
-    "Cargo.toml",
-    "clippy.toml",
-    ".clippy.toml",
-    "package.json",
-    "pnpm-workspace.yaml",
-    "deno.json",
-    "deno.jsonc",
-    ".eslintignore",
-    ".eslint-ignore",
-    "book.toml",
-    "schema.prisma",
-    ".env.example",
-    "wrangler.toml",
-    "wrangler.json",
-    "wrangler.jsonc",
-    ".dev.vars",
-    "_routes.json",
-    "partykit.json",
-    "registry.json",
-    "ng-package.json",
-    "BUILD.bazel",
-    "index.html",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-];
-
-/// Name prefixes of config files, whatever their extension.
-const DECISION_PREFIXES: &[&str] = &[
-    "tsconfig",
-    "jsconfig",
-    "eslint.config.",
-    ".eslintrc",
-    ".babelrc",
-    "babel.config",
-    "vite.config",
-    "vitest.config",
-    "nuxt.config",
-    "next.config",
-    "react-router.config",
-    "tailwind.config",
-    "jest.config",
-    "playwright.config",
-    "metro.config",
-    "webpack.config",
-    "rsbuild.config",
-    "rspack.config",
-    "karma.conf",
-    ".oxlintrc",
-    "oxlint.config.",
-];
-
-/// Declaration files: never linted, but read for types and imports.
-const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".d.tsx"];
-
-/// The cargo configs comply reads, inside a `.cargo` directory.
-const CARGO_CONFIG_NAMES: &[&str] = &["config", "config.toml"];
-
 /// Why comply reads a config or exclusion file.
 const TO_DECIDE: &str = "reads them to decide what it lints and how";
 
 /// Whether comply reads the config `path` in `dirs`.
 fn is_config_in(path: &Path, dirs: &FxHashSet<PathBuf>) -> bool {
-    is_decision_file(path) && config_home(path).is_some_and(|dir| dirs.contains(dir))
+    let is_home = config_home(path).is_some_and(|dir| dirs.contains(dir));
+    is_home && config_files::has_role(path, Role::Decisive)
 }
 
 /// The directory a config at `path` applies from.
 /// A cargo config applies from above its `.cargo` directory.
-fn config_home(path: &Path) -> Option<&Path> {
+pub(crate) fn config_home(path: &Path) -> Option<&Path> {
     let dir = path.parent()?;
-    if dir.ends_with(".cargo") {
+    let is_cargo_dir = dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".cargo"));
+    if is_cargo_dir {
         dir.parent()
     } else {
         Some(dir)
@@ -1005,27 +1350,12 @@ fn config_home(path: &Path) -> Option<&Path> {
 /// Whether a rule reads `path` beside a judged file.
 /// The i18n rules read every locale file of its directory.
 fn is_read_beside(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "json")
-}
-
-/// Whether `path` names a file comply reads to decide.
-fn is_decision_file(path: &Path) -> bool {
-    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    let is_cargo_config = path
-        .parent()
-        .is_some_and(|dir| dir.ends_with(".cargo") && CARGO_CONFIG_NAMES.contains(&name));
-    DECISION_NAMES.contains(&name)
-        || DECISION_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        || DECLARATION_SUFFIXES
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
-        || is_cargo_config
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
 /// `path` from `cwd`, its `.` and `..` resolved by name.
-fn absolute(cwd: &Path, path: &Path) -> PathBuf {
+pub(crate) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
     for part in cwd.join(path).components() {
         match part {
@@ -1103,8 +1433,7 @@ fn complyignore_in(dir: &Path) -> Option<Gitignore> {
 /// A staged run reads it from the index.
 fn ignore_file_in(dir: &Path, name: &str) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(dir);
-    let is_clean = crate::index_view::add_ignore_lines(&mut builder, &dir.join(name))?;
-    if !is_clean {
+    if !crate::index_view::add_ignore_lines(&mut builder, &dir.join(name)) {
         return None;
     }
     builder.build().ok()
@@ -1343,27 +1672,21 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
     found
         .into_iter()
         .filter(|found| {
-            let name = found
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or_default();
-            DECLARATION_SUFFIXES
-                .iter()
-                .any(|suffix| name.ends_with(suffix))
-                && !is_ignored_by(by_config.as_ref(), found)
+            config_files::is_declaration(found) && !is_ignored_by(by_config.as_ref(), found)
         })
         .collect()
 }
 
 /// `git diff --name-only` with the given args. Used for working-tree, staged,
 /// last-commit, and range modes.
+/// Paths come from the repository root, whatever the working directory.
 fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
     let mut cmd = Command::new("git");
     cmd.args(["--no-replace-objects", "diff"]).args(args).args([
         "-z",
         "--name-only",
         "--diff-filter=d",
-        "--relative",
+        "--no-relative",
     ]);
     capture_git_output(cmd, "git diff")
 }
@@ -1425,26 +1748,27 @@ pub(crate) fn run_git(cmd: &mut Command, label: &str) -> Result<std::process::Ou
 }
 
 /// The files comply lints among `-z` git output.
-fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
-    let names = git_names(stdout)?;
-    Ok(names
-        .into_iter()
-        .filter_map(|name| classify(Path::new(name)))
-        .collect())
-}
-
-/// The NUL-separated paths of `-z` git output.
 /// Git quotes no name there.
-/// A non-UTF-8 path bails, never corrupted by a lossy decode.
-fn git_names(stdout: &[u8]) -> Result<Vec<&str>> {
-    stdout
+/// A non-UTF-8 path bails only when comply would lint it.
+fn parse_git_output(stdout: &[u8]) -> Result<Vec<SourceFile>> {
+    let mut files = Vec::new();
+    let paths = stdout
         .split(|&byte| byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            std::str::from_utf8(entry)
-                .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")
-        })
-        .collect()
+        .filter_map(crate::index_view::path_of);
+    for path in paths {
+        let Some(file) = classify(&path) else {
+            continue;
+        };
+        if path.to_str().is_none() {
+            let what = format!(
+                "comply would lint {}, but its name is not UTF-8. Rename it",
+                path.display()
+            );
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        }
+        files.push(file);
+    }
+    Ok(files)
 }
 
 /// The language comply reads the file at `path` in.
@@ -1456,11 +1780,7 @@ pub(crate) fn language_of(path: &Path) -> Option<Language> {
 /// Returns None for unsupported extensions (silently skipped).
 fn classify(path: &Path) -> Option<SourceFile> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let lower_name = name.to_ascii_lowercase();
-    let is_declaration_file = [".d.ts", ".d.mts", ".d.cts", ".d.tsx"]
-        .iter()
-        .any(|suffix| lower_name.ends_with(suffix));
-    if is_declaration_file {
+    if config_files::is_declaration(path) {
         return None;
     }
     let is_nginx_name = name == "nginx.conf" || name.ends_with(".nginx");
@@ -1636,7 +1956,10 @@ mod tests {
             "web/eslint.config.mjs",
             "web/src/env.d.ts",
         ] {
-            assert!(is_decision_file(Path::new(path)), "{path}");
+            assert!(
+                config_files::has_role(Path::new(path), Role::Decisive),
+                "{path}"
+            );
         }
         for path in [
             "src/lib.rs",
@@ -1644,7 +1967,10 @@ mod tests {
             "config.toml",
             "web/a.ts",
         ] {
-            assert!(!is_decision_file(Path::new(path)), "{path}");
+            assert!(
+                !config_files::has_role(Path::new(path), Role::Decisive),
+                "{path}"
+            );
         }
     }
 
@@ -1744,8 +2070,10 @@ mod tests {
     #[test]
     fn parse_git_output_strict_utf8() {
         assert_eq!(parse_git_output(b"a.ts\0b.rs\0").unwrap().len(), 2);
-        // Invalid UTF-8 byte sequence — must error, not corrupt silently.
-        assert!(parse_git_output(&[0xFF, 0xFE, 0]).is_err());
+        // A judged name that is not UTF-8 errors, never corrupted.
+        assert!(parse_git_output(b"\xff\xfe.rs\0").is_err());
+        // An unjudged one is no concern of comply's.
+        assert!(parse_git_output(b"\xff\xfe\0").unwrap().is_empty());
     }
 
     // Git quotes these names, except under `-z`.

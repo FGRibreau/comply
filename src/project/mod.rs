@@ -6657,7 +6657,8 @@ impl ProjectCtx {
         // A staged run reads the index; bad lines are skipped.
         let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
         let matcher = crate::index_view::add_ignore_lines(&mut builder, &gitignore_path)
-            .and_then(|_| builder.build().ok())
+            .then(|| builder.build().ok())
+            .flatten()
             .map(Arc::new);
         if let Ok(mut map) = self.gitignore_matcher_cache.lock() {
             map.entry(dir.to_path_buf())

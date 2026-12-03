@@ -82,9 +82,12 @@ mod tests {
 
     #[test]
     fn flags_each_line_holding_a_break_outside_quotes() {
-        let yaml = "a: x\u{2029}y\nb: \"x\u{2029}y\"\nc: 'x\u{85}y'\n# x\u{2028}y\n";
-        let lines: Vec<usize> = run(yaml).iter().map(|diag| diag.line).collect();
-        assert_eq!(lines, [1, 4]);
+        // Each break: quoted twice, then plain and in a comment.
+        for mark in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            let yaml = format!("a: \"x{mark}y\"\nb: 'x{mark}y'\nc: x{mark}y\n# x{mark}y\n");
+            let lines: Vec<usize> = run(&yaml).iter().map(|diag| diag.line).collect();
+            assert_eq!(lines, [3, 4], "{mark:?}");
+        }
     }
 
     #[test]

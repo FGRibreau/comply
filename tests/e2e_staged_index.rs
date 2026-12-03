@@ -514,6 +514,34 @@ fn l1_a_config_linked_to_an_ignored_file_is_refused() {
     assert!(verdict.out.contains("comply.toml"), "{}", verdict.out);
 }
 
+// A link reads its target, whatever the target's name.
+#[cfg(unix)]
+#[test]
+fn a_config_linked_to_a_tracked_file_applies() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "config/x.toml", DISABLE_TOML);
+    std::os::unix::fs::symlink("config/x.toml", root.join("comply.toml")).unwrap();
+    git(root, &["add", "config/x.toml", "comply.toml"]);
+    git(root, &["commit", "-qm", "link"]);
+    stage(root, &[("cm.yaml", BAD_CM)]);
+    gate(root).assert_passes();
+}
+
+// ESLint ignores often live in a linked `.prettierignore`.
+#[cfg(unix)]
+#[test]
+fn a_linked_eslintignore_keeps_its_lines() {
+    let dir = ts_repo();
+    let root = dir.path();
+    write(root, ".prettierignore", "b.ts\n");
+    std::os::unix::fs::symlink(".prettierignore", root.join(".eslintignore")).unwrap();
+    git(root, &["add", ".prettierignore", ".eslintignore"]);
+    git(root, &["commit", "-qm", "ignore"]);
+    stage(root, &[("b.ts", NESTED_TERNARY)]);
+    gate(root).assert_passes();
+}
+
 // F4: an ESLint config never drops a manifest.
 
 #[test]
@@ -796,7 +824,7 @@ fn an_inherited_rustc_wrapper_never_runs() {
 
 #[cfg(unix)]
 #[test]
-fn a_rustc_wrapper_in_cargo_config_is_refused() {
+fn a_rustc_wrapper_in_cargo_config_never_runs() {
     let dir = rust_repo();
     let root = dir.path();
     let outside = TempDir::new().unwrap();
@@ -805,7 +833,7 @@ fn a_rustc_wrapper_in_cargo_config_is_refused() {
     let config = format!("[build]\nrustc-wrapper = \"{script}\"\n");
     commit(root, &[(".cargo/config.toml", &config)]);
     stage(root, &[("src/lib.rs", LEN_ZERO)]);
-    gate(root).assert_refused("build.rustc-wrapper");
+    gate(root).assert_finding("clippy::len_zero");
     assert!(!marker.exists(), "the wrapper ran");
 }
 

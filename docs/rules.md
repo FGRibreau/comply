@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2097 rules across 153 categories.
+2098 rules across 153 categories.
 
 ## Categories
 
@@ -69,7 +69,7 @@
 - [imports > testing](#imports-testing) (1 rules)
 - [jsdoc](#jsdoc) (26 rules)
 - [json](#json) (1 rules)
-- [kubernetes](#kubernetes) (60 rules)
+- [kubernetes](#kubernetes) (61 rules)
 - [lint-comments](#lint-comments) (3 rules)
 - [naming](#naming) (11 rules)
 - [nextjs](#nextjs) (24 rules)
@@ -1339,6 +1339,7 @@
 | `k8s-hpa-min-three-replicas` | HorizontalPodAutoscaler minReplicas must be at least 3 to survive node drains. | Set `spec.minReplicas: 3` (or higher) on the HorizontalPodAutoscaler. |
 | `k8s-invalid-target-ports` | Port names must conform to IANA naming: lowercase, alphanumeric, hyphens, 1-15 chars, start/end with alphanumeric. | Rename the port to match IANA conventions (e.g. `http`, `grpc`, `metrics`). |
 | `k8s-job-ttl-required` | Job manifests must set `spec.ttlSecondsAfterFinished` so completed Jobs are garbage-collected. | Add `spec.ttlSecondsAfterFinished: <seconds>` to the Job (e.g. 3600 for one hour). |
+| `k8s-json-manifest-unreadable` | kubectl reads this JSON manifest, but comply's YAML grammar reads it otherwise or not at all, so no Kubernetes rule judged it. | Write one plain JSON object per file, each key once. |
 | `k8s-min-replicas-two` | Deployments must have replicas >= 2 (or HPA minReplicas >= 2) for availability. | Set `spec.replicas: 2` or higher, or use a HorizontalPodAutoscaler with minReplicas >= 2. |
 | `k8s-mismatching-selector` | Deployment selector.matchLabels must match spec.template.metadata.labels. | Ensure spec.selector.matchLabels is a subset of spec.template.metadata.labels. |
 | `k8s-no-allow-privileged-scc` | OpenShift SecurityContextConstraints must not set allowPrivilegedContainer: true. | Set `allowPrivilegedContainer: false` on the SecurityContextConstraints, or remove the field. |

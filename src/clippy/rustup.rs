@@ -1,9 +1,9 @@
-//! Pins the toolchain cargo runs for a workspace.
+//! Picks the toolchain cargo runs for a workspace.
 //! A toolchain file above the repository must not pick it.
-//! Nor may the caller's `RUSTUP_TOOLCHAIN`.
+//! Nor may the caller's `RUSTUP_TOOLCHAIN` or `PATH`.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 use crate::output::path_line;
@@ -14,19 +14,83 @@ use crate::toolchain::ToolchainError;
 /// It prefers the first when both exist.
 const TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 
-/// Has `cmd` run the toolchain `workspace` pins.
-/// The nearest toolchain file within its repository names it.
-/// Without one, rustup's default does.
-/// Without rustup, `cmd` is left as is.
-pub(crate) fn pin_toolchain(cmd: &mut Command, workspace: &Path) -> Result<(), ToolchainError> {
+/// The toolchain cargo runs for a workspace.
+pub(crate) struct Toolchain {
+    /// rustup's name for it, unless rustup is absent.
+    pub(crate) channel: Option<String>,
+    /// The directory of its cargo and rustc.
+    bin: PathBuf,
+}
+
+impl Toolchain {
+    /// The path of its binary `name`.
+    pub(crate) fn binary(&self, name: &str) -> PathBuf {
+        self.bin
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    }
+}
+
+/// The toolchain `workspace` pins.
+/// The nearest toolchain file in its repository names it.
+/// Else rustup's default does.
+/// rustup says where it sits.
+/// Without rustup, `PATH`'s first cargo is it.
+pub(crate) fn pinned_toolchain(workspace: &Path) -> Result<Toolchain, ToolchainError> {
+    if dir_on_path("rustup").is_none() {
+        let bin = dir_on_path("cargo").ok_or_else(|| ToolchainError::Missing {
+            what: "cargo is required to lint Rust but was not found".to_owned(),
+            install_cmd: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+                .to_owned(),
+        })?;
+        return Ok(Toolchain { channel: None, bin });
+    }
     let channel = match repo_channel(workspace)? {
-        Some(channel) => Some(channel),
+        Some(channel) => channel,
         None => default_toolchain()?,
     };
-    if let Some(channel) = channel {
-        cmd.env("RUSTUP_TOOLCHAIN", channel);
-    }
-    Ok(())
+    let bin = toolchain_bin(&channel)?;
+    Ok(Toolchain {
+        channel: Some(channel),
+        bin,
+    })
+}
+
+/// The first directory of `PATH` holding the binary `name`.
+fn dir_on_path(name: &str) -> Option<PathBuf> {
+    let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find(|dir| dir.join(&binary).is_file())
+}
+
+/// The directory where rustup keeps the binaries of `channel`.
+/// rustup may first install a missing channel.
+/// Its proxy would too.
+fn toolchain_bin(channel: &str) -> Result<PathBuf, ToolchainError> {
+    let output = rustup(&["which", "--toolchain", channel, "cargo"])?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let cargo = Path::new(stdout.trim());
+    let bin = cargo
+        .parent()
+        .filter(|_| output.status.success() && cargo.is_absolute());
+    bin.map(Path::to_path_buf)
+        .ok_or_else(|| ToolchainError::Unusable {
+            what: format!(
+                "rustup found no cargo in the {channel} toolchain: {}",
+                excerpt(&output.stderr)
+            ),
+        })
+}
+
+/// Runs `rustup args`, within the probe timeout.
+/// rustup checks the caller's `RUSTUP_TOOLCHAIN`, even under `--toolchain`.
+fn rustup(args: &[&str]) -> Result<Output, ToolchainError> {
+    let mut cmd = Command::new("rustup");
+    cmd.args(args).env_remove("RUSTUP_TOOLCHAIN");
+    let label = format!("rustup {}", args.join(" "));
+    let unusable = |what: String| ToolchainError::Unusable { what };
+    run_bounded(&mut cmd, PROBE_TIMEOUT, &label)
+        .map_err(|err| unusable(format!("{err:#}")))?
+        .ok_or_else(|| unusable(format!("{label} ran past {}s", PROBE_TIMEOUT.as_secs())))
 }
 
 /// The channel of the nearest toolchain file in the repository.
@@ -100,41 +164,26 @@ fn named_by_path(path: &Path, how: &str) -> ToolchainError {
 }
 
 /// rustup's default toolchain, asked once per process.
-/// `None` when rustup is not installed.
-fn default_toolchain() -> Result<Option<String>, ToolchainError> {
-    static DEFAULT: OnceLock<Result<Option<String>, ToolchainError>> = OnceLock::new();
+fn default_toolchain() -> Result<String, ToolchainError> {
+    static DEFAULT: OnceLock<Result<String, ToolchainError>> = OnceLock::new();
     DEFAULT.get_or_init(ask_rustup_default).clone()
 }
 
 /// Runs `rustup default`.
 /// It reads neither the cwd nor `RUSTUP_TOOLCHAIN`.
-fn ask_rustup_default() -> Result<Option<String>, ToolchainError> {
-    let rustup = format!("rustup{}", std::env::consts::EXE_SUFFIX);
-    let is_installed = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&rustup).is_file()));
-    if !is_installed {
-        return Ok(None);
-    }
-    let mut cmd = Command::new(&rustup);
-    cmd.arg("default");
-    let unusable = |what: String| ToolchainError::Unusable { what };
-    let output = run_bounded(&mut cmd, PROBE_TIMEOUT, "rustup default")
-        .map_err(|err| unusable(format!("{err:#}")))?
-        .ok_or_else(|| {
-            unusable(format!(
-                "rustup default ran past {}s",
-                PROBE_TIMEOUT.as_secs()
-            ))
-        })?;
+fn ask_rustup_default() -> Result<String, ToolchainError> {
+    let output = rustup(&["default"])?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let name = stdout.split_whitespace().next();
     match name.filter(|_| output.status.success()) {
-        Some(name) => Ok(Some(name.to_owned())),
-        None => Err(unusable(format!(
-            "rustup default named no toolchain: {}. \
-             Set one with `rustup default stable`, or pin a channel in rust-toolchain.toml",
-            excerpt(&output.stderr)
-        ))),
+        Some(name) => Ok(name.to_owned()),
+        None => Err(ToolchainError::Unusable {
+            what: format!(
+                "rustup default named no toolchain: {}. \
+                 Set one with `rustup default stable`, or pin a channel in rust-toolchain.toml",
+                excerpt(&output.stderr)
+            ),
+        }),
     }
 }
 

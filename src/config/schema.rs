@@ -34,6 +34,11 @@ pub struct ComplyToml {
     /// unchanged.
     #[serde(default)]
     pub entrypoints: Vec<String>,
+    /// Directories a tool writes, such as `.nuxt`.
+    /// Their untracked configs may add to the tracked policy.
+    /// Paths are relative to this file.
+    #[serde(default)]
+    pub generated: Vec<String>,
     #[serde(default)]
     pub rules: FxHashMap<String, RuleConfig>,
     #[serde(default)]

@@ -214,29 +214,82 @@ fn a_toolchain_from_the_environment_does_not_apply() {
     assert_len_zero_found("RUSTUP_TOOLCHAIN", &run);
 }
 
-// A cargo config's compiler or wrapper is refused by key.
-// cargo-shear once ran it before that refusal.
+// A cargo config's compiler or wrapper could skip clippy.
+// None runs, from the repository or the global config.
 #[cfg(unix)]
 #[test]
-fn a_compiler_in_the_cargo_config_is_refused_by_its_key() {
+fn a_compiler_in_a_cargo_config_never_runs() {
     for key in ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"] {
-        let dir = TempDir::new().unwrap();
-        let ran = dir.path().join("ran");
-        let tool = dir.path().join("bin/tool");
-        script(&tool, &format!("touch '{}'\nexit 1", ran.display()));
-        let config = format!("[build]\n{key} = \"{}\"\n", tool.display());
-        let repo = dir.path().join("repo");
-        staged_crate(&repo, &[(".cargo/config.toml", &config)]);
-        let (code, stdout, stderr) = comply_staged(&repo, &[]);
-        assert!(!ran.exists(), "{key} ran: {stdout}{stderr}");
-        assert_eq!(code, Some(2), "{key}: {stdout}{stderr}");
-        assert!(
-            stderr.contains(&format!("(build.{key})")),
-            "{key}: {stderr}"
-        );
-        assert!(stderr.contains(".cargo/config.toml"), "{key}: {stderr}");
-        assert!(!stdout.contains("clippy::len_zero"), "{key}: {stdout}");
+        for is_global in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let ran = dir.path().join("ran");
+            let tool = dir.path().join("bin/tool");
+            script(&tool, &format!("touch '{}'\nexit 1", ran.display()));
+            let config = format!("[build]\n{key} = \"{}\"\n", tool.display());
+            let repo = dir.path().join("repo");
+            let home = dir.path().join("cargo-home");
+            let case = format!("{key}, global: {is_global}");
+            let run = if is_global {
+                fs::create_dir_all(&home).unwrap();
+                fs::write(home.join("config.toml"), &config).unwrap();
+                staged_crate(&repo, &[]);
+                comply_staged(&repo, &[("CARGO_HOME", home.as_os_str())])
+            } else {
+                staged_crate(&repo, &[(".cargo/config.toml", &config)]);
+                comply_staged(&repo, &[])
+            };
+            assert_len_zero_found(&case, &run);
+            assert!(!ran.exists(), "{case} ran: {}{}", run.1, run.2);
+        }
     }
+}
+
+// A cargo first on PATH once ran comply's passes.
+// comply runs the pinned toolchain's own binaries.
+#[cfg(unix)]
+#[test]
+fn a_cargo_first_on_path_never_runs() {
+    let dir = TempDir::new().unwrap();
+    let ran = dir.path().join("ran");
+    let bin = dir.path().join("bin");
+    for tool in ["cargo", "cargo-clippy", "clippy-driver", "rustc"] {
+        script(
+            &bin.join(tool),
+            &format!("touch '{}'\nexit 1", ran.display()),
+        );
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin).chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(dirs).unwrap();
+    let repo = dir.path().join("repo");
+    staged_crate(&repo, &[]);
+    let run = comply_staged(&repo, &[("PATH", path.as_os_str())]);
+    assert_len_zero_found("PATH", &run);
+    assert!(!ran.exists(), "a cargo on PATH ran: {}{}", run.1, run.2);
+}
+
+// A refused toolchain is not present.
+// --fix once warned, then went on to re-lint.
+#[test]
+fn a_refused_toolchain_stops_fix_with_its_reason() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let pinned = "[toolchain]\npath = \"/nonexistent/tc\"\n";
+    staged_crate(&repo, &[("rust-toolchain.toml", pinned)]);
+    let output = common::comply()
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["--fix", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("toolchain.path"), "{stderr}");
+    assert!(!stderr.contains("re-linting"), "{stderr}");
+    assert!(!stderr.contains("not found"), "{stderr}");
+    let lib = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert_eq!(lib, LEN_ZERO);
 }
 
 // A toolchain file above the repository is not its own.
@@ -298,10 +351,10 @@ fn a_toolchain_named_by_path_in_the_repository_is_refused() {
 }
 
 // oxlint --fix reached none of its files.
-// comply names the gap instead of counting a fixer run.
+// comply once warned, re-linted, then passed.
 #[cfg(unix)]
 #[test]
-fn an_oxlint_fix_run_that_left_files_out_is_named() {
+fn an_oxlint_fix_run_that_left_files_out_fails() {
     let (root, _) = common::write_ts_file("a.ts", "export const A = 1;\n");
     let bin = TempDir::new().unwrap();
     script(
@@ -323,6 +376,8 @@ fn an_oxlint_fix_run_that_left_files_out_is_named() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let gap = "oxlint --fix reached 0 of the 1 file(s)";
     assert!(stderr.contains(gap), "{stderr}");
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains("re-linting"), "{stderr}");
 }
 
 // oxlint once read the cwd's .eslintignore, unknown to comply.

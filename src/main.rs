@@ -22,6 +22,7 @@ mod clippy;
 mod clone_detection;
 mod comment_duplicate_detection;
 mod config;
+mod config_files;
 mod diagnostic;
 mod engine;
 mod explain;
@@ -43,6 +44,7 @@ mod process_group;
 mod project;
 mod rules;
 mod runner_helpers;
+mod staged_policy;
 mod telemetry;
 mod toolchain;
 mod tui;
@@ -840,6 +842,9 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     let t_config = Instant::now();
     let groups = config_groups(&mode, discovered)?;
     timings.config = t_config.elapsed();
+    for (config, _) in &groups {
+        files::refuse_unindexed(divergence.as_ref(), &config.generated_dirs())?;
+    }
 
     // --fix runs the upstream fixers (oxlint --fix, cargo clippy
     // --fix) over the discovered files BEFORE the lint pass. After
@@ -877,6 +882,8 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             &clean_files,
         ));
     }
+    // Code the run executed must not change what it judged.
+    files::recheck(divergence.as_ref(), std::iter::empty())?;
     let discovered: Vec<&SourceFile> = groups.iter().flat_map(|(_, files)| files).collect();
 
     let t_post = Instant::now();
@@ -885,13 +892,8 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     if cli.diff_only {
         let changed = changed_lines::changed_lines(&mode)?;
         paths_root = changed_lines::git_repo_root().unwrap_or(paths_root);
-        // `git show` lists paths from the root.
-        // `git diff --relative` lists them from the cwd.
-        let base = if matches!(mode, ScanMode::Commit(_)) {
-            paths_root.clone()
-        } else {
-            std::env::current_dir().unwrap_or_default()
-        };
+        // comply names discovered paths from the working directory.
+        let base = std::env::current_dir().unwrap_or_default();
         let scope: Vec<std::path::PathBuf> = discovered
             .iter()
             .map(|file| changed_lines::normalise_path(&file.path, &paths_root, &base))
@@ -1396,12 +1398,12 @@ fn lint_rust(
     // optional, since a missing one would silently under-report. Refuse to run
     // rather than report a false "clean".
     require_linter(
-        clippy::is_available(),
+        clippy::is_available()?,
         "cargo clippy is required to lint Rust but was not found",
         "rustup component add clippy",
     )?;
     require_linter(
-        cargo_shear::is_available(),
+        cargo_shear::is_available()?,
         "cargo shear is required to lint Rust but was not found",
         "cargo install cargo-shear",
     )?;

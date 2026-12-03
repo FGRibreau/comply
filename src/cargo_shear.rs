@@ -38,10 +38,12 @@ use crate::runner_helpers::{self, OUTPUT_EXCERPT_CHARS};
 pub const RULE_ID: &str = "rust-unused-dep";
 
 /// Cached availability probe for `cargo shear`.
-pub fn is_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE
+/// A toolchain comply refuses is an error naming why.
+pub fn is_available() -> Result<bool, crate::toolchain::ToolchainError> {
+    static AVAILABLE: OnceLock<Result<bool, crate::toolchain::ToolchainError>> = OnceLock::new();
+    AVAILABLE
         .get_or_init(|| crate::clippy::probe_cargo_tool("cargo-shear", &["shear", "--version"]))
+        .clone()
 }
 
 /// Run `cargo shear` on every workspace touched by `files` and return the
@@ -56,8 +58,6 @@ pub fn lint_files(
     if files.is_empty() {
         return Ok(vec![]);
     }
-    // cargo-shear runs cargo, which runs a configured compiler.
-    crate::clippy::refuse_hiding_cargo_configs()?;
     let mut diagnostics = Vec::new();
     let mut roots = FxHashSet::default();
     for f in files {

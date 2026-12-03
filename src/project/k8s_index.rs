@@ -34,6 +34,15 @@ use crate::rules::yaml_k8s_helpers as y;
 /// Default Kubernetes namespace used when `metadata.namespace` is omitted.
 const DEFAULT_NAMESPACE: &str = "default";
 
+/// Kinds whose pod template labels the index records.
+pub const POD_TEMPLATE_KINDS: &[&str] = &[
+    "Deployment",
+    "StatefulSet",
+    "DaemonSet",
+    "ReplicaSet",
+    "Job",
+];
+
 /// Snapshot of Kubernetes resources parsed across the input set. Frozen
 /// after `build` — all accessors are read-only.
 #[derive(Debug, Default)]
@@ -171,7 +180,8 @@ struct FileExtract {
 }
 
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<FileExtract> {
-    let source = std::fs::read_to_string(&file.path).ok()?;
+    // A staged run reads the index, never the disk.
+    let source = crate::index_view::read_to_string(&file.path).ok()?;
     // Every k8s manifest requires `apiVersion`; a YAML file without it
     // (lockfile, CI config) can't contribute resources, so skip the
     // tree-sitter parse entirely.
@@ -217,13 +227,11 @@ fn extract_resource(mapping: Node, source: &[u8]) -> Option<ResourceEntry> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string());
 
-    let pod_template_labels = match kind.as_str() {
-        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
-            y::descend_mapping(mapping, source, &["spec", "template", "metadata", "labels"])
-                .map(|m| extract_string_map(m, source))
-        }
-        _ => None,
-    };
+    let pod_template_labels = POD_TEMPLATE_KINDS
+        .contains(&kind.as_str())
+        .then(|| y::descend_mapping(mapping, source, &["spec", "template", "metadata", "labels"]))
+        .flatten()
+        .map(|m| extract_string_map(m, source));
 
     let service_selector = if kind == "Service" {
         y::descend_mapping(mapping, source, &["spec", "selector"])

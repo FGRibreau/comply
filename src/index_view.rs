@@ -1,15 +1,16 @@
 //! The index of a staged run, as comply reads it.
-//! Configs and judged files come from one `git cat-file --batch`.
-//! A commit changing a config with its files is refused.
+//! Configs and judged files come from `git cat-file --batch`.
+//! One run reads a bounded number of blob bytes.
 
 use anyhow::{Context, Result};
 use ignore::gitignore::GitignoreBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 
+use crate::config_files::Role;
+use crate::staged_policy::{DiskClosure, StagedPolicy};
 use crate::toolchain::ToolchainError;
 
 /// The type bits of an index mode.
@@ -22,64 +23,8 @@ const LINK_TYPE: u32 = 0o120_000;
 const GITLINK_TYPE: u32 = 0o160_000;
 /// How many links one read follows.
 const LINK_HOPS: usize = 8;
-/// The most blob bytes one staged run reads.
+/// The most blob bytes one staged run reads, in all.
 const BLOB_BYTES: u64 = crate::runner_helpers::OUTPUT_BYTES;
-
-/// Configs that are policy as a whole, by name.
-const POLICY_NAMES: &[&str] = &[
-    "comply.toml",
-    ".complyignore",
-    ".gitignore",
-    ".ignore",
-    ".eslintignore",
-    ".eslint-ignore",
-    "clippy.toml",
-    ".clippy.toml",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-];
-
-/// Name prefixes of configs that are policy as a whole.
-const POLICY_PREFIXES: &[&str] = &["eslint.config.", ".eslintrc", ".oxlintrc", "oxlint.config."];
-
-/// The cargo configs, inside a `.cargo` directory.
-const CARGO_CONFIG_NAMES: &[&str] = &["config", "config.toml"];
-
-/// Files comply itself reads from the index, by name.
-const READ_NAMES: &[&str] = &[
-    "comply.toml",
-    ".complyignore",
-    ".gitignore",
-    ".ignore",
-    ".eslintignore",
-    ".eslint-ignore",
-    "package.json",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-    "clippy.toml",
-    ".clippy.toml",
-];
-
-/// Name prefixes of files comply itself reads from the index.
-const READ_PREFIXES: &[&str] = &["eslint.config.", ".eslintrc"];
-
-/// The tsconfig keys that set its scope.
-const TSCONFIG_SCOPE_KEYS: &[&str] = &["include", "exclude", "files", "extends", "references"];
-
-/// Tsconfig compiler options that set its rigor.
-/// The prefixed ones are listed apart.
-const TSCONFIG_RIGOR_KEYS: &[&str] = &[
-    "exactOptionalPropertyTypes",
-    "skipLibCheck",
-    "checkJs",
-    "allowJs",
-];
-
-/// Prefixes of the tsconfig compiler options that set its rigor.
-const TSCONFIG_RIGOR_PREFIXES: &[&str] = &["strict", "noImplicit", "noUnchecked"];
-
-/// The package.json keys that configure a linter.
-const PACKAGE_LINT_KEYS: &[&str] = &["eslintConfig", "eslintIgnore"];
 
 /// One index entry, or one tree entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +49,7 @@ impl Entry {
     }
 
     /// Whether the entry is a submodule.
-    fn is_gitlink(&self) -> bool {
+    pub(crate) fn is_gitlink(&self) -> bool {
         self.mode & TYPE_BITS == GITLINK_TYPE
     }
 
@@ -113,14 +58,22 @@ impl Entry {
         self.is_masked
     }
 
+    /// Its object id.
+    pub(crate) fn oid(&self) -> &str {
+        &self.oid
+    }
+
     /// Whether two entries record the same content.
-    fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         self.mode == other.mode && self.oid == other.oid
     }
 }
 
 /// Entries keyed by their path from the repository root.
 pub(crate) type Entries = FxHashMap<PathBuf, Entry>;
+
+/// Blobs keyed by their object id.
+pub(crate) type Blobs = FxHashMap<String, Vec<u8>>;
 
 /// Git at `top`, blind to stat tricks and replacements.
 /// A faked stat then shows as a change.
@@ -137,12 +90,14 @@ pub(crate) fn git_in(top: &Path) -> Command {
         "-c",
         "core.untrackedCache=false",
     ]);
+    // A read must never rewrite the index it judges.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd
 }
 
 /// The stdout of the git `cmd` named `label`.
 /// The command must succeed.
-fn stdout_of(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
+pub(crate) fn stdout_of(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
     let output = crate::files::run_git(&mut cmd, label)?;
     if !output.status.success() {
         return Err(crate::files::git_failure(label, &output).into());
@@ -154,40 +109,74 @@ fn stdout_of(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
 fn malformed(label: &str, record: &[u8]) -> ToolchainError {
     let text = String::from_utf8_lossy(record);
     let what = format!(
-        "{label} printed a record comply cannot read: {}",
+        "{label} printed a record comply cannot read: {}. \
+         Check that the `git` on PATH is git itself",
         crate::output::one_line(&text)
     );
     ToolchainError::Unusable { what }
 }
 
+/// How a git listing lays out a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `ls-files -s`: the mode, the id, then the merge stage.
+    Index,
+    /// `ls-tree`: the mode, the object type, then the id.
+    Tree,
+}
+
+/// One parsed record: path, entry and merge stage.
+type Record = (PathBuf, Entry, String);
+
 /// The index entries of the repository at `top`.
+/// An index with unmerged entries is refused.
 pub(crate) fn entries(top: &Path) -> Result<Entries> {
     let label = "git ls-files -s -v";
     let mut cmd = git_in(top);
     cmd.args(["ls-files", "-z", "-s", "-v"]);
     let stdout = stdout_of(cmd, label)?;
     let mut entries = Entries::default();
+    let mut unmerged = Vec::new();
     for record in stdout.split(|&byte| byte == 0).filter(|r| !r.is_empty()) {
         let (tag, rest) = record.split_at(record.iter().position(|&b| b == b' ').unwrap_or(0));
-        let (path, entry) = parse_record(rest, label)?;
+        let (path, entry, stage) = parse_record(rest, Layout::Index, label)?;
+        if stage != "0" {
+            unmerged.push(path);
+            continue;
+        }
         let is_masked = tag == b"S" || tag.iter().all(u8::is_ascii_lowercase);
         entries.insert(path, Entry { is_masked, ..entry });
     }
-    Ok(entries)
+    if unmerged.is_empty() {
+        return Ok(entries);
+    }
+    unmerged.sort_unstable();
+    unmerged.dedup();
+    let shown: Vec<&Path> = unmerged.iter().map(PathBuf::as_path).collect();
+    let what = format!(
+        "the index holds unmerged entries, so comply cannot tell what is staged:{}\n\
+         Resolve the conflict and stage the result first",
+        crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
+    );
+    Err(ToolchainError::Unusable { what }.into())
 }
 
-/// One `<mode> <oid> <stage-or-type>\t<path>` record.
-/// The tag of `ls-files -v` is already split off.
-fn parse_record(record: &[u8], label: &str) -> Result<(PathBuf, Entry)> {
-    let text = std::str::from_utf8(record)
-        .context("git output contained non-UTF-8 bytes — paths cannot be safely processed")?;
+/// One record of `layout`, without its tag.
+/// `ls-files -v` prints that tag first.
+/// A path need not be UTF-8.
+fn parse_record(record: &[u8], layout: Layout, label: &str) -> Result<Record> {
     let fail = || malformed(label, record);
-    let (meta, path) = text.split_once('\t').ok_or_else(fail)?;
+    let tab = record
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .ok_or_else(fail)?;
+    let (meta, path) = record.split_at(tab);
+    let path = path_of(path.get(1..).unwrap_or_default()).ok_or_else(fail)?;
+    let meta = std::str::from_utf8(meta).map_err(|_| fail())?;
     let fields: Vec<&str> = meta.split_whitespace().collect();
-    // ls-tree prints a type between the mode and the id.
-    let (mode, oid) = match fields.as_slice() {
-        [mode, oid, _stage] if label.starts_with("git ls-files") => (*mode, *oid),
-        [mode, _kind, oid] => (*mode, *oid),
+    let (mode, oid, stage) = match (layout, fields.as_slice()) {
+        (Layout::Index, [mode, oid, stage]) => (*mode, *oid, *stage),
+        (Layout::Tree, [mode, _kind, oid]) => (*mode, *oid, "0"),
         _ => return Err(fail().into()),
     };
     let mode = u32::from_str_radix(mode, 8).map_err(|_| fail())?;
@@ -196,7 +185,34 @@ fn parse_record(record: &[u8], label: &str) -> Result<(PathBuf, Entry)> {
         oid: oid.to_owned(),
         is_masked: false,
     };
-    Ok((PathBuf::from(path), entry))
+    Ok((path, entry, stage.to_owned()))
+}
+
+/// The path git printed as `bytes`, whatever their encoding.
+#[cfg(unix)]
+pub(crate) fn path_of(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// The path git printed as `bytes`, if they are UTF-8.
+#[cfg(not(unix))]
+pub(crate) fn path_of(bytes: &[u8]) -> Option<PathBuf> {
+    std::str::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
+/// Every entry of the commit `sha`.
+pub(crate) fn tree(top: &Path, sha: &str) -> Result<Entries> {
+    let label = "git ls-tree -r";
+    let mut cmd = git_in(top);
+    cmd.args(["ls-tree", "-r", "-z", "--full-tree", sha]);
+    let stdout = stdout_of(cmd, label)?;
+    let mut entries = Entries::default();
+    for record in stdout.split(|&byte| byte == 0).filter(|r| !r.is_empty()) {
+        let (path, entry, _) = parse_record(record, Layout::Tree, label)?;
+        entries.insert(path, entry);
+    }
+    Ok(entries)
 }
 
 /// The entries that a filter attribute runs through.
@@ -262,7 +278,7 @@ impl Base {
 
 /// The base of a staged commit in `top`.
 /// An unborn HEAD beside other commits is an orphan branch.
-fn base_of(top: &Path) -> Result<Base> {
+pub(crate) fn base_of(top: &Path) -> Result<Base> {
     let mut head = git_in(top);
     head.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
     let output = crate::files::run_git(&mut head, "git rev-parse HEAD")?;
@@ -270,10 +286,7 @@ fn base_of(top: &Path) -> Result<Base> {
     if output.status.success() && !sha.is_empty() {
         return Ok(Base::Head(sha));
     }
-    let mut reachable = git_in(top);
-    reachable.args(["rev-list", "--all", "--max-count=1"]);
-    let commits = stdout_of(reachable, "git rev-list --all")?;
-    if commits.iter().all(u8::is_ascii_whitespace) {
+    if !has_commits(top)? {
         return Ok(Base::Empty);
     }
     let mut branch = git_in(top);
@@ -283,37 +296,26 @@ fn base_of(top: &Path) -> Result<Base> {
     Ok(Base::Orphan(name))
 }
 
-/// The policy files of the commit `sha`.
-fn policy_tree(top: &Path, sha: &str) -> Result<Entries> {
-    let label = "git ls-tree -r";
+/// Whether `top` holds a commit, reachable or not.
+/// Deleted refs and reflogs leave their commits behind.
+fn has_commits(top: &Path) -> Result<bool> {
+    let mut reachable = git_in(top);
+    reachable.args(["rev-list", "--all", "--max-count=1"]);
+    let commits = stdout_of(reachable, "git rev-list --all")?;
+    if !commits.iter().all(u8::is_ascii_whitespace) {
+        return Ok(true);
+    }
+    let label = "git cat-file --batch-all-objects";
     let mut cmd = git_in(top);
-    cmd.args(["ls-tree", "-r", "-z", "--full-tree", sha]);
-    let stdout = stdout_of(cmd, label)?;
-    let mut entries = Entries::default();
-    for record in stdout.split(|&byte| byte == 0).filter(|r| !r.is_empty()) {
-        let (path, entry) = parse_record(record, label)?;
-        if is_policy(&path) {
-            entries.insert(path, entry);
-        }
-    }
-    Ok(entries)
-}
-
-/// The blobs `oids` name, from one `git cat-file --batch`.
-fn cat_file(top: &Path, oids: &FxHashSet<String>) -> Result<FxHashMap<String, Vec<u8>>> {
-    if oids.is_empty() {
-        return Ok(FxHashMap::default());
-    }
-    let mut input = Vec::new();
-    for oid in oids {
-        input.extend_from_slice(oid.as_bytes());
-        input.push(b'\n');
-    }
-    let label = "git cat-file --batch";
-    let mut cmd = git_in(top);
-    cmd.args(["cat-file", "--batch"]);
+    cmd.args([
+        "cat-file",
+        "--batch-all-objects",
+        "--unordered",
+        "--batch-check=%(objecttype)",
+    ]);
     let timeout = crate::runner_helpers::GIT_TIMEOUT;
-    let ran = crate::runner_helpers::run_capped(&mut cmd, Some(input), timeout, label, BLOB_BYTES)?;
+    let cap = crate::runner_helpers::OUTPUT_BYTES;
+    let ran = crate::runner_helpers::run_capped(&mut cmd, None, timeout, label, cap)?;
     let Some(output) = ran else {
         let what = format!("{label} ran past {}s", timeout.as_secs());
         return Err(ToolchainError::Unusable { what }.into());
@@ -321,13 +323,67 @@ fn cat_file(top: &Path, oids: &FxHashSet<String>) -> Result<FxHashMap<String, Ve
     if !output.status.success() {
         return Err(crate::files::git_failure(label, &output).into());
     }
-    parse_batch(&output.stdout, label)
+    Ok(output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .any(|kind| kind == b"commit"))
+}
+
+/// Loads blobs within the run's byte budget.
+#[derive(Debug)]
+pub(crate) struct Loader {
+    /// The repository root.
+    top: PathBuf,
+    /// The blob bytes the run may still read.
+    remaining: u64,
+}
+
+impl Loader {
+    /// A loader for `top`, with the whole budget.
+    pub(crate) fn new(top: &Path) -> Self {
+        Self {
+            top: top.to_path_buf(),
+            remaining: BLOB_BYTES,
+        }
+    }
+
+    /// The blobs `oids` name, from one `git cat-file --batch`.
+    /// Past the budget, the run fails rather than judge less.
+    pub(crate) fn load(&mut self, oids: &FxHashSet<String>) -> Result<Blobs> {
+        if oids.is_empty() {
+            return Ok(Blobs::default());
+        }
+        let mut input = Vec::new();
+        for oid in oids {
+            input.extend_from_slice(oid.as_bytes());
+            input.push(b'\n');
+        }
+        let label = "git cat-file --batch";
+        let mut cmd = git_in(&self.top);
+        cmd.args(["cat-file", "--batch"]);
+        let timeout = crate::runner_helpers::GIT_TIMEOUT;
+        let cap = self.remaining;
+        let ran = crate::runner_helpers::run_capped(&mut cmd, Some(input), timeout, label, cap)
+            .with_context(|| {
+                format!("a staged run reads at most {BLOB_BYTES} bytes of blobs from the index")
+            })?;
+        let Some(output) = ran else {
+            let what = format!("{label} ran past {}s", timeout.as_secs());
+            return Err(ToolchainError::Unusable { what }.into());
+        };
+        if !output.status.success() {
+            return Err(crate::files::git_failure(label, &output).into());
+        }
+        let read = u64::try_from(output.stdout.len()).unwrap_or(u64::MAX);
+        self.remaining = self.remaining.saturating_sub(read);
+        parse_batch(&output.stdout, label)
+    }
 }
 
 /// The blobs of a `git cat-file --batch` output.
 /// A missing object is refused: comply would judge nothing.
-fn parse_batch(stdout: &[u8], label: &str) -> Result<FxHashMap<String, Vec<u8>>> {
-    let mut blobs = FxHashMap::default();
+fn parse_batch(stdout: &[u8], label: &str) -> Result<Blobs> {
+    let mut blobs = Blobs::default();
     let mut rest = stdout;
     while !rest.is_empty() {
         let end = rest
@@ -352,169 +408,73 @@ fn parse_batch(stdout: &[u8], label: &str) -> Result<FxHashMap<String, Vec<u8>>>
 }
 
 /// The file name of `path`, or an empty one.
-fn name_of(path: &Path) -> &str {
+pub(crate) fn name_of(path: &Path) -> &str {
     path.file_name()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default()
 }
 
-/// Whether `path` is a cargo config.
-fn is_cargo_config(path: &Path) -> bool {
-    let is_in_cargo_dir = path.parent().is_some_and(|dir| dir.ends_with(".cargo"));
-    is_in_cargo_dir && CARGO_CONFIG_NAMES.contains(&name_of(path))
-}
-
-/// Whether any change to `path` changes the lint policy.
-fn is_whole_policy(path: &Path) -> bool {
-    let name = name_of(path);
-    POLICY_NAMES.contains(&name)
-        || POLICY_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        || is_cargo_config(path)
-}
-
-/// Whether some sections of `path` set the lint policy.
-fn is_sectioned(path: &Path) -> bool {
-    let name = name_of(path);
-    name == "Cargo.toml" || name == "package.json" || is_tsconfig(name)
-}
-
-/// Whether `name` is a TypeScript or JavaScript project config.
-pub(crate) fn is_tsconfig(name: &str) -> bool {
-    let is_named = name.starts_with("tsconfig") || name.starts_with("jsconfig");
-    is_named && (name.ends_with(".json") || name.ends_with(".jsonc"))
-}
-
-/// Whether `path` sets the lint policy, wholly or in part.
-fn is_policy(path: &Path) -> bool {
-    is_whole_policy(path) || is_sectioned(path)
-}
-
-/// Whether comply itself reads `path` from the index.
-fn is_read_from_index(path: &Path) -> bool {
-    let name = name_of(path);
-    READ_NAMES.contains(&name)
-        || READ_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-        || is_cargo_config(path)
-}
-
-/// The lint and scope sections the manifest `name` holds.
-/// Text that does not parse gives `None`.
-fn policy_of(name: &str, text: &[u8]) -> Option<serde_json::Value> {
-    let text = std::str::from_utf8(text).ok()?;
-    let mut kept = serde_json::Map::new();
-    if name == "Cargo.toml" {
-        let table: toml::Table = toml::from_str(text).ok()?;
-        let workspace = table.get("workspace").and_then(|value| value.get("lints"));
-        for (key, value) in [
-            ("lints", table.get("lints")),
-            ("workspace.lints", workspace),
-        ] {
-            if let Some(value) = value {
-                kept.insert(key.to_owned(), serde_json::to_value(value).ok()?);
-            }
-        }
-        return Some(serde_json::Value::Object(kept));
-    }
-    let parsed = crate::project::parse_jsonc(text)?;
-    if name == "package.json" {
-        for key in PACKAGE_LINT_KEYS {
-            if let Some(value) = parsed.get(key) {
-                kept.insert((*key).to_owned(), value.clone());
-            }
-        }
-        return Some(serde_json::Value::Object(kept));
-    }
-    for key in TSCONFIG_SCOPE_KEYS {
-        if let Some(value) = parsed.get(key) {
-            kept.insert((*key).to_owned(), value.clone());
-        }
-    }
-    let options = parsed
-        .get("compilerOptions")
-        .and_then(|value| value.as_object());
-    for (key, value) in options.into_iter().flatten() {
-        let is_rigor = TSCONFIG_RIGOR_KEYS.contains(&key.as_str())
-            || TSCONFIG_RIGOR_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix));
-        if is_rigor {
-            kept.insert(format!("compilerOptions.{key}"), value.clone());
-        }
-    }
-    Some(serde_json::Value::Object(kept))
+/// The blobs a snapshot holds, and its loading budget.
+#[derive(Debug)]
+struct Loaded {
+    /// The loaded blobs.
+    blobs: Blobs,
+    /// Loads the blobs a read misses.
+    loader: Loader,
 }
 
 /// The index of a staged run, with blobs comply reads.
+#[derive(Debug)]
 pub(crate) struct Snapshot {
     /// The repository root.
     top: PathBuf,
+    /// The working directory relative paths start from.
+    cwd: PathBuf,
     /// The index entries.
     entries: Entries,
-    /// The loaded blobs, by object id.
-    /// A walk adds the files it reads.
-    blobs: RwLock<FxHashMap<String, Vec<u8>>>,
-    /// What the commit starts from.
-    base: Base,
-    /// The policy files the commit changes, from the root.
-    changed: Vec<PathBuf>,
+    /// The loaded blobs; a walk or a read adds more.
+    loaded: RwLock<Loaded>,
 }
 
 impl Snapshot {
-    /// The staged snapshot of `top`, with the blobs of `judged`.
-    /// `judged` holds absolute paths.
-    pub(crate) fn load(top: &Path, entries: Entries, judged: &[PathBuf]) -> Result<Self> {
-        let base = base_of(top)?;
-        let base_entries = match &base {
-            Base::Head(sha) => policy_tree(top, sha)?,
-            Base::Orphan(_) | Base::Empty => Entries::default(),
-        };
-        let mut wanted: FxHashSet<String> = FxHashSet::default();
-        for (path, entry) in &entries {
-            if !entry.is_gitlink() && is_read_from_index(path) {
-                wanted.insert(entry.oid.clone());
-            }
-        }
-        for path in judged.iter().filter_map(|path| path.strip_prefix(top).ok()) {
-            if let Some(entry) = entries.get(path).filter(|entry| !entry.is_gitlink()) {
-                wanted.insert(entry.oid.clone());
-            }
-        }
-        let differing = differing_policies(&entries, &base_entries);
-        for path in differing.iter().filter(|path| is_sectioned(path)) {
-            let sides = [entries.get(path), base_entries.get(path)];
-            wanted.extend(sides.into_iter().flatten().map(|entry| entry.oid.clone()));
-        }
-        let blobs = cat_file(top, &wanted)?;
-        let changed = if base == Base::Empty {
-            Vec::new()
-        } else {
-            loosened(&differing, [&entries, &base_entries], &blobs)
-        };
-        Ok(Self {
+    /// The staged snapshot of `top`, and the commit's policy changes.
+    /// `judged` holds absolute paths; `disk` is what tools read.
+    pub(crate) fn load(
+        top: &Path,
+        entries: Entries,
+        judged: &[PathBuf],
+        disk: &DiskClosure,
+    ) -> Result<(Self, StagedPolicy)> {
+        let cwd = std::env::current_dir().context("comply cannot read its working directory")?;
+        let mut loader = Loader::new(top);
+        let mut blobs = Blobs::default();
+        let policy = StagedPolicy::of(top, &entries, judged, disk, &mut loader, &mut blobs)?;
+        let read = entries
+            .iter()
+            .filter(|(path, _)| crate::config_files::has_role(path, Role::ReadByComply))
+            .map(|(_, entry)| entry);
+        let judged = judged
+            .iter()
+            .filter_map(|path| path.strip_prefix(top).ok())
+            .filter_map(|path| entries.get(path));
+        let wanted: FxHashSet<String> = read
+            .chain(judged)
+            .filter(|entry| !entry.is_gitlink() && !blobs.contains_key(&entry.oid))
+            .map(|entry| entry.oid.clone())
+            .collect();
+        blobs.extend(loader.load(&wanted)?);
+        let snapshot = Self {
             top: top.to_path_buf(),
+            cwd,
             entries,
-            blobs: RwLock::new(blobs),
-            base,
-            changed,
-        })
-    }
-
-    /// The policy files the commit changes, as absolute paths.
-    pub(crate) fn changed(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.changed.iter().map(|path| self.top.join(path))
-    }
-
-    /// What the commit starts from.
-    pub(crate) fn base(&self) -> &Base {
-        &self.base
+            loaded: RwLock::new(Loaded { blobs, loader }),
+        };
+        Ok((snapshot, policy))
     }
 
     /// `path` from the repository root, if it lies inside.
     fn relative(&self, path: &Path) -> Option<PathBuf> {
-        let cwd = std::env::current_dir().ok()?;
-        let absolute = lexical(&cwd.join(path));
+        let absolute = lexical(&self.cwd.join(path));
         if let Ok(inside) = absolute.strip_prefix(&self.top) {
             return Some(inside.to_path_buf());
         }
@@ -539,19 +499,13 @@ impl Snapshot {
                 let why = format!("{} is a submodule", shown());
                 return Err(std::io::Error::new(std::io::ErrorKind::IsADirectory, why));
             }
-            let blobs = self.blobs.read().map_err(|_| poisoned())?;
-            let Some(blob) = blobs.get(&entry.oid) else {
-                let why = format!("comply did not load {} from the index", shown());
-                return Err(std::io::Error::other(why));
-            };
+            let blob = self.blob(entry, &inside)?;
             if !entry.is_link() {
-                return Ok(blob.clone());
+                return Ok(blob);
             }
-            let target = PathBuf::from(String::from_utf8_lossy(blob).into_owned());
-            drop(blobs);
-            let target = target.as_path();
+            let target = path_of(&blob).unwrap_or_default();
             let dir = inside.parent().map(Path::to_path_buf).unwrap_or_default();
-            inside = lexical(&dir.join(target));
+            inside = lexical(&dir.join(&target));
             let is_escaping = target.is_absolute() || inside.starts_with("..");
             if is_escaping {
                 let why = format!("{} links outside the repository", shown());
@@ -562,38 +516,68 @@ impl Snapshot {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
     }
 
+    /// The blob of `entry`, at `inside`, loaded if missing.
+    fn blob(&self, entry: &Entry, inside: &Path) -> std::io::Result<Vec<u8>> {
+        let loaded = self.loaded.read().map_err(|_| poisoned())?;
+        if let Some(blob) = loaded.blobs.get(&entry.oid) {
+            return Ok(blob.clone());
+        }
+        drop(loaded);
+        let mut loaded = self.loaded.write().map_err(|_| poisoned())?;
+        let wanted = FxHashSet::from_iter([entry.oid.clone()]);
+        let more = loaded.loader.load(&wanted).map_err(|error| {
+            let why = format!(
+                "comply cannot read {} (blob {}) from the index: {error:#}",
+                inside.display(),
+                entry.oid
+            );
+            std::io::Error::other(why)
+        })?;
+        loaded.blobs.extend(more);
+        loaded.blobs.get(&entry.oid).cloned().ok_or_else(|| {
+            let why = format!(
+                "git cat-file gave no blob {} for {}",
+                entry.oid,
+                inside.display()
+            );
+            std::io::Error::other(why)
+        })
+    }
+
     /// Loads the unloaded blobs of `paths`, in one batch.
     fn load_blobs(&self, paths: &[PathBuf]) -> Result<()> {
-        let loaded = self.blobs.read().map_err(|_| poisoned())?;
+        let mut loaded = self.loaded.write().map_err(|_| poisoned())?;
         let wanted: FxHashSet<String> = paths
             .iter()
             .filter_map(|path| self.relative(path))
             .filter_map(|inside| self.entries.get(&inside))
-            .filter(|entry| entry.is_regular() && !loaded.contains_key(&entry.oid))
+            .filter(|entry| entry.is_regular() && !loaded.blobs.contains_key(&entry.oid))
             .map(|entry| entry.oid.clone())
             .collect();
-        drop(loaded);
-        let blobs = cat_file(&self.top, &wanted)?;
-        self.blobs.write().map_err(|_| poisoned())?.extend(blobs);
+        let more = loaded.loader.load(&wanted)?;
+        loaded.blobs.extend(more);
         Ok(())
     }
 
-    /// Whether the index holds a file or link at `path`.
+    /// Whether comply finds a file or link at `path`.
+    /// Outside the repository, the disk answers.
     fn holds(&self, path: &Path) -> bool {
-        self.relative(path)
-            .and_then(|inside| self.entries.get(&inside))
+        let Some(inside) = self.relative(path) else {
+            return path.is_file();
+        };
+        self.entries
+            .get(&inside)
             .is_some_and(|entry| !entry.is_gitlink())
     }
 
     /// The indexed files under `root`, in `root`'s form.
-    /// A masked file the checkout left out is skipped.
+    /// A masked file the checkout left out counts too.
     fn files_under(&self, root: &Path) -> Option<Vec<PathBuf>> {
         let below = self.relative(&root.join("."))?;
         let mut files: Vec<PathBuf> = self
             .entries
             .iter()
             .filter(|(path, entry)| entry.is_regular() && path.starts_with(&below))
-            .filter(|(path, entry)| !entry.is_masked || self.top.join(path).exists())
             .filter_map(|(path, _)| path.strip_prefix(&below).ok())
             .map(|path| root.join(path))
             .collect();
@@ -602,56 +586,13 @@ impl Snapshot {
     }
 }
 
-/// Of `differing`, the policy files whose policy changed.
-/// `sides` holds the index entries, then the base ones.
-fn loosened(
-    differing: &[PathBuf],
-    sides: [&Entries; 2],
-    blobs: &FxHashMap<String, Vec<u8>>,
-) -> Vec<PathBuf> {
-    let [staged, committed] = sides;
-    differing
-        .iter()
-        .filter(|path| {
-            if is_whole_policy(path) {
-                return true;
-            }
-            let name = name_of(path);
-            let policy = |entry: Option<&Entry>| match entry {
-                None => Some(serde_json::Value::Object(serde_json::Map::new())),
-                Some(entry) => blobs.get(&entry.oid).and_then(|blob| policy_of(name, blob)),
-            };
-            let after = policy(staged.get(*path));
-            after.is_none() || after != policy(committed.get(*path))
-        })
-        .cloned()
-        .collect()
-}
-
 /// The lock on the loaded blobs was poisoned.
 fn poisoned() -> std::io::Error {
     std::io::Error::other("a thread panicked while comply loaded the index")
 }
 
-/// The policy files whose entry differs between `index` and `base`.
-fn differing_policies(index: &Entries, base: &Entries) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = index
-        .keys()
-        .filter(|path| is_policy(path))
-        .chain(base.keys())
-        .filter(|path| match (index.get(*path), base.get(*path)) {
-            (Some(staged), Some(committed)) => !staged.is_same(committed),
-            _ => true,
-        })
-        .cloned()
-        .collect();
-    paths.sort_unstable();
-    paths.dedup();
-    paths
-}
-
 /// `path` with its `.` and `..` resolved by name.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
     for part in path.components() {
         match part {
@@ -696,11 +637,10 @@ pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
 
 /// Appends the text comply judges at `path` to `buf`.
 pub(crate) fn read_into(path: &Path, buf: &mut String) -> std::io::Result<()> {
-    if STAGED.get().is_none() {
-        let mut file = std::fs::File::open(path)?;
-        return file.read_to_string(buf).map(drop);
-    }
-    buf.push_str(&read_to_string(path)?);
+    let bytes = read(path)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    buf.push_str(text);
     Ok(())
 }
 
@@ -713,18 +653,20 @@ pub(crate) fn is_file(path: &Path) -> bool {
 }
 
 /// Adds the ignore file lines at `path` to `builder`.
-/// `None` without a readable file; else whether every line parsed.
-pub(crate) fn add_ignore_lines(builder: &mut GitignoreBuilder, path: &Path) -> Option<bool> {
+/// Like a walk, it skips lines that fail to parse.
+/// Whether a readable file was there.
+pub(crate) fn add_ignore_lines(builder: &mut GitignoreBuilder, path: &Path) -> bool {
     if !is_file(path) {
-        return None;
+        return false;
     }
-    let text = read_to_string(path).ok()?;
-    let mut is_clean = true;
+    let Ok(text) = read_to_string(path) else {
+        return false;
+    };
     for line in text.lines() {
-        let did_parse = builder.add_line(Some(path.to_path_buf()), line).is_ok();
-        is_clean = is_clean && did_parse;
+        // The `ignore` crate skips such a line too.
+        builder.add_line(Some(path.to_path_buf()), line).ok();
     }
-    Some(is_clean)
+    true
 }
 
 /// Files a staged run walks under `root`, from the index.
@@ -754,6 +696,27 @@ mod tests {
         }
     }
 
+    /// A snapshot of `files`, its blobs loaded, rooted at `top`.
+    /// Each file is a path, a mode and its bytes.
+    fn snapshot(top: &Path, files: &[(&str, u32, &[u8])]) -> Snapshot {
+        let mut entries = Entries::default();
+        let mut blobs = Blobs::default();
+        for (index, (path, mode, bytes)) in files.iter().enumerate() {
+            let oid = format!("oid{index}");
+            entries.insert(PathBuf::from(path), entry(*mode, &oid));
+            blobs.insert(oid, bytes.to_vec());
+        }
+        Snapshot {
+            top: top.to_path_buf(),
+            cwd: top.to_path_buf(),
+            entries,
+            loaded: RwLock::new(Loaded {
+                blobs,
+                loader: Loader::new(top),
+            }),
+        }
+    }
+
     #[test]
     fn a_batch_output_splits_into_blobs() {
         let out = b"aa blob 3\nabc\nbb blob 0\n\n";
@@ -765,68 +728,80 @@ mod tests {
 
     #[test]
     fn ls_files_and_ls_tree_records_parse() {
-        let (path, staged) = parse_record(b" 100644 ab 0\tsrc/a.ts", "git ls-files").expect("ok");
+        let record = b" 100644 ab 0\tsrc/a.ts";
+        let (path, staged, stage) = parse_record(record, Layout::Index, "ls").expect("ok");
         assert_eq!(path, PathBuf::from("src/a.ts"));
         assert_eq!(staged, entry(0o100_644, "ab"));
-        let (_, link) = parse_record(b"120000 blob cd\tcomply.toml", "git ls-tree").expect("ok");
+        assert_eq!(stage, "0");
+        let record = b"120000 blob cd\tcomply.toml";
+        let (_, link, _) = parse_record(record, Layout::Tree, "ls").expect("ok");
         assert!(link.is_link());
+        assert!(parse_record(record, Layout::Index, "ls").is_err());
     }
 
     #[test]
-    fn only_lint_sections_of_a_manifest_are_policy() {
-        let cargo = policy_of("Cargo.toml", b"[package]\nname = \"a\"\n").expect("parses");
-        let more = b"[package]\nname = \"a\"\n[dependencies]\nb = \"1\"\n";
-        assert_eq!(policy_of("Cargo.toml", more), Some(cargo.clone()));
-        let lints = b"[package]\nname = \"a\"\n[lints.clippy]\nall = \"allow\"\n";
-        assert_ne!(policy_of("Cargo.toml", lints), Some(cargo));
-        let strict = br#"{"compilerOptions": {"strict": true, "baseUrl": "."}}"#;
-        let aliased = br#"{"compilerOptions": {"strict": true, "paths": {"@/*": ["x"]}}}"#;
-        assert_eq!(
-            policy_of("tsconfig.json", strict),
-            policy_of("tsconfig.json", aliased)
+    fn a_read_follows_links_inside_the_index() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path();
+        let view = snapshot(
+            top,
+            &[
+                ("comply.toml", LINK_TYPE, b"config/x.toml"),
+                ("config/x.toml", REGULAR_TYPE, b"policy"),
+                ("out.toml", LINK_TYPE, b"../elsewhere.toml"),
+                ("sub", GITLINK_TYPE, b""),
+                ("loop", LINK_TYPE, b"loop"),
+            ],
         );
-        let loose = br#"{"compilerOptions": {"strict": false}}"#;
-        assert_ne!(
-            policy_of("tsconfig.json", strict),
-            policy_of("tsconfig.json", loose)
-        );
-        let bumped = br#"{"name": "a", "version": "2.0.0"}"#;
-        let linted = br#"{"name": "a", "eslintConfig": {"rules": {}}}"#;
-        assert_ne!(
-            policy_of("package.json", bumped),
-            policy_of("package.json", linted)
-        );
+        let read = view.read(&top.join("comply.toml")).expect("read");
+        assert_eq!(read, b"policy");
+        let kind = |path: &str| view.read(&top.join(path)).map_err(|error| error.kind());
+        assert_eq!(kind("out.toml"), Err(std::io::ErrorKind::InvalidData));
+        assert_eq!(kind("sub"), Err(std::io::ErrorKind::IsADirectory));
+        assert_eq!(kind("loop"), Err(std::io::ErrorKind::InvalidData));
+        assert_eq!(kind("none.toml"), Err(std::io::ErrorKind::NotFound));
     }
 
     #[test]
-    fn only_changed_policy_files_differ() {
-        let mut index = Entries::default();
-        let mut base = Entries::default();
-        index.insert("comply.toml".into(), entry(0o100_644, "a"));
-        base.insert("comply.toml".into(), entry(0o100_644, "a"));
-        index.insert("sub/comply.toml".into(), entry(0o100_644, "b"));
-        index.insert("src/lib.rs".into(), entry(0o100_644, "c"));
-        base.insert(".complyignore".into(), entry(0o100_644, "d"));
-        let differing = differing_policies(&index, &base);
-        let expected: Vec<PathBuf> = vec![".complyignore".into(), "sub/comply.toml".into()];
-        assert_eq!(differing, expected);
+    fn outside_the_repository_the_disk_answers() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path().join("repo");
+        let outside = dir.path().join("rust-toolchain.toml");
+        std::fs::write(&outside, "disk").expect("written");
+        let view = snapshot(
+            &top,
+            &[("a.ts", REGULAR_TYPE, b"x"), ("sub", GITLINK_TYPE, b"")],
+        );
+        assert!(view.holds(&outside));
+        assert_eq!(view.read(&outside).expect("read"), b"disk");
+        assert!(view.holds(&top.join("a.ts")));
+        assert!(!view.holds(&top.join("sub")));
+        assert!(!view.holds(&top.join("b.ts")));
     }
 
     #[test]
-    fn policy_names_cover_configs_and_skip_sources() {
-        for path in [
-            "comply.toml",
-            "a/.eslintrc.json",
-            ".cargo/config.toml",
-            "rust-toolchain",
-        ] {
-            assert!(is_whole_policy(Path::new(path)), "{path}");
+    fn a_walk_lists_regular_files_and_present_masked_ones() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path();
+        std::fs::create_dir_all(top.join("web")).expect("created");
+        std::fs::write(top.join("web/kept.ts"), "x").expect("written");
+        let mut view = snapshot(
+            top,
+            &[
+                ("web/a.ts", REGULAR_TYPE, b"x"),
+                ("web/kept.ts", REGULAR_TYPE, b"x"),
+                ("web/gone.ts", REGULAR_TYPE, b"x"),
+                ("web/link.ts", LINK_TYPE, b"a.ts"),
+                ("other/b.ts", REGULAR_TYPE, b"x"),
+            ],
+        );
+        for path in ["web/kept.ts", "web/gone.ts"] {
+            if let Some(found) = view.entries.get_mut(Path::new(path)) {
+                found.is_masked = true;
+            }
         }
-        for path in ["Cargo.toml", "web/tsconfig.app.json", "package.json"] {
-            assert!(is_sectioned(Path::new(path)), "{path}");
-        }
-        for path in ["src/lib.rs", "config.toml", "tsconfig.tsbuildinfo"] {
-            assert!(!is_policy(Path::new(path)), "{path}");
-        }
+        let walked = view.files_under(&top.join("web")).expect("inside");
+        let expected = [top.join("web/a.ts"), top.join("web/kept.ts")];
+        assert_eq!(walked, expected);
     }
 }

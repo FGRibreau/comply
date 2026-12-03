@@ -30,7 +30,7 @@ pub fn apply_fixes(
     config: &Config,
     divergence: Option<&Divergence>,
 ) -> Result<usize> {
-    let mut runs = 0;
+    let mut runs: usize = 0;
     let ts_files: Vec<&SourceFile> = discovered
         .iter()
         .filter(|f| f.language.is_typescript_family())
@@ -39,17 +39,17 @@ pub fn apply_fixes(
         .iter()
         .filter(|f| f.language == Language::Rust)
         .collect();
-    let is_clippy_fixing = !rs_files.is_empty() && crate::clippy::is_available();
+    let is_clippy_fixing = !rs_files.is_empty() && crate::clippy::is_available()?;
     // Refused before any fixer writes.
     if is_clippy_fixing {
         refuse_divergent_crates(&rs_files, divergence)?;
     }
 
+    // A failed or partial oxlint fix fails `--fix`.
+    // The lint fails the same way.
     if !ts_files.is_empty() && crate::oxlint::is_available() {
-        match run_oxlint_fix(&ts_files, config) {
-            Ok(()) => runs += 1,
-            Err(e) => warn(&format!("oxlint --fix failed: {e:#}")),
-        }
+        run_oxlint_fix(&ts_files, config)?;
+        runs = runs.saturating_add(1);
     }
 
     if is_clippy_fixing {
@@ -205,7 +205,7 @@ fn refuse_divergent_crates(files: &[&SourceFile], divergence: Option<&Divergence
 /// distinct workspace touched by the input files, on the packages that
 /// own them. Returns the successful invocation count.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
-    crate::clippy::refuse_hiding_cargo_configs()?;
+    crate::clippy::refuse_lint_level_rustflags()?;
     let mut runs = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<&Path> = Vec::new();
@@ -254,7 +254,7 @@ fn invoke_clippy_fix(
 ) -> Result<()> {
     let manifest = workspace.join("Cargo.toml");
     let mut cmd = crate::clippy::cargo_command("cargo-clippy", &["clippy"], workspace)?;
-    cmd.args(packages).args(crate::clippy::NO_WRAPPERS);
+    cmd.args(packages);
     cmd.args([
         "--fix",
         // clippy refuses dirty or staged trees without these.

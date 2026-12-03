@@ -1,9 +1,10 @@
-//! Which copy built each unit of a shared cargo target.
+//! Which sources built each unit of a cargo target.
 //!
-//! Two copies share their members' units there.
-//! A fresh unit may replay the other copy's findings.
+//! Another copy, or a source dated back, fools cargo.
+//! A fresh unit then replays stale findings.
 
 use anyhow::{Context, Result};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
 use std::io::Read;
@@ -23,6 +24,8 @@ const RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const RECORD_UNITS: usize = 50_000;
 /// The largest unit or source file comply hashes.
 const HASHED_BYTES: u64 = 1024 * 1024 * 1024;
+/// How many bytes comply hashes for one pass's units.
+const PASS_HASHED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// How many bytes comply hashes per read.
 const HASH_CHUNK: usize = 64 * 1024;
 /// How many sources one unit's dep-info may list.
@@ -30,15 +33,19 @@ const UNIT_SOURCES: usize = 100_000;
 /// How long `cargo clean` may run.
 const CLEAN_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// A shared target's units, and the digests this root left.
+/// A target's units, and the digests this root left.
 /// Its lock keeps other comply runs out until [`Provenance::save`].
 pub(super) struct Provenance {
     /// `None` on a file system without locks: nothing is vouched.
     lock: Option<std::fs::File>,
     target: PathBuf,
     root: PathBuf,
+    /// Every root's records, in comply's cache.
+    records: PathBuf,
     /// This root's directory in comply's cache, out of the target.
     record: PathBuf,
+    /// The bytes each pass may hash.
+    budget: u64,
     /// Each unit file's digest when this root's pass left it.
     units: BTreeMap<String, String>,
     /// The unit files this run wrote or vouched for.
@@ -49,18 +56,15 @@ pub(super) struct Provenance {
 
 impl Provenance {
     /// Starts tracking `root`'s units in the build directory `target`.
-    /// A target inside `root` is its own until locked.
-    pub(super) fn open(root: &Path, target: &Path) -> Result<Option<Self>> {
-        let cache = super::config_writer::user_cache_dir()?;
+    /// The default `target/`, inside `root`, is tracked too.
+    pub(super) fn open(root: &Path, target: &Path) -> Result<Self> {
+        let cache = super::cache::user_cache_dir()?;
         Self::open_in(&cache.join("comply/units"), root, target)
     }
 
     /// [`Provenance::open`], with the records in `records`.
-    fn open_in(records: &Path, root: &Path, target: &Path) -> Result<Option<Self>> {
+    fn open_in(records: &Path, root: &Path, target: &Path) -> Result<Self> {
         let dir = target.join("comply");
-        if target.starts_with(root) && !dir.join("lock").exists() {
-            return Ok(None);
-        }
         let lock = lock(&dir)?;
         // The judged code can write the target. The record stays out.
         let record = records.join(record_key(root, target));
@@ -69,15 +73,17 @@ impl Provenance {
         } else {
             BTreeMap::new()
         };
-        Ok(Some(Self {
+        Ok(Self {
             lock,
             target: target.to_path_buf(),
             root: root.to_path_buf(),
+            records: records.to_path_buf(),
             record,
+            budget: PASS_HASHED_BYTES,
             units,
             noted: BTreeSet::new(),
             rebuilt: BTreeSet::new(),
-        }))
+        })
     }
 
     /// Runs `pass`, rebuilding fresh units this root did not write.
@@ -101,7 +107,7 @@ impl Provenance {
         if !self.unvouched(&output.stdout, &digests).is_empty() {
             return Err(ToolchainError::Unusable {
                 what: format!(
-                    "another cargo run rewrote crates of {} in the shared cargo target {} \
+                    "another cargo run rewrote crates of {} in the cargo target {} \
                      while comply judged them. Run comply again",
                     path_line(manifest),
                     path_line(&self.target)
@@ -116,16 +122,21 @@ impl Provenance {
     /// The digest of each unit file of `stdout`'s path packages.
     /// An unhashable unit is left out, so never vouched.
     fn digests(&self, stdout: &[u8]) -> BTreeMap<String, String> {
-        local_artifacts(stdout)
+        let mut artifacts: Vec<CargoMessage> = local_artifacts(stdout).collect();
+        // Replayed units go first: only their digests vouch.
+        artifacts.sort_by_key(|artifact| artifact.fresh == Some(false));
+        let hashing = Hashing::new(self.budget);
+        artifacts
+            .into_iter()
             .filter_map(|artifact| {
-                let sources = sources_digest(&self.root, &artifact.filenames)?;
+                let sources = hashing.sources_digest(&self.root, &artifact.filenames)?;
                 Some((artifact.filenames, sources))
             })
             .flat_map(|(files, sources)| files.into_iter().map(move |file| (file, sources)))
             // The record keeps no more files.
             .take(RECORD_UNITS)
             .filter_map(|(file, sources)| {
-                let digest = unit_digest(Path::new(&file), &sources)?;
+                let digest = hashing.unit_digest(Path::new(&file), &sources)?;
                 Some((file, digest))
             })
             .collect()
@@ -168,7 +179,7 @@ impl Provenance {
     pub(super) fn save(mut self) -> Result<()> {
         if !self.rebuilt.is_empty() {
             crate::output::warn(&format!(
-                "the shared cargo target {} held {} crate(s) of {} that no comply run \
+                "the cargo target {} held {} crate(s) of {} that no comply run \
                  had judged from this copy. comply rebuilt them, so findings come from its sources",
                 path_line(&self.target),
                 self.rebuilt.len(),
@@ -184,6 +195,8 @@ impl Provenance {
         let kept: BTreeMap<&String, &String> = self.units.iter().take(RECORD_UNITS).collect();
         let dir = &self.record;
         let body = serde_json::to_vec(&kept).context("failed to encode comply's unit record")?;
+        // Unused records expire, never while a run writes one.
+        let _cache_lock = super::cache::lock_cache(&self.records, dir)?;
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {} for the unit record", path_line(dir)))?;
         // A parallel run never reads a half-written record.
@@ -193,10 +206,6 @@ impl Provenance {
         draft
             .persist(dir.join(RECORD))
             .with_context(|| format!("failed to move the unit record into {}", path_line(dir)))?;
-        // Each copy leaves a record; unused ones expire.
-        if let Some(records) = dir.parent() {
-            super::config_writer::purge_unused(records, dir);
-        }
         Ok(())
     }
 }
@@ -211,70 +220,106 @@ fn record_key(root: &Path, target: &Path) -> String {
     hex(&hasher.finalize())
 }
 
-/// The sha256 of the sources the dep-info of `files` lists.
-/// `None` without dep-info, or when one is unusable.
-fn sources_digest(root: &Path, files: &[String]) -> Option<[u8; 32]> {
-    let dep_info: BTreeSet<PathBuf> = files
-        .iter()
-        .flat_map(|file| super::dep_info_files(Path::new(file)))
-        .collect();
-    // Only the unit's dep-info proves which sources it read.
-    if dep_info.is_empty() {
-        return None;
+/// One pass's hashing, within its byte budget.
+/// Units listing the same sources hash them once.
+struct Hashing {
+    /// The bytes this pass may still hash.
+    left: Cell<u64>,
+    /// Each source list's digest, keyed by its paths' digest.
+    sources: RefCell<BTreeMap<[u8; 32], [u8; 32]>>,
+}
+
+impl Hashing {
+    /// A pass that may hash `budget` bytes.
+    fn new(budget: u64) -> Self {
+        Self {
+            left: Cell::new(budget),
+            sources: RefCell::new(BTreeMap::new()),
+        }
     }
-    let mut sources = Vec::new();
-    for file in dep_info {
-        // `dep_info_sources` refuses a file past its byte bound.
-        sources.extend(super::dep_info_sources(root, &file).ok()?);
-        if sources.len() > UNIT_SOURCES {
+
+    /// The sha256 of the sources the dep-info of `files` lists.
+    /// `None` without dep-info, or when one is unusable.
+    fn sources_digest(&self, root: &Path, files: &[String]) -> Option<[u8; 32]> {
+        let dep_info: BTreeSet<PathBuf> = files
+            .iter()
+            .flat_map(|file| super::dep_info_files(Path::new(file)))
+            .collect();
+        // Only the unit's dep-info proves which sources it read.
+        if dep_info.is_empty() {
             return None;
         }
-    }
-    let mut hasher = hmac_sha256::Hash::new();
-    for source in &sources {
-        hash_file(&mut hasher, source)?;
-    }
-    Some(hasher.finalize())
-}
-
-/// The sha256 of `unit`, then of its sources' digest.
-/// `None` when `unit` is unreadable or past its bound.
-fn unit_digest(unit: &Path, sources: &[u8; 32]) -> Option<String> {
-    let mut hasher = hmac_sha256::Hash::new();
-    hash_file(&mut hasher, unit)?;
-    hasher.update(sources);
-    Some(hex(&hasher.finalize()))
-}
-
-/// Feeds `path`, its length, then its bytes to `hasher`.
-/// `None` when unreadable, past its bound, or cut short.
-fn hash_file(hasher: &mut hmac_sha256::Hash, path: &Path) -> Option<()> {
-    let file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > HASHED_BYTES {
-        return None;
-    }
-    // A path holds no NUL byte, so fields stay apart.
-    hasher.update(path.as_os_str().as_encoded_bytes());
-    hasher.update([0]);
-    hasher.update(len.to_le_bytes());
-    let mut reader = file.take(len);
-    let mut chunk = vec![0; HASH_CHUNK];
-    let mut hashed: u64 = 0;
-    loop {
-        let count = reader.read(&mut chunk).ok()?;
-        if count == 0 {
-            break;
+        let mut sources = Vec::new();
+        for file in dep_info {
+            // `dep_info_sources` refuses a file past its byte bound.
+            sources.extend(super::dep_info_sources(root, &file).ok()?);
+            if sources.len() > UNIT_SOURCES {
+                return None;
+            }
         }
-        hasher.update(chunk.get(..count)?);
-        hashed = hashed.saturating_add(u64::try_from(count).ok()?);
+        let mut paths = hmac_sha256::Hash::new();
+        for source in &sources {
+            paths.update(source.as_os_str().as_encoded_bytes());
+            paths.update([0]);
+        }
+        let key = paths.finalize();
+        if let Some(digest) = self.sources.borrow().get(&key).copied() {
+            return Some(digest);
+        }
+        let mut hasher = hmac_sha256::Hash::new();
+        for source in &sources {
+            self.hash_file(&mut hasher, source)?;
+        }
+        let digest = hasher.finalize();
+        self.sources.borrow_mut().insert(key, digest);
+        Some(digest)
     }
-    (hashed == len).then_some(())
+
+    /// The sha256 of `unit`, then of its sources' digest.
+    /// `None` when `unit` is unreadable or past its bound.
+    fn unit_digest(&self, unit: &Path, sources: &[u8; 32]) -> Option<String> {
+        let mut hasher = hmac_sha256::Hash::new();
+        self.hash_file(&mut hasher, unit)?;
+        hasher.update(sources);
+        Some(hex(&hasher.finalize()))
+    }
+
+    /// Feeds `path`, its length, then its bytes to `hasher`.
+    /// `None` when unreadable, past a bound, or cut short.
+    fn hash_file(&self, hasher: &mut hmac_sha256::Hash, path: &Path) -> Option<()> {
+        let file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let is_over = len > HASHED_BYTES || len > self.left.get();
+        if is_over {
+            return None;
+        }
+        self.left.set(self.left.get().saturating_sub(len));
+        // A path holds no NUL byte, so fields stay apart.
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        hasher.update(len.to_le_bytes());
+        let mut reader = file.take(len);
+        let mut chunk = vec![0; HASH_CHUNK];
+        let mut hashed: u64 = 0;
+        loop {
+            let count = reader.read(&mut chunk).ok()?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(chunk.get(..count)?);
+            hashed = hashed.saturating_add(u64::try_from(count).ok()?);
+        }
+        (hashed == len).then_some(())
+    }
 }
 
 /// `bytes` in lowercase hexadecimal.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect()
 }
 
 /// The `compiler-artifact` messages of path packages.
@@ -350,7 +395,7 @@ fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
                 ))
                 .into());
             }
-            Err(TryLockError::Error(err)) if super::config_writer::is_lock_unsupported(&err) => {
+            Err(TryLockError::Error(err)) if super::cache::is_lock_unsupported(&err) => {
                 crate::output::warn(&format!(
                     "{} cannot be locked ({err}). comply rebuilds this workspace's crates \
                      on each run. Point CARGO_TARGET_DIR at a local disk",
@@ -439,6 +484,21 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), text).unwrap();
     }
 
+    /// Writes unit `name` in `out`, whose dep-info lists `source`.
+    fn write_unit(out: &Path, name: &str, source: &str) -> PathBuf {
+        let unit = out.join(format!("lib{name}.rmeta"));
+        std::fs::write(&unit, "unit").unwrap();
+        // Cargo's dep-info lists sources relative to the root.
+        let dep_info = format!("{}: {source}\n\n{source}:\n", unit.display());
+        std::fs::write(out.join(format!("{name}.d")), dep_info).unwrap();
+        unit
+    }
+
+    /// The length of `path`, in bytes.
+    fn size(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().len()
+    }
+
     /// A root, its unit in a shared target, comply's cache.
     struct Fixture {
         root: tempfile::TempDir,
@@ -450,15 +510,22 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let root = tempfile::TempDir::new().unwrap();
-            write_source(root.path(), "pub fn f() {}\n");
             let target = tempfile::TempDir::new().unwrap();
+            Self::with(root, target)
+        }
+
+        /// A target inside the root, like the default `target/`.
+        fn local() -> Self {
+            let root = tempfile::TempDir::new().unwrap();
+            let target = tempfile::TempDir::new_in(root.path()).unwrap();
+            Self::with(root, target)
+        }
+
+        fn with(root: tempfile::TempDir, target: tempfile::TempDir) -> Self {
+            write_source(root.path(), "pub fn f() {}\n");
             let out = target.path().join("debug/build/a/1/out");
             std::fs::create_dir_all(&out).unwrap();
-            let unit = out.join("liba-1.rmeta");
-            std::fs::write(&unit, "unit").unwrap();
-            // Cargo's dep-info lists sources relative to the root.
-            let dep_info = format!("{}: src/lib.rs\n\nsrc/lib.rs:\n", unit.display());
-            std::fs::write(out.join("a-1.d"), dep_info).unwrap();
+            let unit = write_unit(&out, "a-1", "src/lib.rs");
             let records = tempfile::TempDir::new().unwrap();
             Self {
                 root,
@@ -470,9 +537,7 @@ mod tests {
 
         /// The provenance of `root` in this target.
         fn open(&self, root: &Path) -> Provenance {
-            Provenance::open_in(self.records.path(), root, self.target.path())
-                .unwrap()
-                .unwrap()
+            Provenance::open_in(self.records.path(), root, self.target.path()).unwrap()
         }
 
         /// Cargo's line for the unit, replayed when `is_fresh`.
@@ -482,7 +547,13 @@ mod tests {
 
         /// How many packages of `stdout` `root` must rebuild.
         fn foreign(&self, root: &Path, stdout: &[u8]) -> usize {
-            let provenance = self.open(root);
+            self.foreign_within(root, stdout, PASS_HASHED_BYTES)
+        }
+
+        /// [`Fixture::foreign`], when a pass may hash `budget` bytes.
+        fn foreign_within(&self, root: &Path, stdout: &[u8], budget: u64) -> usize {
+            let mut provenance = self.open(root);
+            provenance.budget = budget;
             provenance
                 .unvouched(stdout, &provenance.digests(stdout))
                 .len()
@@ -543,50 +614,118 @@ mod tests {
     }
 
     // The judged agent can write the shared target.
-    // A record forged there vouches for nothing.
+    // A valid record copied there vouches for nothing.
     #[test]
     fn a_record_forged_in_the_target_vouches_for_nothing() {
         let fixture = Fixture::new();
-        let written = std::fs::metadata(&fixture.unit)
-            .unwrap()
-            .modified()
-            .unwrap();
-        let nanos = written
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let forged = serde_json::json!({
-            fixture.unit.to_string_lossy(): {
-                "root": fixture.root.path().to_string_lossy(),
-                "modified": u64::try_from(nanos).unwrap(),
-            }
-        });
-        let comply = fixture.target.path().join("comply");
-        std::fs::create_dir_all(&comply).unwrap();
-        std::fs::write(comply.join(RECORD), forged.to_string()).unwrap();
-        assert_eq!(fixture.unvouched(fixture.root.path()), 1);
-        // The record in comply's cache still vouches.
-        fixture.judge(fixture.root.path());
-        assert_eq!(fixture.unvouched(fixture.root.path()), 0);
+        let root = fixture.root.path();
+        fixture.judge(root);
+        let valid = fixture
+            .records
+            .path()
+            .join(record_key(root, fixture.target.path()));
+        let forged = fixture.target.path().join("comply").join(RECORD);
+        std::fs::copy(valid.join(RECORD), &forged).unwrap();
+        assert_eq!(read_record(&forged).len(), 1);
+        // comply's cache is empty now.
+        std::fs::remove_dir_all(&valid).unwrap();
+        assert_eq!(fixture.unvouched(root), 1);
     }
 
     // `touch -d` restores a changed source's old date.
     // Cargo then replays the unit; its digest catches it.
+    // The default `target/`, inside the root, is no exception.
     #[test]
     fn a_source_changed_under_its_old_date_rebuilds() {
+        for fixture in [Fixture::new(), Fixture::local()] {
+            let root = fixture.root.path();
+            fixture.judge(root);
+            assert_eq!(fixture.unvouched(root), 0);
+            let source = root.join("src/lib.rs");
+            let dated = std::fs::metadata(&source).unwrap().modified().unwrap();
+            write_source(root, "pub fn g() {}\n");
+            std::fs::File::options()
+                .write(true)
+                .open(&source)
+                .and_then(|handle| handle.set_modified(dated))
+                .unwrap();
+            assert_eq!(fixture.unvouched(root), 1);
+        }
+    }
+
+    // Another root writing its record holds the cache shared.
+    // Unused records wait for an idle cache.
+    #[test]
+    fn a_busy_record_cache_is_never_purged() {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        let unused = fixture.records.path().join("unused");
+        std::fs::create_dir_all(&unused).unwrap();
+        let age = Duration::from_secs(40 * 24 * 3600);
+        let month_ago = std::time::SystemTime::now().checked_sub(age).unwrap();
+        std::fs::File::open(&unused)
+            .and_then(|handle| handle.set_modified(month_ago))
+            .unwrap();
+        let held = std::fs::File::create(fixture.records.path().join(".lock")).unwrap();
+        held.lock_shared().unwrap();
+        fixture.judge(root);
+        assert!(unused.is_dir());
+        held.unlock().unwrap();
+        fixture.judge(root);
+        assert!(!unused.exists());
+    }
+
+    // A pass hashes a bounded number of bytes.
+    // A unit past that budget rebuilds.
+    #[test]
+    fn a_unit_past_the_pass_budget_rebuilds() {
         let fixture = Fixture::new();
         let root = fixture.root.path();
         fixture.judge(root);
-        assert_eq!(fixture.unvouched(root), 0);
-        let source = root.join("src/lib.rs");
-        let dated = std::fs::metadata(&source).unwrap().modified().unwrap();
-        write_source(root, "pub fn g() {}\n");
-        std::fs::File::options()
-            .write(true)
-            .open(&source)
-            .and_then(|handle| handle.set_modified(dated))
-            .unwrap();
-        assert_eq!(fixture.unvouched(root), 1);
+        let needed = size(&root.join("src/lib.rs")).saturating_add(size(&fixture.unit));
+        let replayed = fixture.artifact(true);
+        assert_eq!(fixture.foreign_within(root, &replayed, needed), 0);
+        let short = needed.saturating_sub(1);
+        assert_eq!(fixture.foreign_within(root, &replayed, short), 1);
+    }
+
+    // Units reading the same sources hash them once per pass.
+    #[test]
+    fn units_sharing_their_sources_hash_them_once() {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        let twin = write_unit(fixture.unit.parent().unwrap(), "a-2", "src/lib.rs");
+        let units = |is_fresh| {
+            let first = listing(is_fresh, &[fixture.unit.as_path()]);
+            [first, listing(is_fresh, &[twin.as_path()])].concat()
+        };
+        fixture.judge_listing(root, &units(false));
+        let once = size(&root.join("src/lib.rs"))
+            .saturating_add(size(&fixture.unit))
+            .saturating_add(size(&twin));
+        assert_eq!(fixture.foreign_within(root, &units(true), once), 0);
+    }
+
+    // Replayed units take the budget before built ones.
+    // Only a replayed unit needs its digest to be vouched.
+    #[test]
+    fn replayed_units_are_hashed_first() {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        std::fs::write(root.join("src/other.rs"), "pub fn f() {}\n").unwrap();
+        let built = write_unit(fixture.unit.parent().unwrap(), "b-1", "src/other.rs");
+        fixture.judge(root);
+        let stdout = [listing(false, &[built.as_path()]), fixture.artifact(true)].concat();
+        let needed = size(&root.join("src/lib.rs")).saturating_add(size(&fixture.unit));
+        assert_eq!(fixture.foreign_within(root, &stdout, needed), 0);
+    }
+
+    #[test]
+    fn hex_spells_each_byte_as_two_lowercase_digits() {
+        assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let spelled: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex(&bytes), spelled);
     }
 
     // Two copies share one target, never one record.

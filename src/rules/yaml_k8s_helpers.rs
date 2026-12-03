@@ -17,38 +17,222 @@
 //! focused on the k8s semantics (is it a Deployment? does the container
 //! have a livenessProbe?) rather than AST mechanics.
 
-use tree_sitter::Node;
+use std::any::Any;
+use std::cell::RefCell;
+
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use tree_sitter::{Node, Tree};
 
 use crate::diagnostic::Diagnostic;
 use crate::files::Language;
-use crate::rules::backend::{AstCheck, Backend, CheckCtx, TextCheck};
+use crate::rules::backend::{AstCheck, Backend, CheckCtx, FindingScope, TextCheck};
 
 /// Backends judging a manifest written in YAML or in JSON.
+/// `scope` names the lines that can make a finding.
 #[must_use]
-pub fn manifest_backends<C: AstCheck + 'static>(check: impl Fn() -> C) -> Vec<(Language, Backend)> {
+pub fn manifest_backends<C: AstCheck + 'static>(
+    scope: FindingScope,
+    check: impl Fn() -> C,
+) -> Vec<(Language, Backend)> {
+    let manifest = || Manifest {
+        scope,
+        check: check(),
+    };
     vec![
-        (Language::Yaml, Backend::TreeSitter(Box::new(check()))),
+        (Language::Yaml, Backend::TreeSitter(Box::new(manifest()))),
         (
             Language::Json,
-            Backend::Text(Box::new(JsonManifest(check()))),
+            Backend::Text(Box::new(JsonManifest(manifest()))),
         ),
     ]
 }
 
+/// A manifest check, with the scope of its findings.
+struct Manifest<C> {
+    scope: FindingScope,
+    check: C,
+}
+
+impl<C: AstCheck> AstCheck for Manifest<C> {
+    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
+        self.check.interested_kinds()
+    }
+
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        self.check.prefilter()
+    }
+
+    fn create_state(&self) -> Option<Box<dyn Any>> {
+        self.check.create_state()
+    }
+
+    fn visit_node(
+        &self,
+        node: Node,
+        ctx: &CheckCtx,
+        state: Option<&mut dyn Any>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        self.check.visit_node(node, ctx, state, diagnostics);
+    }
+
+    fn finish(
+        &self,
+        ctx: &CheckCtx,
+        state: Option<Box<dyn Any>>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        self.check.finish(ctx, state, diagnostics);
+    }
+
+    fn finding_scope(&self) -> Option<FindingScope> {
+        Some(self.scope)
+    }
+
+    fn check(&self, ctx: &CheckCtx, tree: &Tree) -> Vec<Diagnostic> {
+        self.check.check(ctx, tree)
+    }
+}
+
 /// A manifest check run on JSON through the YAML grammar.
+/// No substring prefilter: one misses a key written with escapes.
 struct JsonManifest<C>(C);
 
 impl<C: AstCheck> TextCheck for JsonManifest<C> {
-    fn prefilter(&self) -> Option<&'static [&'static str]> {
-        self.0.prefilter()
+    fn finding_scope(&self) -> Option<FindingScope> {
+        self.0.finding_scope()
     }
 
     fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        let mut parser = tree_sitter::Parser::new();
-        let source = ctx.source.as_bytes();
-        let tree = crate::parsing::parse_with_grammar(&mut parser, Language::Yaml, source);
+        let tree = read_json(ctx.source).tree;
         tree.map(|tree| self.0.check(ctx, &tree))
             .unwrap_or_default()
+    }
+}
+
+/// `apiVersion` and `kind` of a manifest.
+pub type Identity = (String, String);
+
+/// How kubectl reads a `.json` file.
+#[derive(Clone, Default)]
+pub struct JsonRead {
+    /// The YAML tree the rules judge; `None` skips them.
+    pub tree: Option<Tree>,
+    /// Identity serde reads, for a JSON manifest.
+    pub identity: Option<Identity>,
+}
+
+thread_local! {
+    /// The last `.json` text read, with its reading.
+    static JSON_READ: RefCell<Option<(String, JsonRead)>> = const { RefCell::new(None) };
+}
+
+/// How kubectl reads `source`, a `.json` file.
+/// Every rule asks; each text is read once.
+#[must_use]
+pub fn read_json(source: &str) -> JsonRead {
+    JSON_READ.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some((text, read)) = memo.as_ref()
+            && text == source
+        {
+            return read.clone();
+        }
+        let read = read_json_text(source);
+        *memo = Some((source.to_owned(), read.clone()));
+        read
+    })
+}
+
+/// How kubectl reads `source`, without the memo.
+/// It decodes JSON after a leading `{`, else YAML.
+fn read_json_text(source: &str) -> JsonRead {
+    let parse = || {
+        let mut parser = tree_sitter::Parser::new();
+        crate::parsing::parse_with_grammar(&mut parser, Language::Yaml, source.as_bytes())
+    };
+    match source.trim_start().as_bytes().first() {
+        Some(b'{') => match json_head(source) {
+            JsonHead::Manifest(identity) => JsonRead {
+                tree: parse(),
+                identity: Some(identity),
+            },
+            JsonHead::NoManifest => JsonRead::default(),
+            // Go may read what serde refuses.
+            JsonHead::Unread => JsonRead {
+                tree: parse(),
+                identity: None,
+            },
+        },
+        // kubectl refuses a top-level sequence.
+        Some(b'[') | None => JsonRead::default(),
+        Some(_) => JsonRead {
+            tree: parse(),
+            identity: None,
+        },
+    }
+}
+
+/// What serde reads of a stream of JSON values.
+enum JsonHead {
+    /// Identity of the first manifest.
+    Manifest(Identity),
+    /// Every value read; none is a manifest.
+    NoManifest,
+    /// serde stopped before any manifest.
+    Unread,
+}
+
+/// What serde reads of `source`, a stream of JSON values.
+fn json_head(source: &str) -> JsonHead {
+    let stream = serde_json::Deserializer::from_str(source).into_iter::<Head>();
+    for head in stream {
+        match head {
+            Ok(Head(Some(identity))) => return JsonHead::Manifest(identity),
+            Ok(Head(None)) => {
+                // No manifest yet; read the next value.
+            }
+            Err(_) => return JsonHead::Unread,
+        }
+    }
+    JsonHead::NoManifest
+}
+
+/// Identity of one JSON object, when both fields are strings.
+struct Head(Option<Identity>);
+
+impl<'de> serde::Deserialize<'de> for Head {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(HeadVisitor)
+    }
+}
+
+/// Reads the keys of one JSON object, skipping other values.
+struct HeadVisitor;
+
+impl<'de> Visitor<'de> for HeadVisitor {
+    type Value = Head;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Head, A::Error> {
+        let (mut api_version, mut kind) = (None, None);
+        // A repeated key keeps its last value, as in Go.
+        while let Some(key) = map.next_key::<String>()? {
+            let slot = match key.as_str() {
+                "apiVersion" => &mut api_version,
+                "kind" => &mut kind,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            let field = map.next_value::<serde_json::Value>()?;
+            *slot = field.as_str().map(str::to_owned);
+        }
+        Ok(Head(api_version.zip(kind)))
     }
 }
 
@@ -440,6 +624,8 @@ fn int_base(unsigned: &str) -> (u32, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::backend::ANY_KIND;
+    use std::path::Path;
 
     /// Runs `check` on the top mapping of `yaml`'s one document.
     fn with_top<T>(yaml: &str, check: impl Fn(Node, &[u8]) -> T) -> T {
@@ -507,5 +693,344 @@ mod tests {
             is_manifest.then(|| pair.and_then(|pair| pair_scalar_value(pair, source)))
         });
         assert_eq!(namespace.flatten().as_deref(), Some("prod"));
+    }
+
+    // A Kubernetes rule added later cannot skip its scope.
+    #[test]
+    fn every_kubernetes_rule_declares_its_finding_scope() {
+        let unscoped: Vec<&str> = crate::rules::all_rule_defs_static()
+            .iter()
+            .filter(|rule| rule.meta.id.starts_with("k8s-"))
+            .filter(|rule| {
+                let mut scopes = rule
+                    .backends
+                    .iter()
+                    .map(|(_, backend)| backend.finding_scope());
+                rule.backends.is_empty() || scopes.any(|scope| scope.is_none())
+            })
+            .map(|rule| rule.meta.id)
+            .collect();
+        assert_eq!(unscoped, Vec::<&str>::new());
+    }
+
+    /// A manifest of each kind a rule reads across documents.
+    /// Each reference resolves, so each removal shows.
+    const WORLD: &str = r"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      serviceAccountName: sa
+      containers:
+        - name: web
+          image: web:1.0
+          env:
+            - name: A
+              valueFrom:
+                secretKeyRef:
+                  name: s
+                  key: a
+            - name: B
+              valueFrom:
+                configMapKeyRef:
+                  name: c
+                  key: b
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sa
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: c
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  rules:
+    - http:
+        paths:
+          - backend:
+              service:
+                name: web
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+spec:
+  scaleTargetRef:
+    kind: Deployment
+    name: web
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+";
+
+    /// Each Kubernetes rule's id, YAML check and scope.
+    fn yaml_checks()
+    -> impl Iterator<Item = (&'static str, &'static dyn AstCheck, Option<FindingScope>)> {
+        let rules = crate::rules::all_rule_defs_static().iter();
+        rules
+            .filter(|rule| rule.meta.id.starts_with("k8s-"))
+            .filter_map(|rule| {
+                rule.backends.iter().find_map(|(language, backend)| {
+                    let Backend::TreeSitter(check) = backend else {
+                        return None;
+                    };
+                    let is_yaml = *language == Language::Yaml;
+                    is_yaml.then(|| (rule.meta.id, check.as_ref(), backend.finding_scope()))
+                })
+            })
+    }
+
+    /// The `kind:` value of manifest `doc`.
+    fn kind_of(doc: &str) -> String {
+        let line = doc.lines().find_map(|line| line.strip_prefix("kind: "));
+        line.unwrap_or_default().to_owned()
+    }
+
+    /// Each rule's findings on `docs`, as document kind and message.
+    fn world_findings(docs: &[&str]) -> Vec<Vec<(String, String)>> {
+        let text = docs.join("---\n");
+        let sources = [("world.yaml", text.as_str())];
+        let (_dir, project, paths) = crate::rules::test_helpers::k8s_project_from_sources(&sources);
+        let firsts: Vec<usize> = docs
+            .iter()
+            .scan(1, |next: &mut usize, doc| {
+                let first = *next;
+                *next = first.saturating_add(doc.lines().count()).saturating_add(1);
+                Some(first)
+            })
+            .collect();
+        let file = crate::rules::file_ctx::default_static_file_ctx();
+        let run = |check: &dyn AstCheck| {
+            let found =
+                crate::rules::test_helpers::run_ast_check(check, &text, &paths[0], &project, file);
+            let mut found: Vec<(String, String)> = found
+                .into_iter()
+                .map(|diag| {
+                    let index = firsts.partition_point(|first| *first <= diag.line);
+                    (kind_of(docs[index.saturating_sub(1)]), diag.message)
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        yaml_checks().map(|(_, check, _)| run(check)).collect()
+    }
+
+    /// Whether the code of rule `id` reads the manifest index.
+    fn reads_the_index(id: &str) -> bool {
+        let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
+        let files = std::fs::read_dir(rules.join(id.replace('-', "_")))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        files.flatten().any(|file| {
+            let code = std::fs::read_to_string(file.path()).unwrap_or_default();
+            let body = code.split("#[cfg(test)]").next().unwrap_or_default();
+            body.contains(".k8s_index()")
+        })
+    }
+
+    // Removing each document shows which kinds a rule reads.
+    // Such a rule must be linked to them.
+    #[test]
+    fn a_rule_reading_other_documents_is_linked_to_their_kinds() {
+        let docs: Vec<&str> = WORLD.split("---\n").collect();
+        let whole = world_findings(&docs);
+        let mut read: Vec<Vec<String>> = vec![Vec::new(); whole.len()];
+        for (gone, doc) in docs.iter().enumerate() {
+            let kind = kind_of(doc);
+            let mut rest = docs.clone();
+            rest.remove(gone);
+            let after = world_findings(&rest);
+            for ((before, now), kinds) in whole.iter().zip(after).zip(&mut read) {
+                let kept: Vec<_> = before
+                    .iter()
+                    .filter(|(of, _)| *of != kind)
+                    .cloned()
+                    .collect();
+                if kept != now {
+                    kinds.push(kind.clone());
+                }
+            }
+        }
+        let wrong: Vec<String> = yaml_checks()
+            .zip(read)
+            .filter_map(|((id, check, scope), kinds)| {
+                let is_stream = check
+                    .interested_kinds()
+                    .is_some_and(|of| of.contains(&"stream"));
+                let is_reader = is_stream || reads_the_index(id);
+                let is_right = match scope {
+                    Some(FindingScope::Linked(linked)) => {
+                        let is_named = |kind: &String| {
+                            linked.contains(&kind.as_str()) || linked.contains(&ANY_KIND)
+                        };
+                        is_reader && !kinds.is_empty() && kinds.iter().all(is_named)
+                    }
+                    Some(FindingScope::Line | FindingScope::Document) | None => {
+                        !is_reader && kinds.is_empty()
+                    }
+                };
+                (!is_right)
+                    .then(|| format!("{id}: reads {kinds:?}, reader {is_reader}, scope {scope:?}"))
+            })
+            .collect();
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// Rules flagging `json` at `path`, as the engine runs them.
+    /// The engine skips a check none of whose needles occur.
+    fn kubernetes_findings(json: &str, path: &str) -> Vec<String> {
+        let rules = crate::rules::all_rule_defs_static().iter();
+        let kubernetes = rules.filter(|rule| rule.meta.id.starts_with("k8s-"));
+        let is_run = |rule: &&crate::rules::RuleDef| {
+            let backend = rule
+                .backends
+                .iter()
+                .find(|(language, _)| *language == Language::Json);
+            let needles = backend.and_then(|(_, backend)| match backend {
+                Backend::Text(check) => check.prefilter(),
+                // Every JSON backend is a text check.
+                _ => None,
+            });
+            needles.is_none_or(|needles| needles.iter().any(|needle| json.contains(needle)))
+        };
+        kubernetes
+            .filter(is_run)
+            .flat_map(|rule| crate::rules::test_helpers::run_rule_by_id(rule.meta.id, json, path))
+            .map(|diag| diag.rule_id.to_string())
+            .collect()
+    }
+
+    const HOST_IPC: &str = "k8s-no-host-ipc";
+
+    /// A pod sharing the host IPC namespace, in JSON.
+    const POD_IPC: &str =
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"hostIPC":true}}"#;
+
+    // A substring prefilter misses this escaped key.
+    #[test]
+    fn judges_a_json_manifest_whose_keys_use_escapes() {
+        let json = POD_IPC.replacen("apiVersion", "api\x5cu0056ersion", 1);
+        assert!(!json.contains("apiVersion"), "{json}");
+        assert!(
+            kubernetes_findings(&json, "pod.json")
+                .iter()
+                .any(|id| id == HOST_IPC)
+        );
+    }
+
+    // serde refuses a lone surrogate; Go decodes it.
+    #[test]
+    fn judges_a_json_manifest_serde_cannot_read() {
+        let json = POD_IPC.replacen('{', "{\"x\x5cud800\":1,", 1);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&json).is_err(),
+            "{json}"
+        );
+        assert!(
+            kubernetes_findings(&json, "pod.json")
+                .iter()
+                .any(|id| id == HOST_IPC)
+        );
+    }
+
+    // Comments and trailing commas, before and inside.
+    #[test]
+    fn leaves_a_jsonc_tsconfig_alone() {
+        let tsconfig = "{\n  // Strict.\n  \"compilerOptions\": {\"strict\": true, /* ES */ \"target\": \"ES2022\",},\n}\n";
+        let headed = format!("/* Base. */\n{tsconfig}");
+        for json in [tsconfig, &headed] {
+            assert_eq!(
+                kubernetes_findings(json, "tsconfig.json"),
+                Vec::<String>::new(),
+                "{json}"
+            );
+        }
+    }
+
+    // A manifest nested in a config is no manifest.
+    #[test]
+    fn leaves_a_package_json_alone() {
+        let package = r#"{"name":"app","version":"1.0.0","config":{"apiVersion":"v1","kind":"Pod","spec":{"hostIPC":true}}}"#;
+        assert_eq!(
+            kubernetes_findings(package, "package.json"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn leaves_a_package_lock_alone() {
+        let lock = r#"{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {"name": "app", "dependencies": {"left-pad": "^1.3.0"}},
+    "node_modules/left-pad": {"version": "1.3.0", "license": "WTFPL"}
+  }
+}
+"#;
+        assert_eq!(
+            kubernetes_findings(lock, "package-lock.json"),
+            Vec::<String>::new()
+        );
     }
 }

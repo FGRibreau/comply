@@ -6220,35 +6220,66 @@ fn a_copy_sharing_a_target_is_judged_on_its_own_sources() {
     assert!(output.contains("rebuilt"), "{output}");
 }
 
-/// The real cargo, and comply's first clippy pass logged.
+/// The real cargo-clippy, and comply's first clippy pass logged.
 #[cfg(unix)]
 struct LoggedPass {
     real: std::path::PathBuf,
     log: std::path::PathBuf,
-    /// `PATH` with the logging cargo-clippy first.
+    /// `PATH` with a rustup naming the logging toolchain first.
     path: std::ffi::OsString,
 }
 
-/// A cargo-clippy in `bin` that logs comply's first clippy pass.
+/// A toolchain in `bin` whose cargo-clippy logs comply's first pass.
+/// comply asks rustup where its toolchain sits.
+/// A rustup first on `PATH` answers with this one.
 #[cfg(unix)]
 fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let real = std::env::split_paths(&path)
-        .map(|dir| dir.join("cargo-clippy"))
+    let rustup = std::env::split_paths(&path)
+        .map(|dir| dir.join("rustup"))
         .find(|tool| tool.is_file())
         .unwrap();
+    let which = std::process::Command::new(&rustup)
+        .args(["which", "cargo"])
+        .output()
+        .unwrap();
+    let cargo = std::path::PathBuf::from(String::from_utf8(which.stdout).unwrap().trim());
+    let real_bin = cargo.parent().unwrap();
+    let real = real_bin.join("cargo-clippy");
     let log = bin.join("log");
-    let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = clippy ] && [ \"$2\" != --version ] && [ ! -e '{log}' ]; then\n  \
+    let toolchain = bin.join("toolchain");
+    fs::create_dir_all(&toolchain).unwrap();
+    let logging = format!(
+        "if [ \"$1\" = clippy ] && [ \"$2\" != --version ] && [ ! -e '{log}' ]; then\n  \
          {{ printf '%s\\n' \"$CLIPPY_CONF_DIR\"; printf '%s\\n' \"$@\"; }} > '{log}'\nfi\n\
-         exec '{real}' \"$@\"\n",
+         exec '{real}' \"$@\"",
         log = log.display(),
         real = real.display()
     );
-    let clippy = bin.join("cargo-clippy");
-    fs::write(&clippy, script).unwrap();
-    fs::set_permissions(&clippy, fs::Permissions::from_mode(0o755)).unwrap();
+    let scripts = [
+        (
+            bin.join("rustup"),
+            format!(
+                "if [ \"$1\" = which ]; then echo '{}'; exit 0; fi\nexec '{}' \"$@\"",
+                toolchain.join("cargo").display(),
+                rustup.display()
+            ),
+        ),
+        (
+            toolchain.join("cargo"),
+            format!("exec '{}' \"$@\"", cargo.display()),
+        ),
+        (
+            toolchain.join("rustc"),
+            format!("exec '{}' \"$@\"", real_bin.join("rustc").display()),
+        ),
+        (toolchain.join("cargo-clippy"), logging),
+    ];
+    for (script, body) in scripts {
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut dirs = vec![bin.to_path_buf()];
     dirs.extend(std::env::split_paths(&path));
     let path = std::env::join_paths(dirs).unwrap();
@@ -6330,33 +6361,31 @@ fn a_unit_rebuilt_from_other_sources_under_its_old_date_is_rebuilt() {
 }
 
 // Judged code may write a record into the shared target.
-// One naming this copy and its dates is still ignored.
+// A copy of a valid record there is still ignored.
 #[test]
 fn a_record_forged_in_the_target_is_not_trusted() {
     let target = TempDir::new().unwrap();
-    let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    let cache = TempDir::new().unwrap();
     let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
-    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
-    assert_eq!(found, 0, "{output}");
-    let (found, output) = len_zero_found(sharing(dirty.path(), target.path()));
+    let run = || {
+        let mut command = sharing(dirty.path(), target.path());
+        command.env("XDG_CACHE_HOME", cache.path());
+        command
+    };
+    let (found, output) = len_zero_found(run());
     assert_eq!(found, 1, "{output}");
-    let root = clean.path().canonicalize().unwrap();
-    let forged: serde_json::Map<String, serde_json::Value> = unit_times(target.path())
-        .into_iter()
-        .map(|(unit, written)| {
-            let nanos = written
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let modified = u64::try_from(nanos).unwrap();
-            let entry = serde_json::json!({ "root": root, "modified": modified });
-            (unit.display().to_string(), entry)
-        })
-        .collect();
-    let record = serde_json::Value::Object(forged).to_string();
-    fs::write(target.path().join("comply/units.json"), record).unwrap();
-    let (found, output) = len_zero_found(sharing(clean.path(), target.path()));
-    assert_eq!(found, 0, "{output}");
+    let records = cache.path().join("comply/units");
+    let valid = fs::read_dir(&records)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let forged = target.path().join("comply/units.json");
+    fs::copy(valid.join("units.json"), &forged).unwrap();
+    // comply's cache is empty now.
+    fs::remove_dir_all(&records).unwrap();
+    let (found, output) = len_zero_found(run());
+    assert_eq!(found, 1, "{output}");
     assert!(output.contains("rebuilt"), "{output}");
 }
 
@@ -6381,22 +6410,22 @@ fn a_lone_copy_rebuilds_nothing_until_its_record_is_unreadable() {
     assert_eq!(unit_times(target.path()), built);
     // The record lives in comply's cache, not the target.
     for record in fs::read_dir(cache.path().join("comply/units")).unwrap() {
-        fs::write(record.unwrap().path().join("units.json"), "{").unwrap();
+        let dir = record.unwrap().path();
+        if dir.is_dir() {
+            fs::write(dir.join("units.json"), "{").unwrap();
+        }
     }
     let (found, output) = len_zero_found(run());
     assert_eq!(found, 1, "{output}");
     assert!(output.contains("rebuilt"), "{output}");
 }
 
-// A source edited, then dated back with `touch -d`.
-// Cargo would replay the clean findings; comply rebuilds.
-#[test]
-fn a_source_changed_under_its_old_date_is_judged_again() {
-    let target = TempDir::new().unwrap();
-    let copy = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
-    let (found, output) = len_zero_found(sharing(copy.path(), target.path()));
+/// Judges `copy`, then dirties it under its old date.
+/// Cargo would replay the clean findings; comply rebuilds.
+fn assert_judged_again_after_touch(copy: &std::path::Path, run: impl Fn() -> assert_cmd::Command) {
+    let (found, output) = len_zero_found(run());
     assert_eq!(found, 0, "{output}");
-    let lib = copy.path().join("src/lib.rs");
+    let lib = copy.join("src/lib.rs");
     let dated = fs::metadata(&lib).unwrap().modified().unwrap();
     fs::write(&lib, LEN_ZERO_LIB).unwrap();
     fs::File::options()
@@ -6404,9 +6433,28 @@ fn a_source_changed_under_its_old_date_is_judged_again() {
         .open(&lib)
         .and_then(|file| file.set_modified(dated))
         .unwrap();
-    let (found, output) = len_zero_found(sharing(copy.path(), target.path()));
+    let (found, output) = len_zero_found(run());
     assert_eq!(found, 1, "{output}");
     assert!(output.contains("rebuilt"), "{output}");
+}
+
+// A source edited, then dated back with `touch -d`.
+#[test]
+fn a_source_changed_under_its_old_date_is_judged_again() {
+    let target = TempDir::new().unwrap();
+    let copy = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    assert_judged_again_after_touch(copy.path(), || sharing(copy.path(), target.path()));
+}
+
+// The same edit, with `touch -r`, in the default `target/`.
+#[test]
+fn a_source_changed_under_its_old_date_is_judged_again_in_its_own_target() {
+    let copy = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
+    assert_judged_again_after_touch(copy.path(), || {
+        let mut command = common::comply();
+        command.current_dir(copy.path()).arg(".");
+        command
+    });
 }
 
 // The commit guard judges each commit in a fresh copy.
@@ -6421,4 +6469,105 @@ fn a_fresh_copy_sharing_the_target_adds_no_rebuild() {
     let (found, output) = len_zero_found(sharing(fresh.path(), target.path()));
     assert_eq!(found, 1, "{output}");
     assert!(!output.contains("rebuilt"), "{output}");
+}
+
+/// A Deployment naming its account, then a ConfigMap.
+/// A document removed after them leaves the Deployment's untouched.
+const WEB_DEPLOYMENT: &str = "apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      serviceAccountName: sa
+      containers:
+        - name: web
+          image: web:1.0
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: c
+";
+
+/// Commits `before` as `all.yaml`, then stages `after`.
+/// Returns the findings `--staged --diff-only` prints.
+fn staged_manifest_findings(before: &str, after: &str) -> String {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    common::without_type_aware_rules(root);
+    fs::write(root.join("all.yaml"), before).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(root.join("all.yaml"), after).unwrap();
+    git(root, &["add", "-A"]);
+    let out = common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+// The policy goes; the Deployment's document stays untouched.
+#[test]
+fn a_staged_removal_of_its_network_policy_keeps_the_deployment_finding() {
+    let policy = "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n";
+    let stdout = staged_manifest_findings(&format!("{WEB_DEPLOYMENT}{policy}"), WEB_DEPLOYMENT);
+    assert!(
+        stdout.contains("all.yaml:1:1: error [k8s-require-network-policy]"),
+        "{stdout}"
+    );
+}
+
+// The index holds no policy; only the working copy does.
+// A staged run reads the index, never the disk.
+#[test]
+fn a_staged_run_reads_linked_manifests_from_the_index() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    common::without_type_aware_rules(root);
+    let unrelated = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n";
+    fs::write(root.join("netpol.yaml"), unrelated).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    fs::write(root.join("deploy.yaml"), WEB_DEPLOYMENT).unwrap();
+    git(root, &["add", "deploy.yaml"]);
+    let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n";
+    fs::write(root.join("netpol.yaml"), policy).unwrap();
+    let out = common::comply()
+        .current_dir(root)
+        .args(["--staged", "--diff-only"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("deploy.yaml:1:1: error [k8s-require-network-policy]"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// The account goes; the Deployment's document stays untouched.
+#[test]
+fn a_staged_removal_of_its_service_account_keeps_the_deployment_finding() {
+    let account = "---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa\n";
+    let stdout = staged_manifest_findings(&format!("{WEB_DEPLOYMENT}{account}"), WEB_DEPLOYMENT);
+    assert!(
+        stdout.contains("all.yaml:14:7: error [k8s-non-existent-service-account]"),
+        "{stdout}"
+    );
 }
