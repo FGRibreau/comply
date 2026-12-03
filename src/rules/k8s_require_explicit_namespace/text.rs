@@ -1,7 +1,8 @@
 //! k8s-require-explicit-namespace tree-sitter backend (YAML AST).
 //!
-//! Namespaced resources must set `metadata.namespace` explicitly. Cluster-
-//! scoped kinds (Namespace, ClusterRole, admission policies, …) are exempt.
+//! Namespaced resources must set `metadata.namespace` explicitly.
+//! Cluster-scoped kinds, kustomize files and lists are exempt.
+//! Objects nested in another, and references, are exempt too.
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
@@ -51,14 +52,33 @@ const CLUSTER_SCOPED: &[(&str, &str)] = &[
     ("storagemigration.k8s.io", "StorageVersionMigration"),
 ];
 
+/// Common add-ons' kinds that take no namespace.
+/// The kustomize files are build inputs, not objects.
+const ADD_ON_NAMESPACELESS: &[(&str, &str)] = &[
+    ("argoproj.io", "ClusterAnalysisTemplate"),
+    ("capsule.clastix.io", "GlobalTenantResource"),
+    ("capsule.clastix.io", "Tenant"),
+    ("cert-manager.io", "ClusterIssuer"),
+    ("gateway.networking.k8s.io", "GatewayClass"),
+    ("kustomize.config.k8s.io", "Component"),
+    ("kustomize.config.k8s.io", "Kustomization"),
+    ("kyverno.io", "ClusterCleanupPolicy"),
+    ("kyverno.io", "ClusterPolicy"),
+    ("policies.kyverno.io", "MutatingPolicy"),
+    ("policies.kyverno.io", "ValidatingPolicy"),
+    ("remediation.medik8s.io", "NodeHealthCheck"),
+    ("snapshot.storage.k8s.io", "VolumeSnapshotClass"),
+    ("snapshot.storage.k8s.io", "VolumeSnapshotContent"),
+];
+
 crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostics|
-    if !y::is_k8s_manifest_mapping(node, source) {
+    if !y::is_k8s_manifest_mapping(node, source) || !is_applied_as_is(node, source) {
         return;
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let api_version = y::find_pair(node, source, "apiVersion")
         .and_then(|pair| y::pair_scalar_value(pair, source));
-    if is_cluster_scoped(api_version.as_deref(), &kind) {
+    if is_list(node, source) || is_namespaceless(api_version.as_deref(), &kind) {
         return;
     }
     if has_namespace(node, source) {
@@ -74,15 +94,43 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     ));
 }
 
-/// Whether `kind` of `api_version` is a cluster-scoped kind.
+/// Whether `kind` of `api_version` takes no namespace.
 /// A templated or unreadable apiVersion matches on the kind alone.
-fn is_cluster_scoped(api_version: Option<&str>, kind: &str) -> bool {
+fn is_namespaceless(api_version: Option<&str>, kind: &str) -> bool {
     let group = api_version
         .filter(|version| !version.contains("{{"))
         .map(|version| version.split_once('/').map_or("", |(group, _)| group));
     CLUSTER_SCOPED
         .iter()
+        .chain(ADD_ON_NAMESPACELESS)
         .any(|&(scoped_group, scoped)| scoped == kind && group.is_none_or(|group| group == scoped_group))
+}
+
+/// Whether `mapping` is a document or a list item.
+/// Any other nesting embeds an object, or references one.
+fn is_applied_as_is(mapping: tree_sitter::Node, source: &[u8]) -> bool {
+    y::is_document_top(mapping) || is_list_item(mapping, source)
+}
+
+/// Whether `mapping` sits under `items` of a top list.
+fn is_list_item(mapping: tree_sitter::Node, source: &[u8]) -> bool {
+    // Item, sequence, then the block and the pair holding it.
+    let pair = mapping.parent().and_then(|block| block.parent());
+    let pair = pair.and_then(|item| item.parent()).and_then(|sequence| sequence.parent());
+    let Some(pair) = pair.and_then(|block| block.parent()) else {
+        return false;
+    };
+    let Some(list) = pair.parent().filter(|list| y::is_document_top(*list)) else {
+        return false;
+    };
+    let is_items = y::pair_key_text(pair, source).as_deref() == Some("items");
+    is_items && is_list(list, source)
+}
+
+/// Whether `mapping` lists objects rather than being one.
+fn is_list(mapping: tree_sitter::Node, source: &[u8]) -> bool {
+    let is_list_kind = y::manifest_kind(mapping, source).is_some_and(|kind| kind.ends_with("List"));
+    is_list_kind && y::has_key(mapping, source, "items")
 }
 
 fn has_namespace(manifest: tree_sitter::Node, source: &[u8]) -> bool {
@@ -131,19 +179,6 @@ mod tests {
         assert!(run(yaml).is_empty());
     }
 
-    #[test]
-    fn ignores_cluster_scoped() {
-        let yaml =
-            "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: c";
-        assert!(run(yaml).is_empty());
-    }
-
-    #[test]
-    fn ignores_namespace_kind() {
-        let yaml = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod";
-        assert!(run(yaml).is_empty());
-    }
-
     /// An admission policy and its binding, as charts ships them.
     const POLICY_AND_BINDING: &str = "\
 apiVersion: admissionregistration.k8s.io/v1
@@ -175,18 +210,154 @@ spec:
         format!("apiVersion: {api_version}\nkind: {kind}\nmetadata:\n  name: n\n")
     }
 
-    #[test]
-    fn ignores_admission_policies_and_their_bindings() {
-        assert!(run(POLICY_AND_BINDING).is_empty());
-        for (version, kind) in [
-            ("v1beta1", "ValidatingAdmissionPolicy"),
-            ("v1beta1", "ValidatingAdmissionPolicyBinding"),
-            ("v1", "MutatingAdmissionPolicy"),
-            ("v1beta1", "MutatingAdmissionPolicyBinding"),
-        ] {
-            let api_version = format!("admissionregistration.k8s.io/{version}");
-            assert!(run(&bare(&api_version, kind)).is_empty(), "{kind}");
+    /// Bare manifests of each `(apiVersion, kind)` raise nothing.
+    fn assert_exempt(kinds: &[(&str, &str)]) {
+        for &(api_version, kind) in kinds {
+            assert!(run(&bare(api_version, kind)).is_empty(), "{kind}");
         }
+    }
+
+    #[test]
+    fn ignores_the_admission_kinds() {
+        assert!(run(POLICY_AND_BINDING).is_empty());
+        assert_exempt(&[
+            ("admissionregistration.k8s.io/v1beta1", "ValidatingAdmissionPolicy"),
+            ("admissionregistration.k8s.io/v1beta1", "ValidatingAdmissionPolicyBinding"),
+            ("admissionregistration.k8s.io/v1", "MutatingAdmissionPolicy"),
+            ("admissionregistration.k8s.io/v1beta1", "MutatingAdmissionPolicyBinding"),
+            ("admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration"),
+            ("admissionregistration.k8s.io/v1", "MutatingWebhookConfiguration"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_rbac_and_core_kinds() {
+        assert_exempt(&[
+            ("rbac.authorization.k8s.io/v1", "ClusterRole"),
+            ("rbac.authorization.k8s.io/v1", "ClusterRoleBinding"),
+            ("v1", "Namespace"),
+            ("v1", "PersistentVolume"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_api_extension_kinds() {
+        assert_exempt(&[
+            ("apiextensions.k8s.io/v1", "CustomResourceDefinition"),
+            ("apiregistration.k8s.io/v1", "APIService"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_storage_kinds() {
+        assert_exempt(&[
+            ("storage.k8s.io/v1", "StorageClass"),
+            ("storage.k8s.io/v1", "CSIDriver"),
+            ("storage.k8s.io/v1", "CSINode"),
+            ("snapshot.storage.k8s.io/v1", "VolumeSnapshotClass"),
+            ("snapshot.storage.k8s.io/v1", "VolumeSnapshotContent"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_scheduling_network_and_node_classes() {
+        assert_exempt(&[
+            ("scheduling.k8s.io/v1", "PriorityClass"),
+            ("networking.k8s.io/v1", "IngressClass"),
+            ("gateway.networking.k8s.io/v1", "GatewayClass"),
+            ("node.k8s.io/v1", "RuntimeClass"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_cluster_kinds_of_policy_add_ons() {
+        assert_exempt(&[
+            ("cert-manager.io/v1", "ClusterIssuer"),
+            ("kyverno.io/v1", "ClusterPolicy"),
+            ("kyverno.io/v2", "ClusterCleanupPolicy"),
+            ("policies.kyverno.io/v1alpha1", "ValidatingPolicy"),
+            ("policies.kyverno.io/v1alpha1", "MutatingPolicy"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_cluster_kinds_of_tenancy_and_operations_add_ons() {
+        assert_exempt(&[
+            ("capsule.clastix.io/v1beta2", "Tenant"),
+            ("capsule.clastix.io/v1beta2", "GlobalTenantResource"),
+            ("remediation.medik8s.io/v1alpha1", "NodeHealthCheck"),
+            ("argoproj.io/v1alpha1", "ClusterAnalysisTemplate"),
+        ]);
+    }
+
+    #[test]
+    fn ignores_the_kustomize_files() {
+        assert_exempt(&[
+            ("kustomize.config.k8s.io/v1beta1", "Kustomization"),
+            ("kustomize.config.k8s.io/v1alpha1", "Component"),
+        ]);
+    }
+
+    /// A namespaced `TenantResource`: Capsule places its items.
+    const TENANT_RESOURCE: &str = "\
+apiVersion: capsule.clastix.io/v1beta2
+kind: TenantResource
+metadata:
+  name: netpol
+  namespace: tenant-a
+spec:
+  resources:
+    - rawItems:
+        - apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: deny-all
+";
+
+    #[test]
+    fn ignores_an_object_nested_in_another() {
+        assert!(run(TENANT_RESOURCE).is_empty());
+    }
+
+    /// An autoscaler naming its target, which is no object.
+    const AUTOSCALER: &str = "\
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: app
+  namespace: prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: app
+";
+
+    #[test]
+    fn ignores_a_reference_to_an_object() {
+        assert!(run(AUTOSCALER).is_empty());
+    }
+
+    /// Two config maps in a list, one without a namespace.
+    const CONFIG_MAP_LIST: &str = "\
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: c
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: d
+      namespace: prod
+";
+
+    // A list is no object; each of its items is.
+    #[test]
+    fn flags_the_items_of_a_list_only() {
+        assert_eq!(run(CONFIG_MAP_LIST).len(), 1);
     }
 
     #[test]
@@ -214,6 +385,8 @@ spec:
             ("rbac.authorization.k8s.io/v1", "RoleBinding"),
             ("v1", "ConfigMap"),
             ("resource.k8s.io/v1", "ResourceClaim"),
+            ("postgresql.cnpg.io/v1", "Cluster"),
+            ("capsule.clastix.io/v1beta2", "TenantResource"),
         ] {
             assert_eq!(run(&bare(api_version, kind)).len(), 1, "{kind}");
         }
