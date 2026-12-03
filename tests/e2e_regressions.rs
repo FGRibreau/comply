@@ -854,3 +854,52 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// The `comply.toml` above a file applies from any directory.
+#[test]
+fn comply_toml_above_the_current_directory_applies() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let src = root.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    git(&root, &["config", "user.name", "t"]);
+    // SQL avoids oxlint, which refuses `..` paths.
+    fs::write(src.join("a.sql"), "CREATE TABLE t (data JSONB);\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "base"]);
+    fs::write(src.join("a.sql"), "CREATE TABLE t (data JSON);\n").unwrap();
+    git(&root, &["add", "-A"]);
+    // A decoy that is no ancestor of `src/a.sql`.
+    let on = "[rules.sql-jsonb-not-json]\ndisabled = false\n";
+    fs::write(src.join("sub/comply.toml"), on).unwrap();
+    let absolute = src.join("a.sql").display().to_string();
+    let runs: [(&std::path::Path, &[&str]); 6] = [
+        (&root, &["src/a.sql"]),
+        (&src, &["a.sql"]),
+        (&src, &["."]),
+        (&src, &["--staged"]),
+        (&src.join("sub"), &["../a.sql"]),
+        (&src.join("sub"), &[absolute.as_str()]),
+    ];
+    // Control: without the root `comply.toml`, every run sees the finding.
+    for (cwd, args) in runs {
+        common::comply()
+            .current_dir(cwd)
+            .args(args)
+            .assert()
+            .stdout(predicate::str::contains("sql-jsonb-not-json"));
+    }
+    let off = "[rules.sql-jsonb-not-json]\ndisabled = true\n";
+    fs::write(root.join("comply.toml"), off).unwrap();
+    for (cwd, args) in runs {
+        common::comply()
+            .current_dir(cwd)
+            .args(args)
+            .assert()
+            // Exit 2 would mean the run never linted.
+            .code(predicate::ne(2))
+            .stdout(predicate::str::contains("sql-jsonb-not-json").not());
+    }
+}

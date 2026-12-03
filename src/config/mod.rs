@@ -447,7 +447,9 @@ fn build_lang_config(raw: &mut ComplyToml) -> Result<LangConfigMap> {
 /// path to the file if one is found, or `None` if we hit the filesystem
 /// root without finding one.
 fn find_comply_toml(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
+    // A relative start would stop at the current directory.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut cur = crate::rules::path_utils::normalize_lexical(&cwd.join(start));
     loop {
         let candidate = cur.join(CONFIG_FILE_NAME);
         if candidate.is_file() {
