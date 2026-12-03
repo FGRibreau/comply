@@ -14,10 +14,13 @@ use crate::toolchain::ToolchainError;
 /// It prefers the first when both exist.
 const TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 
+/// How rustup installs itself.
+const RUSTUP_INSTALL: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
+
 /// The toolchain cargo runs for a workspace.
 pub(crate) struct Toolchain {
-    /// rustup's name for it, unless rustup is absent.
-    pub(crate) channel: Option<String>,
+    /// rustup's name for it.
+    pub(crate) channel: String,
     /// The directory of its cargo and rustc.
     bin: PathBuf,
 }
@@ -34,32 +37,46 @@ impl Toolchain {
 /// The nearest toolchain file in its repository names it.
 /// Else rustup's default does.
 /// rustup says where it sits.
-/// Without rustup, `PATH`'s first cargo is it.
 pub(crate) fn pinned_toolchain(workspace: &Path) -> Result<Toolchain, ToolchainError> {
-    if dir_on_path("rustup").is_none() {
-        let bin = dir_on_path("cargo").ok_or_else(|| ToolchainError::Missing {
-            what: "cargo is required to lint Rust but was not found".to_owned(),
-            install_cmd: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
-                .to_owned(),
-        })?;
-        return Ok(Toolchain { channel: None, bin });
-    }
     let channel = match repo_channel(workspace)? {
         Some(channel) => channel,
         None => default_toolchain()?,
     };
     let bin = toolchain_bin(&channel)?;
-    Ok(Toolchain {
-        channel: Some(channel),
-        bin,
-    })
+    Ok(Toolchain { channel, bin })
 }
 
-/// The first directory of `PATH` holding the binary `name`.
-fn dir_on_path(name: &str) -> Option<PathBuf> {
-    let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find(|dir| dir.join(&binary).is_file())
+/// cargo's home: `CARGO_HOME`, else `~/.cargo`.
+/// cargo reads its global config there.
+pub(crate) fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
+}
+
+/// The binary `name` in `cargo_home`'s `bin`.
+/// rustup and `cargo install` put their binaries there.
+/// `PATH` never picks it: a caller leads it anywhere.
+/// Absent, the error names that path.
+pub(crate) fn installed_tool(name: &str, install_cmd: &str) -> Result<PathBuf, ToolchainError> {
+    let home = cargo_home().filter(|home| home.is_absolute());
+    let home = home.ok_or_else(|| ToolchainError::Unusable {
+        what: format!("comply finds {name} in CARGO_HOME, which must be an absolute path"),
+    })?;
+    let tool = home
+        .join("bin")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if tool.is_file() {
+        return Ok(tool);
+    }
+    Err(ToolchainError::Missing {
+        what: format!(
+            "{name} is required to lint Rust. comply runs it only from {}, where it is missing",
+            path_line(&tool)
+        ),
+        install_cmd: install_cmd.to_owned(),
+    })
 }
 
 /// The directory where rustup keeps the binaries of `channel`.
@@ -84,7 +101,7 @@ fn toolchain_bin(channel: &str) -> Result<PathBuf, ToolchainError> {
 /// Runs `rustup args`, within the probe timeout.
 /// rustup checks the caller's `RUSTUP_TOOLCHAIN`, even under `--toolchain`.
 fn rustup(args: &[&str]) -> Result<Output, ToolchainError> {
-    let mut cmd = Command::new("rustup");
+    let mut cmd = Command::new(installed_tool("rustup", RUSTUP_INSTALL)?);
     cmd.args(args).env_remove("RUSTUP_TOOLCHAIN");
     let label = format!("rustup {}", args.join(" "));
     let unusable = |what: String| ToolchainError::Unusable { what };

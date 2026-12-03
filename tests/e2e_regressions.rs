@@ -1,5 +1,8 @@
 //! E2E regression tests — one per round of fixes, locking in the fix.
 
+#[cfg(unix)]
+#[path = "common/cargo_home.rs"]
+mod cargo_home;
 mod common;
 
 use common::write_ts_file;
@@ -4027,17 +4030,15 @@ fn cargo_shear_that_exits_1_without_a_finding_is_an_error() {
 fn shear_run(shear: &str) -> assert_cmd::assert::Assert {
     use std::os::unix::fs::PermissionsExt;
     let dir = rust_crate(&[("src/lib.rs", "pub fn f() {}\n")]);
-    let bin = TempDir::new().unwrap();
-    let script = bin.path().join("cargo-shear");
+    let home = TempDir::new().unwrap();
+    cargo_home::with_tools(home.path(), &["rustup"]);
+    let script = home.path().join("bin/cargo-shear");
     let version = "case \"$*\" in *--version*) echo 'cargo-shear 1.14.0'; exit 0;; esac";
     fs::write(&script, format!("#!/bin/sh\n{version}\n{shear}")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![bin.path().to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
     common::comply()
         .current_dir(dir.path())
-        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("CARGO_HOME", home.path())
         .arg(".")
         .assert()
 }
@@ -5066,11 +5067,12 @@ fn a_level_that_hides_nothing_in_the_rustflags_is_kept() {
 // Under HOME, `~/.cargo` is an ancestor too.
 // It is also the global config.
 // It is named once, with the global remedy.
+#[cfg(unix)]
 #[test]
 fn a_global_cargo_config_hiding_lints_is_named_once() {
     let home = TempDir::new().unwrap();
     let cargo_home = home.path().join(".cargo");
-    fs::create_dir_all(&cargo_home).unwrap();
+    cargo_home::with_tools(&cargo_home, &["rustup", "cargo-shear"]);
     let hiding = "[build]\nrustflags = [\"-Awarnings\"]\n";
     fs::write(cargo_home.join("config.toml"), hiding).unwrap();
     let project = home.path().join("project");
@@ -6250,21 +6252,17 @@ fn a_copy_sharing_a_target_is_judged_on_its_own_sources() {
 struct LoggedPass {
     real: std::path::PathBuf,
     log: std::path::PathBuf,
-    /// `PATH` with a rustup naming the logging toolchain first.
-    path: std::ffi::OsString,
+    /// A `CARGO_HOME` whose rustup names the logging toolchain.
+    cargo_home: std::path::PathBuf,
 }
 
-/// A toolchain in `bin` whose cargo-clippy logs comply's first pass.
-/// comply asks rustup where its toolchain sits.
-/// A rustup first on `PATH` answers with this one.
+/// A toolchain in `home` whose cargo-clippy logs comply's first pass.
+/// comply asks the rustup of `CARGO_HOME` where its toolchain sits.
+/// The rustup of `home` answers with this one.
 #[cfg(unix)]
-fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
+fn logging_cargo(home: &std::path::Path) -> LoggedPass {
     use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let rustup = std::env::split_paths(&path)
-        .map(|dir| dir.join("rustup"))
-        .find(|tool| tool.is_file())
-        .unwrap();
+    let rustup = common::cargo_home().join("bin/rustup");
     let which = std::process::Command::new(&rustup)
         .args(["which", "cargo"])
         .output()
@@ -6272,9 +6270,10 @@ fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
     let cargo = std::path::PathBuf::from(String::from_utf8(which.stdout).unwrap().trim());
     let real_bin = cargo.parent().unwrap();
     let real = real_bin.join("cargo-clippy");
-    let log = bin.join("log");
-    let toolchain = bin.join("toolchain");
+    let log = home.join("log");
+    let toolchain = home.join("toolchain");
     fs::create_dir_all(&toolchain).unwrap();
+    cargo_home::with_tools(home, &["cargo-shear"]);
     let logging = format!(
         "if [ \"$1\" = clippy ] && [ \"$2\" != --version ] && [ ! -e '{log}' ]; then\n  \
          {{ printf '%s\\n' \"$CLIPPY_CONF_DIR\"; printf '%s\\n' \"$@\"; }} > '{log}'\nfi\n\
@@ -6284,7 +6283,7 @@ fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
     );
     let scripts = [
         (
-            bin.join("rustup"),
+            home.join("bin/rustup"),
             format!(
                 "if [ \"$1\" = which ]; then echo '{}'; exit 0; fi\nexec '{}' \"$@\"",
                 toolchain.join("cargo").display(),
@@ -6305,10 +6304,12 @@ fn logging_cargo(bin: &std::path::Path) -> LoggedPass {
         fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let mut dirs = vec![bin.to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
-    let path = std::env::join_paths(dirs).unwrap();
-    LoggedPass { real, log, path }
+    let cargo_home = home.to_path_buf();
+    LoggedPass {
+        real,
+        log,
+        cargo_home,
+    }
 }
 
 /// `pass`, replayed by hand from `copy`, outside comply.
@@ -6344,11 +6345,11 @@ fn replay(pass: &LoggedPass, copy: &std::path::Path, target: &std::path::Path) {
 #[test]
 fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
     let target = TempDir::new().unwrap();
-    let bin = TempDir::new().unwrap();
-    let pass = logging_cargo(bin.path());
+    let home = TempDir::new().unwrap();
+    let pass = logging_cargo(home.path());
     let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
     let mut logged = sharing(clean.path(), target.path());
-    logged.env("PATH", &pass.path);
+    logged.env("CARGO_HOME", &pass.cargo_home);
     let (found, output) = len_zero_found(logged);
     assert_eq!(found, 0, "{output}");
     let dirty = rust_crate(&[("src/lib.rs", LEN_ZERO_LIB)]);
@@ -6364,11 +6365,11 @@ fn a_unit_the_other_copy_rebuilt_outside_comply_is_rebuilt() {
 #[test]
 fn a_unit_rebuilt_from_other_sources_under_its_old_date_is_rebuilt() {
     let target = TempDir::new().unwrap();
-    let bin = TempDir::new().unwrap();
-    let pass = logging_cargo(bin.path());
+    let home = TempDir::new().unwrap();
+    let pass = logging_cargo(home.path());
     let clean = rust_crate(&[("src/lib.rs", CLEAN_LIB)]);
     let mut logged = sharing(clean.path(), target.path());
-    logged.env("PATH", &pass.path);
+    logged.env("CARGO_HOME", &pass.cargo_home);
     let (found, output) = len_zero_found(logged);
     assert_eq!(found, 0, "{output}");
     let built = unit_times(target.path());

@@ -59,5 +59,15 @@ pub fn comply() -> assert_cmd::Command {
     );
     // Same-named fixtures in one target dir share artifacts.
     command.env_remove("CARGO_TARGET_DIR");
+    // comply finds rustup there, not under the fake `$HOME`.
+    command.env("CARGO_HOME", cargo_home());
     command
+}
+
+/// The `CARGO_HOME` the tests run under.
+pub fn cargo_home() -> PathBuf {
+    std::env::var_os("CARGO_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cargo"))
 }

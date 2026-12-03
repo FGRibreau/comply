@@ -1,6 +1,9 @@
 //! The caller's cargo, rustup or oxlint setup hides no finding.
 //! Each case once skipped a pass, or ran another tool.
 
+#[cfg(unix)]
+#[path = "common/cargo_home.rs"]
+mod cargo_home;
 mod common;
 
 use std::ffi::OsStr;
@@ -230,7 +233,7 @@ fn a_compiler_in_a_cargo_config_never_runs() {
             let home = dir.path().join("cargo-home");
             let case = format!("{key}, global: {is_global}");
             let run = if is_global {
-                fs::create_dir_all(&home).unwrap();
+                cargo_home::with_tools(&home, &["rustup", "cargo-shear"]);
                 fs::write(home.join("config.toml"), &config).unwrap();
                 staged_crate(&repo, &[]);
                 comply_staged(&repo, &[("CARGO_HOME", home.as_os_str())])
@@ -249,10 +252,33 @@ fn a_compiler_in_a_cargo_config_never_runs() {
 #[cfg(unix)]
 #[test]
 fn a_cargo_first_on_path_never_runs() {
+    assert_first_on_path_never_runs(&["cargo", "cargo-clippy", "clippy-driver", "rustc"]);
+}
+
+// A rustup first on PATH once named comply's toolchain.
+// comply runs the one in CARGO_HOME.
+#[cfg(unix)]
+#[test]
+fn a_rustup_first_on_path_never_runs() {
+    assert_first_on_path_never_runs(&["rustup"]);
+}
+
+// A cargo-shear first on PATH once judged dependencies.
+// comply runs the one in CARGO_HOME.
+#[cfg(unix)]
+#[test]
+fn a_cargo_shear_first_on_path_never_runs() {
+    assert_first_on_path_never_runs(&["cargo-shear"]);
+}
+
+/// Fakes of `tools`, first on `PATH`, never run.
+/// The finding stays.
+#[cfg(unix)]
+fn assert_first_on_path_never_runs(tools: &[&str]) {
     let dir = TempDir::new().unwrap();
     let ran = dir.path().join("ran");
     let bin = dir.path().join("bin");
-    for tool in ["cargo", "cargo-clippy", "clippy-driver", "rustc"] {
+    for tool in tools {
         script(
             &bin.join(tool),
             &format!("touch '{}'\nexit 1", ran.display()),
@@ -264,8 +290,28 @@ fn a_cargo_first_on_path_never_runs() {
     let repo = dir.path().join("repo");
     staged_crate(&repo, &[]);
     let run = comply_staged(&repo, &[("PATH", path.as_os_str())]);
-    assert_len_zero_found("PATH", &run);
-    assert!(!ran.exists(), "a cargo on PATH ran: {}{}", run.1, run.2);
+    let case = format!("{tools:?} first on PATH");
+    assert_len_zero_found(&case, &run);
+    assert!(!ran.exists(), "{case} ran: {}{}", run.1, run.2);
+}
+
+// rustup or cargo-shear missing from CARGO_HOME.
+// comply names where it looked, and never tries PATH.
+#[cfg(unix)]
+#[test]
+fn a_tool_missing_from_cargo_home_is_named() {
+    for (installed, missing) in [(&[][..], "rustup"), (&["rustup"][..], "cargo-shear")] {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("cargo-home");
+        cargo_home::with_tools(&home, installed);
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[]);
+        let (code, stdout, stderr) = comply_staged(&repo, &[("CARGO_HOME", home.as_os_str())]);
+        let expected = home.join("bin").join(missing);
+        assert_eq!(code, Some(2), "{missing}: {stdout}{stderr}");
+        let named = format!("comply runs it only from {}", expected.display());
+        assert!(stderr.contains(&named), "{missing}: {stderr}");
+    }
 }
 
 // A refused toolchain is not present.

@@ -376,7 +376,7 @@ fn drop_inherited_build_env(cmd: &mut Command) {
 }
 
 /// The tools comply runs from the toolchain's own directory.
-/// cargo-shear is not one, so `PATH` finds it.
+/// Others, like cargo-shear, come from `cargo install`'s directory.
 const TOOLCHAIN_TOOLS: [&str; 2] = ["cargo", "cargo-clippy"];
 
 /// `program args` for `workspace`, deaf to the caller's cargo setup.
@@ -391,7 +391,8 @@ pub(crate) fn cargo_command(
     let mut cmd = if TOOLCHAIN_TOOLS.contains(&program) {
         Command::new(toolchain.binary(program))
     } else {
-        Command::new(program)
+        let install = format!("cargo install {program}");
+        Command::new(rustup::installed_tool(program, &install)?)
     };
     cmd.args(args);
     drop_inherited_build_env(&mut cmd);
@@ -404,10 +405,8 @@ pub(crate) fn cargo_command(
     // `RUSTC` beats `build.rustc`.
     // cargo-clippy and cargo-shear run `CARGO`, never `PATH`'s cargo.
     cmd.env("RUSTC", toolchain.binary("rustc"))
-        .env("CARGO", toolchain.binary("cargo"));
-    if let Some(channel) = &toolchain.channel {
-        cmd.env("RUSTUP_TOOLCHAIN", channel);
-    }
+        .env("CARGO", toolchain.binary("cargo"))
+        .env("RUSTUP_TOOLCHAIN", &toolchain.channel);
     Ok(cmd)
 }
 
@@ -433,10 +432,7 @@ pub(crate) fn probe_cargo_tool(
 /// It then reads the one in `CARGO_HOME`, the global one.
 pub(crate) fn refuse_lint_level_rustflags() -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read the current directory")?;
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
-        .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
+    let home = rustup::cargo_home().map(|home| std::fs::canonicalize(&home).unwrap_or(home));
     let mut seen = FxHashSet::default();
     // Under HOME, `~/.cargo` is an ancestor too.
     let dirs = cwd
