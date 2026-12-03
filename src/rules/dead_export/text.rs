@@ -1427,7 +1427,10 @@ mod tests {
         }
         let config = Config::default();
         let discovered =
-            crate::files::discover(&crate::cli::ScanMode::All(dir.path().to_path_buf()))
+            crate::files::discover(
+                &crate::cli::ScanMode::All(dir.path().to_path_buf()),
+                std::path::Path::new(""),
+            )
                 .expect("discover");
         let refs: Vec<&SourceFile> = discovered.iter().collect();
         let project = ProjectCtx::load(&refs, &config);

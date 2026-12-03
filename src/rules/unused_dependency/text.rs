@@ -495,7 +495,11 @@ mod tests {
         fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
 
         let source_files =
-            crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
+            crate::files::discover(
+                &crate::cli::ScanMode::All(root.to_path_buf()),
+                std::path::Path::new(""),
+            )
+            .unwrap();
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);
@@ -716,7 +720,11 @@ mod tests {
         fs::write(root.join("a.ts"), "export const x = 1;").unwrap();
 
         let source_files =
-            crate::files::discover(&crate::cli::ScanMode::All(root.to_path_buf())).unwrap();
+            crate::files::discover(
+                &crate::cli::ScanMode::All(root.to_path_buf()),
+                std::path::Path::new(""),
+            )
+            .unwrap();
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);

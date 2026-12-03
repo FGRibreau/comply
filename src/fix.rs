@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::files::{Language, SourceFile};
+use crate::invocation::Invocation;
 use crate::rules::{
     copy_apostrophe_style, french_nbsp_before_punctuation, no_raw_invisible_character,
 };
@@ -18,7 +19,11 @@ use crate::rules::{
 /// Run every available auto-fixer on the discovered files. Returns
 /// the number of fixer invocations that exited successfully — useful
 /// for the caller's "comply: ran N fixers" status line.
-pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> {
+pub fn apply_fixes(
+    discovered: &[SourceFile],
+    config: &Config,
+    invocation: &Invocation,
+) -> Result<usize> {
     let mut runs = 0;
     let ts_files: Vec<&SourceFile> = discovered
         .iter()
@@ -30,14 +35,15 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
         .collect();
 
     if !ts_files.is_empty() && oxlint_available() {
-        match run_oxlint_fix(&ts_files, config) {
+        match run_oxlint_fix(&ts_files, config, invocation) {
             Ok(()) => runs += 1,
             Err(e) => eprintln!("comply: oxlint --fix failed: {e:#}"),
         }
     }
 
     if !rs_files.is_empty() && clippy_available() {
-        runs += run_clippy_fix(&rs_files, config)?;
+        let clippy_runs = run_clippy_fix(&rs_files, config, invocation)?;
+        runs = clippy_runs.saturating_add(runs);
     }
 
     Ok(runs)
@@ -46,7 +52,11 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
 /// Rewrites copy typography findings on disk, then drops them.
 /// Returns how many it rewrote. Paths resolve against `root`.
 /// A file that fails stays untouched and reported.
-pub fn rewrite_copy(diagnostics: &mut Vec<Diagnostic>, root: &Path) -> usize {
+pub fn rewrite_copy(
+    diagnostics: &mut Vec<Diagnostic>,
+    root: &Path,
+    invocation: &Invocation,
+) -> usize {
     let mut by_path: FxHashMap<Arc<Path>, Vec<usize>> = FxHashMap::default();
     for (index, diagnostic) in diagnostics.iter().enumerate() {
         let is_copy = [
@@ -68,7 +78,10 @@ pub fn rewrite_copy(diagnostics: &mut Vec<Diagnostic>, root: &Path) -> usize {
         let findings: Vec<&Diagnostic> = indices.iter().map(|&i| &diagnostics[i]).collect();
         match rewrite_file(&file, &findings) {
             Ok(()) => rewritten.extend(indices),
-            Err(e) => eprintln!("comply: left {} untouched: {e:#}", file.display()),
+            Err(e) => eprintln!(
+                "comply: left {} untouched: {e:#}",
+                invocation.display(&file).display()
+            ),
         }
     }
     let kept = std::mem::take(diagnostics)
@@ -155,7 +168,7 @@ fn clippy_available() -> bool {
 /// batch. We pass the same generated oxlintrc the lint mode uses, so
 /// `--fix` only edits rules comply considers active. Without the
 /// config flag, oxlint would run with defaults and miss most fixes.
-fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
+fn run_oxlint_fix(files: &[&SourceFile], config: &Config, invocation: &Invocation) -> Result<()> {
     let bindings = crate::rules::collect_oxlint_bindings();
     let rule_entries: Vec<crate::oxlint_config::RuleEntry> = bindings
         .iter()
@@ -165,11 +178,13 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
         .context("failed to generate oxlintrc for --fix run")?;
 
     let mut cmd = Command::new("oxlint");
+    // Its report then names paths from the user's directory.
+    cmd.current_dir(invocation.dir());
     cmd.arg("--fix");
     cmd.arg("-c").arg(config_file.path());
     cmd.arg("--");
     for f in files {
-        cmd.arg(&f.path);
+        cmd.arg(invocation.display(&f.path));
     }
     let status = cmd
         .status()
@@ -188,7 +203,11 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
 /// Run `cargo clippy --fix --allow-dirty --allow-staged` once per
 /// distinct workspace touched by the input files, on the packages that
 /// own them. Returns the successful invocation count.
-fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
+fn run_clippy_fix(
+    files: &[&SourceFile],
+    config: &Config,
+    invocation: &Invocation,
+) -> Result<usize> {
     let mut runs = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<String> = Vec::new();
@@ -198,14 +217,17 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
             Some(root) => {
                 let packages = crate::runner_helpers::cargo_package_args(&root, &files_in_ws);
                 if let Err(e) = invoke_clippy_fix(&root, &packages, config) {
-                    eprintln!("comply: clippy --fix failed for {}: {e:#}", root.display());
+                    eprintln!(
+                        "comply: clippy --fix failed for {}: {e:#}",
+                        invocation.display(&root).display()
+                    );
                 } else {
                     runs += 1;
                 }
             }
             None => {
                 for f in files_in_ws {
-                    skipped.push(f.path.display().to_string());
+                    skipped.push(invocation.display(&f.path).display().to_string());
                 }
             }
         }

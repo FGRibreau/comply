@@ -1,0 +1,1252 @@
+$ (root) comply
+./top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+./src/sub/new.sql:1:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 11 violations found
+[exit Some(1)]
+
+$ (root) comply --json
+[
+  {
+    "path": "./top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./top.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/new.sql",
+    "line": 1,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply src/sub
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+src/sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+src/sub/new.sql:1:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 5 violations found
+[exit Some(1)]
+
+$ (root) comply --json ./src/
+[
+  {
+    "path": "./src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/new.sql",
+    "line": 1,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --working-tree
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 4 violations found
+[exit Some(1)]
+
+$ (root) comply --json --working-tree
+[
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (root) comply --working-tree --diff-only
+src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 2 violations found
+[exit Some(1)]
+
+$ (root) comply --json --working-tree --diff-only
+[
+  {
+    "path": "src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (root) comply --staged
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 4 violations found
+[exit Some(1)]
+
+$ (root) comply --json --staged
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (root) comply --staged --diff-only
+other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 2 violations found
+[exit Some(1)]
+
+$ (root) comply --json --staged --diff-only
+[
+  {
+    "path": "other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (root) comply --last-commit
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+src/sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 10 violations found
+[exit Some(1)]
+
+$ (root) comply --json --last-commit
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --last-commit --diff-only
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 5 violations found
+[exit Some(1)]
+
+$ (root) comply --json --last-commit --diff-only
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --range HEAD~1 HEAD
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+src/sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 10 violations found
+[exit Some(1)]
+
+$ (root) comply --json --range HEAD~1 HEAD
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --range HEAD~1 HEAD --diff-only
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 5 violations found
+[exit Some(1)]
+
+$ (root) comply --json --range HEAD~1 HEAD --diff-only
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --commit HEAD
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+src/sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 10 violations found
+[exit Some(1)]
+
+$ (root) comply --json --commit HEAD
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --commit HEAD --diff-only
+other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 5 violations found
+[exit Some(1)]
+
+$ (root) comply --json --commit HEAD --diff-only
+[
+  {
+    "path": "other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "src/sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "top.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (src) comply
+./a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+./sub/new.sql:1:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 7 violations found
+[exit Some(1)]
+
+$ (src) comply --json
+[
+  {
+    "path": "./a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/new.sql",
+    "line": 1,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (src) comply sub
+sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+sub/new.sql:1:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 5 violations found
+[exit Some(1)]
+
+$ (src) comply --json ./sub/
+[
+  {
+    "path": "./sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/new.sql",
+    "line": 1,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "./sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (src) comply --json ../other
+[
+  {
+    "path": "../other/d.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "../other/d.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (src) comply sub/b.sql
+sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 2 violations found
+[exit Some(1)]
+
+$ (src) comply --working-tree
+a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 2 violations found
+[exit Some(1)]
+
+$ (src) comply --json --working-tree
+[
+  {
+    "path": "a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (src) comply --staged
+sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+
+comply: 2 violations found
+[exit Some(1)]
+
+$ (src) comply --json --staged
+[
+  {
+    "path": "sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  }
+]
+[stderr]
+[exit Some(1)]
+
+$ (src) comply --last-commit
+a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 6 violations found
+[exit Some(1)]
+
+$ (src) comply --json --last-commit
+[
+  {
+    "path": "a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (src) comply --range HEAD~1 HEAD
+a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+
+comply: 6 violations found
+[exit Some(1)]
+
+$ (src) comply --json --range HEAD~1 HEAD
+[
+  {
+    "path": "a.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "a.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/b.sql",
+    "line": 2,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/b.sql",
+    "line": 3,
+    "column": 1,
+    "ruleId": "sql-jsonb-not-json",
+    "message": "`JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.",
+    "severity": "error"
+  },
+  {
+    "path": "sub/c.ts",
+    "line": 2,
+    "column": 1,
+    "ruleId": "no-debugger",
+    "message": "`debugger` statement is not allowed",
+    "severity": "error"
+  },
+  {
+    "path": "sub/c.ts",
+    "line": 1,
+    "column": 14,
+    "ruleId": "screaming-snake-for-constants",
+    "message": "Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.",
+    "severity": "error"
+  }
+]
+[stderr]
+comply: no tsconfig.json found — skipping type-aware rules.
+[exit Some(1)]
+
+$ (root) comply --fix
+
+  x eslint(no-debugger): `debugger` statement is not allowed
+   ,-[src/sub/c.ts:2:1]
+ 1 | export const one = 1;
+ 2 | debugger;
+   : ^^^^^^^^^
+   `----
+  help: Remove the debugger statement
+
+Found 0 warnings and 1 error.
+Finished in (masked)
+./top.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./top.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./other/d.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./other/d.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+src/sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+./src/sub/new.sql:1:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./src/sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: ran 1 fixer(s); re-linting
+comply: no tsconfig.json found — skipping type-aware rules.
+comply: rewrote 0 copy finding(s)
+
+comply: 11 violations found
+[exit Some(1)]
+
+$ (src) comply --fix
+
+  x eslint(no-debugger): `debugger` statement is not allowed
+   ,-[sub/c.ts:2:1]
+ 1 | export const one = 1;
+ 2 | debugger;
+   : ^^^^^^^^^
+   `----
+  help: Remove the debugger statement
+
+Found 0 warnings and 1 error.
+Finished in (masked)
+./a.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./a.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./sub/c.ts:1:14: error [screaming-snake-for-constants] Top-level constant `one` is not in `SCREAMING_SNAKE_CASE`.
+sub/c.ts:2:1: error [no-debugger] `debugger` statement is not allowed
+./sub/new.sql:1:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./sub/b.sql:2:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+./sub/b.sql:3:1: error [sql-jsonb-not-json] `JSON` re-parses on every read. Use `JSONB` for indexable, binary storage.
+[stderr]
+comply: ran 1 fixer(s); re-linting
+comply: no tsconfig.json found — skipping type-aware rules.
+comply: rewrote 0 copy finding(s)
+
+comply: 7 violations found
+[exit Some(1)]

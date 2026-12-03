@@ -48,6 +48,8 @@ pub struct App {
     haystacks: Vec<String>,
     cwd: PathBuf,
     cwd_canonical: PathBuf,
+    /// The user's directory: paths and the editor start there.
+    dir: PathBuf,
 
     pub view_mode: ViewMode,
     by_file: BTreeMap<Arc<Path>, Vec<usize>>,
@@ -143,6 +145,7 @@ impl App {
         diagnostics: Vec<Diagnostic>,
         sources: FxHashMap<Arc<Path>, String>,
         display_root: PathBuf,
+        dir: PathBuf,
     ) -> Self {
         let line_offsets: FxHashMap<Arc<Path>, Vec<(usize, usize)>> = sources
             .iter()
@@ -190,7 +193,7 @@ impl App {
 
         let total = diagnostics.len();
         let cwd_canonical =
-            std::fs::canonicalize(&display_root).unwrap_or_else(|_| display_root.clone());
+            std::fs::canonicalize(dir.join(&display_root)).unwrap_or_else(|_| display_root.clone());
 
         let mut app = Self {
             diagnostics,
@@ -199,6 +202,7 @@ impl App {
             haystacks,
             cwd: display_root,
             cwd_canonical,
+            dir,
             view_mode: ViewMode::All,
             by_file,
             by_rule,
@@ -640,18 +644,55 @@ impl App {
         );
 
         if is_gui {
-            let _ = ProcessCommand::new(cmd).args(&editor_args).spawn();
+            if let Err(e) = ProcessCommand::new(cmd)
+                .args(&editor_args)
+                .current_dir(&self.dir)
+                .spawn()
+            {
+                self.status_message = Some(format!("cannot start {cmd}: {e}"));
+            }
         } else {
             let _ = crossterm::terminal::disable_raw_mode();
             let _ =
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen,);
 
-            let _ = ProcessCommand::new(cmd).args(&editor_args).status();
+            if let Err(e) = ProcessCommand::new(cmd)
+                .args(&editor_args)
+                .current_dir(&self.dir)
+                .status()
+            {
+                self.status_message = Some(format!("cannot start {cmd}: {e}"));
+            }
 
             let _ = crossterm::terminal::enable_raw_mode();
             let _ =
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen,);
             self.needs_redraw = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostic::Severity;
+
+    #[test]
+    fn display_root_is_read_from_the_users_directory() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let dir = fixture.path().canonicalize().expect("canonical tempdir");
+        std::fs::create_dir(dir.join("sub")).expect("create sub");
+        let path: Arc<Path> = Arc::from(dir.join("sub/x.ts"));
+        let diag = Diagnostic {
+            path: Arc::clone(&path),
+            line: 1,
+            column: 1,
+            rule_id: "no-debugger".into(),
+            message: "m".into(),
+            severity: Severity::Error,
+            span: None,
+        };
+        let app = App::new(vec![diag], FxHashMap::default(), PathBuf::from("sub"), dir);
+        assert_eq!(app.display_path(&path), "x.ts");
     }
 }

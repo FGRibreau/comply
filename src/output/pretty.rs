@@ -25,7 +25,7 @@ use super::span_resolver::resolve_line_span;
 /// file can't be read fall back to the eslint-like single-line form for that
 /// entry only.
 #[must_use]
-pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
+pub fn render_pretty(diagnostics: &[Diagnostic], base: &std::path::Path) -> String {
     let mut out = String::new();
     // `without_primary_span_start()` stops miette from appending its own
     // `:{line}:{col}` suffix to the header label. We then own the whole
@@ -45,7 +45,8 @@ pub fn render_pretty(diagnostics: &[Diagnostic]) -> String {
     }
 
     for (path, diags) in by_file {
-        let source_text = match std::fs::read_to_string(path) {
+        // Read from `base`; the header shows the path as given.
+        let source_text = match std::fs::read_to_string(base.join(path)) {
             Ok(s) => s,
             Err(_) => {
                 // File unreadable — fall back to eslint line per diagnostic.
@@ -171,7 +172,7 @@ mod tests {
             severity: Severity::Error,
             span: Some((6, 1)),
         };
-        let out = render_pretty(&[diag]);
+        let out = render_pretty(&[diag], std::path::Path::new(""));
         assert!(out.contains("no-weak-cipher"), "rule id missing: {out}");
         assert!(out.contains("example message"), "message missing: {out}");
         assert!(out.contains("const x = 1;"), "source frame missing: {out}");
@@ -189,7 +190,7 @@ mod tests {
             severity: Severity::Error,
             span: None,
         };
-        let out = render_pretty(&[diag]);
+        let out = render_pretty(&[diag], std::path::Path::new(""));
         assert!(
             out.contains("foo.ts:10:5: error [no-weak-cipher] msg"),
             "unreadable-file fallback missing: {out}"
@@ -208,7 +209,7 @@ mod tests {
             severity: Severity::Error,
             span: Some((0, 3)),
         };
-        let out = render_pretty(&[diag]);
+        let out = render_pretty(&[diag], std::path::Path::new(""));
         assert!(out.contains("not-a-real-rule-id"));
         assert!(out.contains("unknown rule message"));
     }
@@ -225,7 +226,31 @@ mod tests {
             severity: Severity::Error,
             span: None,
         };
-        let out = render_pretty(&[diag]);
+        let out = render_pretty(&[diag], std::path::Path::new(""));
         assert!(out.contains("second"), "second line not highlighted: {out}");
+    }
+
+    #[test]
+    fn reads_a_relative_path_from_the_base() {
+        let path = write_fixture("fixture_d.ts", "const fromBase = 1;\n");
+        let base = path.parent().expect("fixture dir");
+        let diag = Diagnostic {
+            path: std::sync::Arc::from(std::path::Path::new("fixture_d.ts")),
+            line: 1,
+            column: 7,
+            rule_id: "no-weak-cipher".into(),
+            message: "m".into(),
+            severity: Severity::Error,
+            span: Some((6, 9)),
+        };
+        let out = render_pretty(&[diag], base);
+        assert!(
+            out.contains("const fromBase = 1;"),
+            "source frame missing: {out}"
+        );
+        assert!(
+            out.contains("fixture_d.ts:1:7"),
+            "path not shown as given: {out}"
+        );
     }
 }

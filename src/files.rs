@@ -207,8 +207,10 @@ pub fn is_javascript_source(path: &Path) -> bool {
 }
 
 /// Discover files to lint based on the resolved scan mode.
+/// Git modes list only the changes under `scope`.
+/// `scope` is relative to the repository root; empty means all.
 #[must_use = "discovered files must be linted or the scan was wasted"]
-pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
+pub fn discover(mode: &ScanMode, scope: &Path) -> Result<Vec<SourceFile>> {
     let files = match mode {
         ScanMode::All(path) => {
             let files = walk_directory(path)?;
@@ -225,13 +227,13 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
             };
             return Ok(drop_complyignored(files, &working_directory()?, &top));
         }
-        ScanMode::WorkingTree => git_diff_files(&[])?,
-        ScanMode::Staged => git_diff_files(&["--cached"])?,
+        ScanMode::WorkingTree => git_diff_files(&[], scope)?,
+        ScanMode::Staged => git_diff_files(&["--cached"], scope)?,
         // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
         // working tree and mixes unstaged changes into "last commit" results.
-        ScanMode::LastCommit => git_diff_files(&["HEAD~1", "HEAD"])?,
-        ScanMode::Commit(sha) => git_show_files(sha)?,
-        ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
+        ScanMode::LastCommit => git_diff_files(&["HEAD~1", "HEAD"], scope)?,
+        ScanMode::Commit(sha) => git_show_files(sha, scope)?,
+        ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()], scope)?,
     };
     let top = git_toplevel(Path::new("."))?;
     // `git show` lists paths from the repository root, `git diff --relative`
@@ -453,21 +455,32 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
 
 /// `git diff --name-only` with the given args. Used for working-tree, staged,
 /// last-commit, and range modes.
-fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
+fn git_diff_files(args: &[&str], scope: &Path) -> Result<Vec<SourceFile>> {
     let mut cmd = Command::new("git");
     cmd.arg("diff")
         .args(args)
         .args(["--name-only", "--diff-filter=d", "--relative"]);
+    within(&mut cmd, scope);
     capture_git_output(cmd, "git diff")
 }
 
 /// `git show --name-only` for a single commit — handles initial and merge
 /// commits, which `git diff <sha>~1 <sha>` cannot.
-fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
+fn git_show_files(sha: &str, scope: &Path) -> Result<Vec<SourceFile>> {
     let mut cmd = Command::new("git");
     cmd.args(["show", "--name-only", "--pretty=format:", "--diff-filter=d"])
         .arg(sha);
+    within(&mut cmd, scope);
     capture_git_output(cmd, "git show")
+}
+
+/// Restricts a git listing to `scope`, taken literally.
+fn within(cmd: &mut Command, scope: &Path) {
+    if !scope.as_os_str().is_empty() {
+        let mut pathspec = std::ffi::OsString::from(":(literal)");
+        pathspec.push(scope);
+        cmd.arg("--").arg(pathspec);
+    }
 }
 
 /// Spawn git, validate exit status, then classify the output paths.
@@ -739,10 +752,10 @@ mod tests {
         std::fs::write(top.join("app/vendored/skipped.ts"), "x").unwrap();
         std::fs::write(top.join(".complyignore"), "app/vendored/\n").unwrap();
 
-        let names: Vec<_> = discover(&ScanMode::All(top.join("app/vendored")))
+        let names: Vec<_> = discover(&ScanMode::All(top.join("app/vendored")), Path::new(""))
             .expect("discover")
             .into_iter()
-            .chain(discover(&ScanMode::All(top.join("app"))).expect("discover"))
+            .chain(discover(&ScanMode::All(top.join("app")), Path::new("")).expect("discover"))
             .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
 

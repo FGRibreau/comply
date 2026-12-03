@@ -193,6 +193,8 @@ comply --range <from> <to>    # files changed between two commits
 comply --working-tree --diff-only   # restrict findings to changed lines only
 ```
 
+From a subdirectory, comply lints from the project root: the git top level, or outside git the directory of the nearest `comply.toml`. Manifests and the `comply.toml` above you still apply. Git modes list only the changes under your directory, and every path is printed from it.
+
 ### Common flags
 
 | Flag | Description |

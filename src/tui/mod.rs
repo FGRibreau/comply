@@ -28,13 +28,14 @@ pub fn run(
     diagnostics: Vec<Diagnostic>,
     sources: FxHashMap<Arc<Path>, String>,
     display_root: std::path::PathBuf,
+    dir: std::path::PathBuf,
     theme: Option<&str>,
 ) -> Result<()> {
     if let Some(name) = theme {
         highlight::set_theme(name);
     }
     highlight::preload();
-    let mut app = App::new(diagnostics, sources, display_root);
+    let mut app = App::new(diagnostics, sources, display_root, dir);
 
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

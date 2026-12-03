@@ -31,6 +31,7 @@ mod frameworks;
 mod function_duplicate_detection;
 mod icu;
 mod ignore_comments;
+mod invocation;
 mod list;
 mod lsp;
 mod output;
@@ -57,6 +58,7 @@ use cli::{Cli, Command, ConfigAction, ScanMode};
 use config::Config;
 use diagnostic::Diagnostic;
 use files::{Language, SourceFile};
+use invocation::Invocation;
 
 /// The whole pipeline is allocation-heavy and massively parallel (one
 /// arena + AST + diagnostic buffers per file across every rayon worker).
@@ -68,18 +70,45 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const RAYON_WORKER_STACK_SIZE_BYTES: usize = 32 * 1024 * 1024;
 
 fn main() -> ExitCode {
+    let mut cli = Cli::parse();
+    let invocation = match locate_invocation(&mut cli) {
+        Ok(invocation) => invocation,
+        Err(e) => return fail(&e),
+    };
+    // The only change of directory, before any thread starts.
+    if let Err(e) = std::env::set_current_dir(invocation.root()) {
+        return fail(&anyhow::Error::from(e).context("cannot enter the project root"));
+    }
     rayon::ThreadPoolBuilder::new()
         .stack_size(RAYON_WORKER_STACK_SIZE_BYTES)
         .build_global()
         .ok();
-    match run() {
+    match run(&cli, &invocation) {
         Ok(true) => ExitCode::from(1),  // violations found
         Ok(false) => ExitCode::from(0), // clean
-        Err(e) => {
-            eprintln!("{}", failure_message(&e));
-            ExitCode::from(2)
-        }
+        Err(e) => fail(&e),
     }
+}
+
+/// Prints why the run failed, then exits 2.
+fn fail(e: &anyhow::Error) -> ExitCode {
+    eprintln!("{}", failure_message(e));
+    ExitCode::from(2)
+}
+
+/// Lints run from the project root, their path resolved first.
+/// Other commands stay in the user's directory.
+fn locate_invocation(cli: &mut Cli) -> Result<Invocation> {
+    let dir = std::env::current_dir()?.canonicalize()?;
+    let path = match &mut cli.command {
+        None => &mut cli.path,
+        Some(Command::Rules { path, .. }) => path,
+        Some(_) => return Ok(Invocation::stay(dir)),
+    };
+    let mut invocation = Invocation::locate(dir)?;
+    let typed = path.take().unwrap_or_else(|| std::path::PathBuf::from("."));
+    *path = Some(invocation.resolve(&typed));
+    Ok(invocation)
 }
 
 /// The stderr text for a failed run.
@@ -108,6 +137,42 @@ mod tests {
     #[test]
     fn rayon_worker_stack_size_covers_deep_project_walks() {
         const { assert!(RAYON_WORKER_STACK_SIZE_BYTES >= 32 * 1024 * 1024) };
+    }
+
+    #[test]
+    fn only_main_changes_directory_before_the_pool_starts() {
+        // Split in two so this test does not count itself.
+        let needle = concat!("set_current", "_dir(");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let main_rs = root.join("src/main.rs");
+        let sites: Vec<_> = ignore::WalkBuilder::new(root.join("src"))
+            .add(root.join("tests"))
+            .build()
+            .map(|entry| entry.expect("walk the sources").into_path())
+            .flat_map(|path| {
+                let count = std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .matches(needle)
+                    .count();
+                std::iter::repeat_n(path, count)
+            })
+            .collect();
+        assert_eq!(
+            sites,
+            [main_rs.clone()],
+            "one change of directory, in main.rs"
+        );
+        let text = std::fs::read_to_string(&main_rs).expect("read main.rs");
+        let (_, body) = text
+            .split_once("fn main() -> ExitCode {")
+            .expect("main() in main.rs");
+        let (before_pool, _) = body
+            .split_once("ThreadPoolBuilder::new()")
+            .expect("the rayon pool in main()");
+        assert!(
+            before_pool.contains(needle),
+            "main() moves before the pool starts"
+        );
     }
 
     fn write_ts(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {
@@ -348,8 +413,7 @@ mod tests {
 }
 
 /// Dispatch on the top-level subcommand. Default = lint.
-fn run() -> Result<bool> {
-    let cli = Cli::parse();
+fn run(cli: &Cli, invocation: &Invocation) -> Result<bool> {
     if cli.tui && cli.command.is_some() {
         eprintln!("warning: --tui is ignored when a subcommand is specified");
     }
@@ -398,6 +462,7 @@ fn run() -> Result<bool> {
                 path.clone()
                     .unwrap_or_else(|| std::path::PathBuf::from(".")),
                 should_emit_json,
+                invocation,
             )
         }
         Some(Command::Config { ref action }) => {
@@ -427,7 +492,7 @@ fn run() -> Result<bool> {
             runtime.block_on(lsp::run());
             Ok(false)
         }
-        None => lint_project(&cli),
+        None => lint_project(cli, invocation),
     }
 }
 
@@ -615,9 +680,10 @@ fn lint_with_rules(
     filter: &[String],
     path: std::path::PathBuf,
     should_emit_json: bool,
+    invocation: &Invocation,
 ) -> Result<bool> {
     let mode = cli::ScanMode::All(path);
-    let discovered = files::discover(&mode)?;
+    let discovered = files::discover(&mode, invocation.rel())?;
     if discovered.is_empty() {
         if should_emit_json {
             println!("[]");
@@ -654,26 +720,27 @@ fn lint_with_rules(
         .collect();
 
     let after_overrides = apply_config_filters(requested, &config);
-    let after_suppressions =
+    let mut after_suppressions =
         ignore_comments::apply_to_all(after_overrides, &discovered, &clean_files);
     let has_violations = !after_suppressions.is_empty();
 
+    show_from_the_users_directory(&mut after_suppressions, invocation);
     if should_emit_json {
         report_diagnostics_json(&after_suppressions)?;
     } else {
-        report_diagnostics(&after_suppressions);
+        report_diagnostics(&after_suppressions, invocation.dir());
     }
     Ok(has_violations)
 }
 
 /// Top-level lint orchestrator. Returns `true` if any violation was reported.
-fn lint_project(cli: &Cli) -> Result<bool> {
+fn lint_project(cli: &Cli, invocation: &Invocation) -> Result<bool> {
     let mut timings = Timings::default();
     let t_total = Instant::now();
 
     let mode = cli.scan_mode();
     let t_discovery = Instant::now();
-    let discovered = files::discover(&mode)?;
+    let discovered = files::discover(&mode, invocation.rel())?;
     timings.discovery = t_discovery.elapsed();
 
     if discovered.is_empty() {
@@ -709,7 +776,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     // architectural diagnostics no fixer can address.
     if cli.fix {
         let t_fix = Instant::now();
-        let runs = fix::apply_fixes(&discovered, &config)?;
+        let runs = fix::apply_fixes(&discovered, &config, invocation)?;
         timings.fix = t_fix.elapsed();
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
@@ -739,7 +806,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
         changed_lines::retain_in_diff(&mut after_suppressions, &changed);
     }
     if cli.fix {
-        let rewritten = fix::rewrite_copy(&mut after_suppressions, &paths_root);
+        let rewritten = fix::rewrite_copy(&mut after_suppressions, &paths_root, invocation);
         eprintln!("comply: rewrote {rewritten} copy finding(s)");
     }
     timings.post = t_post.elapsed();
@@ -760,33 +827,16 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             std::process::exit(2);
         }
         if has_violations {
-            let paths: FxHashSet<&std::path::Path> =
-                after_suppressions.iter().map(|d| d.path.as_ref()).collect();
-            let sources: FxHashMap<std::sync::Arc<std::path::Path>, String> = paths
-                .into_iter()
-                .map(|p| {
-                    let content = std::fs::read_to_string(p).unwrap_or_default();
-                    (std::sync::Arc::from(p), content)
-                })
-                .collect();
-            let display_root = match &mode {
-                ScanMode::All(path) => {
-                    if path.is_file() {
-                        path.parent().unwrap_or(path).to_path_buf()
-                    } else {
-                        path.clone()
-                    }
-                }
-                _ => std::env::current_dir().unwrap_or_default(),
-            };
-            tui::run(after_suppressions, sources, display_root, config.theme())?;
+            explore_in_tui(after_suppressions, &mode, invocation, &config)?;
         } else {
             println!("comply: all clear");
         }
     } else if cli.should_emit_json {
+        show_from_the_users_directory(&mut after_suppressions, invocation);
         report_diagnostics_json(&after_suppressions)?;
     } else {
-        report_diagnostics(&after_suppressions);
+        show_from_the_users_directory(&mut after_suppressions, invocation);
+        report_diagnostics(&after_suppressions, invocation.dir());
     }
     if cli.timings {
         print_timings(&timings);
@@ -845,7 +895,7 @@ fn collect_all_diagnostics(
         } else {
             root
         };
-        full_project_files = files::discover(&cli::ScanMode::All(root))?;
+        full_project_files = files::discover(&cli::ScanMode::All(root), std::path::Path::new(""))?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
@@ -1222,19 +1272,57 @@ fn lint_typescript(
     Ok(diagnostics)
 }
 
+/// Finding paths as the user's directory names them.
+fn show_from_the_users_directory(diagnostics: &mut [Diagnostic], invocation: &Invocation) {
+    for diagnostic in diagnostics {
+        diagnostic.path = std::sync::Arc::from(invocation.display(&diagnostic.path));
+    }
+}
+
+/// The TUI shows and opens paths from the user's directory.
+fn explore_in_tui(
+    mut diagnostics: Vec<Diagnostic>,
+    mode: &ScanMode,
+    invocation: &Invocation,
+    config: &Config,
+) -> Result<()> {
+    show_from_the_users_directory(&mut diagnostics, invocation);
+    let paths: FxHashSet<&std::path::Path> = diagnostics.iter().map(|d| d.path.as_ref()).collect();
+    let sources: FxHashMap<std::sync::Arc<std::path::Path>, String> = paths
+        .into_iter()
+        .map(|p| {
+            let content = std::fs::read_to_string(invocation.dir().join(p)).unwrap_or_default();
+            (std::sync::Arc::from(p), content)
+        })
+        .collect();
+    let display_root = match mode {
+        ScanMode::All(path) => {
+            let typed = invocation.display(path);
+            if path.is_file() {
+                typed.parent().unwrap_or(&typed).to_path_buf()
+            } else {
+                typed
+            }
+        }
+        _ => invocation.dir().to_path_buf(),
+    };
+    let dir = invocation.dir().to_path_buf();
+    tui::run(diagnostics, sources, display_root, dir, config.theme())
+}
+
 /// Print diagnostics and a summary line.
 ///
 /// On an interactive terminal we render the miette-powered pretty frames so
 /// humans get code context and remediation inline. Piped or redirected
 /// stdout (CI, grep, editors parsing output) keeps the ESLint-like form so
 /// existing pipelines continue to work untouched.
-fn report_diagnostics(diagnostics: &[Diagnostic]) {
+fn report_diagnostics(diagnostics: &[Diagnostic], base: &std::path::Path) {
     if diagnostics.is_empty() {
         println!("comply: all clear");
         return;
     }
     let formatted = if std::io::stdout().is_terminal() {
-        output::render_pretty(diagnostics)
+        output::render_pretty(diagnostics, base)
     } else {
         output::format_eslint(diagnostics)
     };

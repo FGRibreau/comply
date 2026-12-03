@@ -978,17 +978,12 @@ fn findings_from(
         Some(2),
         "{args:?} in {cwd:?}: {stdout}{stderr}"
     );
-    // `--diff-only` prints paths from the root, others from `cwd`.
-    let base = if args.contains(&"--diff-only") {
-        root
-    } else {
-        cwd
-    };
+    // Every mode prints paths from `cwd`.
     let findings: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
     findings
         .iter()
         .map(|finding| {
-            let path = fs::canonicalize(base.join(finding["path"].as_str().unwrap())).unwrap();
+            let path = fs::canonicalize(cwd.join(finding["path"].as_str().unwrap())).unwrap();
             let path = path.strip_prefix(root).unwrap().display().to_string();
             let rule = finding["ruleId"].as_str().unwrap().to_owned();
             (path, finding["line"].as_u64().unwrap(), rule)
@@ -1005,11 +1000,11 @@ fn every_directory_sees_the_same_findings_in_every_mode() {
     // Each directory, and how a full scan names `src/sub` there.
     let dirs = [(&root, "src/sub"), (&src, "sub"), (&sub, ".")];
     let mut modes: Vec<Vec<&str>> = vec![Vec::new()];
-    // `--commit` crashes in a subdirectory, a separate defect.
-    let git_modes: [&[&str]; 4] = [
+    let git_modes: [&[&str]; 5] = [
         &["--working-tree"],
         &["--staged"],
         &["--last-commit"],
+        &["--commit", "HEAD"],
         &["--range", "HEAD~1", "HEAD"],
     ];
     for mode in git_modes {
@@ -1047,4 +1042,377 @@ fn staged_diff_only_in_a_subdirectory_keeps_the_staged_line() {
         "sql-jsonb-not-json".to_owned(),
     );
     assert!(found.contains(&staged), "{found:?}");
+}
+
+/// Writes `content` at `path` under `root`, parents included.
+fn write_at(root: &std::path::Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+/// Twenty lines that no-clones flags once copied.
+fn clone_block(line: impl Fn(usize) -> String) -> String {
+    (1..=20).map(line).collect()
+}
+
+/// One case per site walking up or comparing raw paths.
+/// The manifests sit at the root, the code under `src`.
+#[cfg(unix)]
+fn repo_with_a_case_per_site() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let write = |path: &str, content: &str| write_at(root, path, content);
+    write(
+        "package.json",
+        r#"{"name":"fx","version":"1.0.0","dependencies":{"declared-dep":"1"},
+"devDependencies":{"devonly":"1","vitest":"1"},"files":["src/pub/"],
+"scripts":{"gen":"tsx src/pub/gen/run.ts"}}
+"#,
+    );
+    write("karma.conf.js", "module.exports = {};\n");
+    write(".env.example", "DECLARED_VAR=1\n");
+    write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"strict":true,"paths":{"@app/*":["./src/*"]}}}
+"#,
+    );
+    write(".gitignore", "node_modules\n");
+    link_global_typescript_go(root);
+    let dev_import = "import dev from \"devonly\";\nexport const d = dev;\n";
+    write(
+        "src/implicit.ts",
+        "import pad from \"undeclared-pkg\";\nexport const p = pad;\n",
+    );
+    write("src/pub/prod.ts", dev_import);
+    write("src/hidden.ts", dev_import);
+    write("src/pub/gen/helper.ts", dev_import);
+    write("src/pub/gen/run.ts", "export const run = 1;\n");
+    write(
+        "src/env.ts",
+        "export const env = process.env.UNDECLARED_VAR;\n",
+    );
+    write("src/esm/package.json", r#"{"name":"esm","version":"1.0.0"}"#);
+    write(
+        "src/esm/alias.ts",
+        "import { real } from \"@app/real\";\nexport const a = real;\n",
+    );
+    write("src/real.ts", "export const real = 1;\n");
+    write(
+        "src/wild/package.json",
+        r#"{"name":"wild","version":"1.0.0","exports":{"./*":"./lib/*.ts"}}"#,
+    );
+    write("src/wild/lib/w.ts", "export const w = 1;\n");
+    write(
+        "src/pkgf/package.json",
+        r#"{"name":"pkgf","version":"1.0.0","files":["lib/"]}"#,
+    );
+    write("src/pkgf/index.ts", "export const i = 1;\n");
+    write("src/pkgf/lib/l.ts", "export const l = 1;\n");
+    write("src/pkgf/loose.ts", "export const o = 1;\n");
+    write(
+        "src/escape.ts",
+        "import { gone } from \"../missing\";\nexport const m = gone;\n",
+    );
+    write(
+        "src/escape_far.ts",
+        "import { far } from \"../../outside-root\";\nexport const f = far;\n",
+    );
+    write("src/vitest.config.ts", "export default {};\n");
+    write(
+        "src/done.test.ts",
+        "import { it } from \"vitest\";\nit(\"waits\", (done) => {\n  done();\n});\n",
+    );
+    write(
+        "src/views/List.vue",
+        "<script setup lang=\"ts\">\nimport { ref } from \"vue\";\nconst page = ref(1);\n</script>\n",
+    );
+    write(
+        "src/lib2/package.json",
+        r#"{"name":"lib2","version":"1.0.0","main":"dist/index.js","devDependencies":{"devonly":"1"}}"#,
+    );
+    write("src/lib2/src/bundled.ts", dev_import);
+    write("src/lib2/build.ts", dev_import);
+    write(
+        "src/app/package.json",
+        r#"{"name":"app","version":"1.0.0","private":true}"#,
+    );
+    write("src/app/index.ts", "console.log(\"start\");\n");
+    write(
+        "src/app/other.ts",
+        "console.log(\"loaded\");\nexport const o = 1;\n",
+    );
+    write("src/ngpkg/package.json", r#"{"name":"ngpkg","version":"1.0.0"}"#);
+    write("src/ngpkg/BUILD.bazel", "ng_package(name = \"npm_package\")\n");
+    write("src/ngpkg/index.ts", "export const api = 1;\n");
+    write("src/story/Button.stories.ts", "export const Story = 1;\n");
+    write("src/story/helper.ts", dev_import);
+    let ts_block = clone_block(|i| {
+        format!("export const value_{i} = computeExpensive({i}, \"param_{i}\");\n")
+    });
+    write("src/dup.ts", &ts_block);
+    write("src/lib2/src/dup.ts", &ts_block);
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [[example]]\nname = \"ex\"\npath = \"src/sub/ex.rs\"\n",
+    );
+    write("src/lib.rs", "pub mod sub;\npub mod twin;\n");
+    write("src/sub/mod.rs", "pub fn shared() -> u32 { 1 }\n");
+    write(
+        "src/sub/ex.rs",
+        "fn helper() -> Result<(), Box<dyn std::error::Error>> {\n    Ok(())\n}\n\
+         fn main() {\n    let _ = helper();\n}\n",
+    );
+    write("src/orphan.rs", "pub fn orphan() -> u32 { 2 }\n");
+    write(
+        "src/crate_b/Cargo.toml",
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let rust_block = clone_block(|i| {
+        format!("pub const VALUE_{i}: u32 = compute_expensive({i}, \"param_{i}\");\n")
+    }) + "const fn compute_expensive(v: u32, _p: &str) -> u32 { v }\n";
+    write(
+        "src/crate_b/src/lib.rs",
+        &format!("{rust_block}pub static LIMIT: u32 = 5;\n"),
+    );
+    write(
+        "src/crate_b/tests/it.rs",
+        "static LIMIT: u32 = 5;\n#[test]\nfn limit() {\n    assert_eq!(LIMIT, 5);\n}\n",
+    );
+    write("src/twin.rs", &rust_block);
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "fixture"]);
+    dir
+}
+
+/// A scan of `src` from the root: (path, rule, flagged).
+/// Each row exercises one site.
+#[cfg(unix)]
+const SITE_CASES: &[(&str, &str, bool)] = &[
+    // nearest_package_json: the root manifest lacks the import.
+    ("src/implicit.ts", "no-implicit-deps", true),
+    // walk_up_finding_ts_js_config: the root tsconfig maps the alias.
+    ("src/esm/alias.ts", "no-implicit-deps", false),
+    // walk_up_finding: the root .env.example lacks the variable.
+    ("src/env.ts", "no-undeclared-env-var", true),
+    // The root manifest publishes `src/pub/`.
+    ("src/pub/prod.ts", "no-extraneous-import", true),
+    // is_excluded_from_files_whitelist: not published.
+    ("src/hidden.ts", "no-extraneous-import", false),
+    // is_in_script_entry_dir: next to a script entry.
+    ("src/pub/gen/helper.ts", "no-extraneous-import", false),
+    // script_entry_matches: a root script runs it.
+    ("src/pub/gen/run.ts", "dead-export", false),
+    // is_bundled_build_input: bundled into the package's main.
+    ("src/lib2/src/bundled.ts", "no-extraneous-import", false),
+    // is_root_level_build_script: a build script of the package.
+    ("src/lib2/build.ts", "no-extraneous-import", false),
+    // nearest_story_dir: a helper of the story catalog.
+    ("src/story/helper.ts", "no-extraneous-import", false),
+    // runs_under_karma: karma sits at the root.
+    ("src/done.test.ts", "vitest-no-done-callback", false),
+    // is_wildcard_entry_file: exported by `./*`.
+    ("src/wild/lib/w.ts", "unused-file", false),
+    // is_in_published_files_surface: a published directory, the index.
+    ("src/pkgf/lib/l.ts", "unused-file", false),
+    ("src/pkgf/index.ts", "unused-file", false),
+    ("src/pkgf/loose.ts", "unused-file", true),
+    // is_ng_package_entry_file: a Bazel ng_package barrel.
+    ("src/ngpkg/index.ts", "dead-export", false),
+    // The package entry is exempt, another module is not.
+    ("src/app/index.ts", "no-side-effects-in-initialization", false),
+    ("src/app/other.ts", "no-side-effects-in-initialization", true),
+    // is_route_component: a component under `views`.
+    ("src/views/List.vue", "vue-url-state-for-filters", true),
+    // require-path-exists: a missing module inside the project.
+    ("src/escape.ts", "require-path-exists", true),
+    // nearest_package_root: one relative path in two packages.
+    ("src/dup.ts", "no-clones", false),
+    // nearest_crate_root: one block in two crates.
+    ("src/twin.rs", "no-clones", false),
+    // declares_executable_at: an `[[example]]` target.
+    ("src/sub/ex.rs", "rust-box-dyn-error-without-send-sync", false),
+    // declares_target_at: no crate root declares it.
+    ("src/orphan.rs", "rust-orphan-module", true),
+    // is_cargo_test_target: flagged in the crate, exempt in tests.
+    ("src/crate_b/src/lib.rs", "rust-const-for-static-no-interior-mut", true),
+    ("src/crate_b/tests/it.rs", "rust-const-for-static-no-interior-mut", false),
+    // The root manifest declares a dependency nothing imports.
+    ("package.json", "unused-dependency", true),
+    // A crate inside another crate is not a release root.
+    ("src/crate_b/Cargo.toml", "cargo-release-profile-lto", false),
+];
+
+/// Every directory sees the same findings at every site.
+#[cfg(unix)]
+#[test]
+fn every_directory_sees_the_same_findings_at_every_site() {
+    let dir = repo_with_a_case_per_site();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let at_root = findings_from(&root, &root, &["src"]);
+    for (path, rule, flagged) in SITE_CASES {
+        let found = at_root
+            .iter()
+            .any(|(p, _, r)| p.as_str() == *path && r.as_str() == *rule);
+        assert_eq!(found, *flagged, "{rule} on {path}: {at_root:?}");
+    }
+    for (cwd, scan) in [(root.join("src"), "."), (root.join("src/sub"), "..")] {
+        let here = findings_from(&root, &cwd, &[scan]);
+        let only_root: Vec<_> = at_root.difference(&here).collect();
+        let only_here: Vec<_> = here.difference(&at_root).collect();
+        assert!(
+            only_root.is_empty() && only_here.is_empty(),
+            "in {}: root only {only_root:?}, here only {only_here:?}",
+            cwd.display()
+        );
+    }
+}
+
+/// Changes at the root, in `src`, `src/sub` and `other`.
+fn repo_changed_everywhere() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let append = |path: &str, text: &str| {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(path))
+            .unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    };
+    let json = |table: &str| format!("CREATE TABLE {table} (data JSON);\n");
+    let sql = ["top.sql", "src/a.sql", "src/sub/b.sql", "other/d.sql"];
+    for path in sql {
+        write_at(root, path, "CREATE TABLE t (id INT);\n");
+    }
+    write_at(root, "src/sub/c.ts", "export const one = 1;\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    for path in sql {
+        append(path, &json("u"));
+    }
+    append("src/sub/c.ts", "debugger;\n");
+    git(root, &["commit", "-qam", "second"]);
+    // Staged, then unstaged, then untracked.
+    append("src/sub/b.sql", &json("v"));
+    append("other/d.sql", &json("v"));
+    git(root, &["add", "-A"]);
+    append("src/a.sql", &json("w"));
+    append("top.sql", &json("w"));
+    write_at(root, "src/sub/new.sql", &json("x"));
+    dir
+}
+
+/// One run of comply in `cwd`, then all it printed.
+/// oxlint's timing line is masked.
+fn transcript(cwd: &std::path::Path, label: &str, args: &[&str]) -> String {
+    let out = common::comply()
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout: String = String::from_utf8_lossy(&out.stdout)
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with("Finished in ") {
+                "Finished in (masked)\n"
+            } else {
+                line
+            }
+        })
+        .collect();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let typed: String = args.iter().map(|arg| format!(" {arg}")).collect();
+    format!(
+        "$ ({label}) comply{typed}\n{stdout}[stderr]\n{stderr}[exit {:?}]\n\n",
+        out.status.code()
+    )
+}
+
+/// main's outputs, recorded by `COMPLY_BLESS_GOLDEN=1` on main.
+const GOLDEN: &str = "tests/golden/outputs-from-root-and-src.txt";
+
+/// Outputs from the root and `src` match main's exactly.
+#[test]
+fn outputs_from_the_root_and_from_src_match_main() {
+    let dir = repo_changed_everywhere();
+    let root = dir.path();
+    let src = root.join("src");
+    let git_modes: [&[&str]; 5] = [
+        &["--working-tree"],
+        &["--staged"],
+        &["--last-commit"],
+        &["--range", "HEAD~1", "HEAD"],
+        &["--commit", "HEAD"],
+    ];
+    let mut actual = String::new();
+    let scans: [&[&str]; 4] = [&[], &["--json"], &["src/sub"], &["--json", "./src/"]];
+    for args in scans {
+        actual += &transcript(root, "root", args);
+    }
+    for mode in git_modes {
+        for args in [
+            mode.to_vec(),
+            [&["--json"][..], mode].concat(),
+            [mode, &["--diff-only"]].concat(),
+            [&["--json"][..], mode, &["--diff-only"]].concat(),
+        ] {
+            actual += &transcript(root, "root", &args);
+        }
+    }
+    let scans: [&[&str]; 6] = [
+        &[],
+        &["--json"],
+        &["sub"],
+        &["--json", "./sub/"],
+        &["--json", "../other"],
+        &["sub/b.sql"],
+    ];
+    for args in scans {
+        actual += &transcript(&src, "src", args);
+    }
+    // main crashes on `--commit` and empties `--diff-only` in `src`.
+    for mode in &git_modes[..4] {
+        actual += &transcript(&src, "src", mode);
+        actual += &transcript(&src, "src", &[&["--json"][..], *mode].concat());
+    }
+    for cwd in ["", "src"] {
+        let fresh = repo_changed_everywhere();
+        let label = if cwd.is_empty() { "root" } else { "src" };
+        actual += &transcript(&fresh.path().join(cwd), label, &["--fix"]);
+    }
+    let actual = format!("{}\n", actual.trim_end());
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN);
+    if std::env::var_os("COMPLY_BLESS_GOLDEN").is_some() {
+        fs::create_dir_all(golden.parent().unwrap()).unwrap();
+        fs::write(&golden, &actual).unwrap();
+    }
+    let expected = fs::read_to_string(&golden).unwrap();
+    let mut run = "";
+    for (got, main) in actual.lines().zip(expected.lines()) {
+        if got.starts_with("$ (") {
+            run = got;
+        }
+        assert_eq!(got, main, "in `{run}`");
+    }
+    assert!(actual == expected, "same lines, other lengths");
+}
+
+/// A file argument is read from the user's directory.
+#[test]
+fn a_file_argument_is_read_from_the_users_directory() {
+    let dir = repo_changed_everywhere();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let found = findings_from(&root, &root.join("src"), &["sub/b.sql"]);
+    let lines: Vec<(&str, u64)> = found
+        .iter()
+        .map(|(path, line, _)| (path.as_str(), *line))
+        .collect();
+    assert_eq!(lines, [("src/sub/b.sql", 2), ("src/sub/b.sql", 3)]);
 }
