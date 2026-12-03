@@ -451,6 +451,7 @@ pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)
     let files = drop_complyignored(files, &base, &top);
     let files = drop_eslint_ignored(files, &base, &base);
     if let Some(divergence) = &divergence {
+        divergence.refuse_nested()?;
         divergence.refuse_stale(&base, &files)?;
         divergence.refuse_decisive(&listed)?;
     }
@@ -881,6 +882,37 @@ impl Divergence {
             crate::index_view::Snapshot::load(&self.top, entries, listed, &self.closure)?;
         crate::index_view::install(snapshot)?;
         Ok(policy)
+    }
+
+    /// Refuses judged files under a nested, non-submodule `.git`.
+    /// git commits them, but comply's searches would stop there.
+    /// Only the index's submodules bound a staged run.
+    fn refuse_nested(&self) -> Result<()> {
+        if !self.is_staged {
+            return Ok(());
+        }
+        let gaps: Vec<(PathBuf, String)> = self
+            .listed
+            .iter()
+            .filter_map(|path| {
+                let inside = self.inside(path)?;
+                let nested = inside.ancestors().skip(1).find(|dir| {
+                    let has_git = self.top.join(dir).join(".git").symlink_metadata().is_ok();
+                    !dir.as_os_str().is_empty() && has_git
+                })?;
+                let is_submodule = self
+                    .judged
+                    .get(nested)
+                    .is_some_and(crate::index_view::Entry::is_gitlink);
+                let why = format!(
+                    "it sits under {}, a repository the index holds as no submodule. \
+                     Remove that `.git`, or add the repository as a submodule",
+                    nested.join(".git").display()
+                );
+                (!is_submodule).then(|| (inside.to_path_buf(), why))
+            })
+            .collect();
+        crate::toolchain::refuse_unanalyzed(&gaps)
     }
 
     /// Refuses each of `files` whose disk copy differs.

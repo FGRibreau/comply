@@ -395,6 +395,8 @@ pub(crate) fn cargo_command(
     };
     cmd.args(args);
     drop_inherited_build_env(&mut cmd);
+    // A build script's git must not rewrite the judged index.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     // An empty wrapper beats every cargo config, global ones too.
     // cargo-clippy then sets clippy-driver as its own.
     cmd.env("RUSTC_WRAPPER", "")

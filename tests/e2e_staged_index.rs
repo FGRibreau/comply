@@ -604,6 +604,23 @@ fn s1b_an_empty_git_file_keeps_the_root_config() {
     gate(root).assert_finding("must be >= 5");
 }
 
+// Only an index submodule may cut the config search.
+#[test]
+fn a_judged_file_under_a_nested_repository_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("comply.toml", STRICT_HPA_TOML)]);
+    stage(
+        root,
+        &[(
+            "sub/hpa.yaml",
+            &hpa("kind: HorizontalPodAutoscaler", "  minReplicas: 3"),
+        )],
+    );
+    git(root, &["init", "-q", "sub"]);
+    gate(root).assert_refused("no submodule");
+}
+
 // F15: an upper-case extension is still a manifest.
 #[test]
 fn p4_an_upper_case_extension_is_judged() {
