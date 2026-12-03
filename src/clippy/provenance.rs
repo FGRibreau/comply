@@ -411,7 +411,7 @@ fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
 /// Has cargo remove `packages`' units for the next pass.
 fn clean(manifest: &Path, packages: &BTreeSet<String>) -> Result<()> {
     let workspace = manifest.parent().unwrap_or(manifest);
-    let mut cmd = super::cargo_command("cargo", &["clean"], workspace)?;
+    let mut cmd = super::build_command("cargo", &["clean"], workspace)?;
     cmd.args(["--quiet", "--manifest-path"]).arg(manifest);
     for package in packages {
         cmd.args(["-p", package]);

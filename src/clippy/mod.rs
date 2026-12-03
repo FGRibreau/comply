@@ -10,6 +10,7 @@ mod provenance;
 mod remap;
 mod rustup;
 mod schema;
+mod target_dir;
 
 use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -407,6 +408,21 @@ pub(crate) fn cargo_command(
     cmd.env("RUSTC", toolchain.binary("rustc"))
         .env("CARGO", toolchain.binary("cargo"))
         .env("RUSTUP_TOOLCHAIN", &toolchain.channel);
+    // cargo looks its subcommands up on `PATH`.
+    // The toolchain's own come first.
+    cmd.env("PATH", toolchain.path_first()?);
+    Ok(cmd)
+}
+
+/// [`cargo_command`] for a command that builds `workspace`.
+/// Beside mbx, it builds in comply's own directory.
+pub(crate) fn build_command(
+    program: &str,
+    args: &[&str],
+    workspace: &Path,
+) -> Result<Command, crate::toolchain::ToolchainError> {
+    let mut cmd = cargo_command(program, args, workspace)?;
+    target_dir::apply(&mut cmd, workspace)?;
     Ok(cmd)
 }
 
@@ -561,9 +577,9 @@ fn invoke_clippy(
     let manifest = workspace.join(MANIFEST);
     // Cargo's own `check` wins over any alias of that name.
     let mut cmd = if pass == Pass::Check {
-        cargo_command("cargo", &["check"], workspace)?
+        build_command("cargo", &["check"], workspace)?
     } else {
-        cargo_command("cargo-clippy", &["clippy"], workspace)?
+        build_command("cargo-clippy", &["clippy"], workspace)?
     };
     cmd.args(packages);
     cmd.args([
@@ -721,7 +737,7 @@ struct Layout {
 /// The members of `workspace`, and where cargo builds them.
 fn workspace_layout(workspace: &Path) -> Result<Layout> {
     let manifest = workspace.join(MANIFEST);
-    let mut cmd = cargo_command("cargo", &["metadata"], workspace)?;
+    let mut cmd = build_command("cargo", &["metadata"], workspace)?;
     cmd.args(["--no-deps", "--format-version=1", "--manifest-path"])
         .arg(&manifest);
     let output = crate::runner_helpers::run_bounded(&mut cmd, METADATA_TIMEOUT, "cargo metadata")?;

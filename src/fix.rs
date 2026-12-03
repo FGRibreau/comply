@@ -253,7 +253,7 @@ fn invoke_clippy_fix(
     files: &[&SourceFile],
 ) -> Result<()> {
     let manifest = workspace.join("Cargo.toml");
-    let mut cmd = crate::clippy::cargo_command("cargo-clippy", &["clippy"], workspace)?;
+    let mut cmd = crate::clippy::build_command("cargo-clippy", &["clippy"], workspace)?;
     cmd.args(packages);
     cmd.args([
         "--fix",

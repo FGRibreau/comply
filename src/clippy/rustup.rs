@@ -31,6 +31,18 @@ impl Toolchain {
         self.bin
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
+
+    /// The caller's `PATH`, behind this toolchain's directory.
+    pub(crate) fn path_first(&self) -> Result<std::ffi::OsString, ToolchainError> {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(self.bin.clone()).chain(std::env::split_paths(&inherited));
+        std::env::join_paths(dirs).map_err(|err| ToolchainError::Unusable {
+            what: format!(
+                "comply could not put {} first on PATH: {err}",
+                path_line(&self.bin)
+            ),
+        })
+    }
 }
 
 /// The toolchain `workspace` pins.

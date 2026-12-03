@@ -52,9 +52,16 @@ fn staged_crate(root: &Path, files: &[(&str, &str)]) {
 /// The rustup proxy of `cargo test` sets `RUSTUP_TOOLCHAIN`.
 /// A commit hook's shell does not.
 fn comply_staged(root: &Path, envs: &[(&str, &OsStr)]) -> (Option<i32>, String, String) {
+    let target = root.with_file_name("target");
+    let beside = [("CARGO_TARGET_DIR", target.as_os_str())];
+    comply_staged_with(root, &[&beside[..], envs].concat())
+}
+
+/// `comply --staged` in `root`, with only `envs` set.
+/// Cargo builds in `root/target`.
+fn comply_staged_with(root: &Path, envs: &[(&str, &OsStr)]) -> (Option<i32>, String, String) {
     let mut cmd = common::comply();
     cmd.current_dir(root)
-        .env("CARGO_TARGET_DIR", root.with_file_name("target"))
         .env_remove("RUSTUP_TOOLCHAIN")
         .arg("--staged");
     for (name, value) in envs {
@@ -252,7 +259,7 @@ fn a_compiler_in_a_cargo_config_never_runs() {
 #[cfg(unix)]
 #[test]
 fn a_cargo_first_on_path_never_runs() {
-    assert_first_on_path_never_runs(&["cargo", "cargo-clippy", "clippy-driver", "rustc"]);
+    assert_first_on_path_never_runs(&["cargo", "cargo-clippy", "clippy-driver", "rustc"], &[]);
 }
 
 // A rustup first on PATH once named comply's toolchain.
@@ -260,7 +267,7 @@ fn a_cargo_first_on_path_never_runs() {
 #[cfg(unix)]
 #[test]
 fn a_rustup_first_on_path_never_runs() {
-    assert_first_on_path_never_runs(&["rustup"]);
+    assert_first_on_path_never_runs(&["rustup"], &[]);
 }
 
 // A cargo-shear first on PATH once judged dependencies.
@@ -268,13 +275,27 @@ fn a_rustup_first_on_path_never_runs() {
 #[cfg(unix)]
 #[test]
 fn a_cargo_shear_first_on_path_never_runs() {
-    assert_first_on_path_never_runs(&["cargo-shear"]);
+    assert_first_on_path_never_runs(&["cargo-shear"], &[]);
+}
+
+/// A build script that has cargo run `cargo-clippy` by name.
+const CLIPPY_BY_NAME: &str = "fn main() {\n    \
+    let cargo = std::env::var_os(\"CARGO\").unwrap();\n    \
+    let run = std::process::Command::new(cargo).args([\"clippy\", \"--version\"]).status();\n    \
+    assert!(run.is_ok_and(|status| status.success()));\n}\n";
+
+// cargo looks a subcommand up on PATH.
+// A cargo-clippy first on the caller's PATH once ran.
+#[cfg(unix)]
+#[test]
+fn cargo_finds_its_subcommands_in_the_toolchain_first() {
+    assert_first_on_path_never_runs(&["cargo-clippy"], &[("build.rs", CLIPPY_BY_NAME)]);
 }
 
 /// Fakes of `tools`, first on `PATH`, never run.
-/// The finding stays.
+/// The finding in a crate with `files` stays.
 #[cfg(unix)]
-fn assert_first_on_path_never_runs(tools: &[&str]) {
+fn assert_first_on_path_never_runs(tools: &[&str], files: &[(&str, &str)]) {
     let dir = TempDir::new().unwrap();
     let ran = dir.path().join("ran");
     let bin = dir.path().join("bin");
@@ -288,7 +309,7 @@ fn assert_first_on_path_never_runs(tools: &[&str]) {
     let dirs = std::iter::once(bin).chain(std::env::split_paths(&path));
     let path = std::env::join_paths(dirs).unwrap();
     let repo = dir.path().join("repo");
-    staged_crate(&repo, &[]);
+    staged_crate(&repo, files);
     let run = comply_staged(&repo, &[("PATH", path.as_os_str())]);
     let case = format!("{tools:?} first on PATH");
     assert_len_zero_found(&case, &run);
@@ -312,6 +333,75 @@ fn a_tool_missing_from_cargo_home_is_named() {
         let named = format!("comply runs it only from {}", expected.display());
         assert!(stderr.contains(&named), "{missing}: {stderr}");
     }
+}
+
+/// Links `repo/target` to `dest`, as mbx does.
+#[cfg(unix)]
+fn link_target(repo: &Path, dest: &Path) {
+    std::os::unix::fs::symlink(dest, repo.join("target")).unwrap();
+}
+
+// mbx restores cached units into the `target` it links.
+// comply once built there too, and could replay them.
+#[cfg(unix)]
+#[test]
+fn a_linked_target_gets_a_directory_of_comply_s_own() {
+    let dir = TempDir::new().unwrap();
+    let view = dir.path().join("view");
+    fs::create_dir_all(&view).unwrap();
+    let repo = dir.path().join("repo");
+    staged_crate(&repo, &[]);
+    link_target(&repo, &view);
+    assert_len_zero_found("linked target", &comply_staged_with(&repo, &[]));
+    let built: Vec<_> = fs::read_dir(&view)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(built, ["comply"]);
+}
+
+/// Where mbx keeps target views, under a home.
+#[cfg(unix)]
+const MBX_VIEWS: &str = if cfg!(target_os = "macos") {
+    "Library/Caches/mbx/targets/v1/view"
+} else {
+    ".cache/mbx/targets/v1/view"
+};
+
+// `mbx gc` removes a view and leaves its link.
+// comply then stopped on "Not a directory".
+// Outside the account's store, comply names the link and refuses.
+#[cfg(unix)]
+#[test]
+fn a_dangling_target_outside_the_account_s_mbx_store_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let gone = dir.path().join("gone/view");
+    assert_dangling_refused(&dir.path().join("repo-outside"), &gone, &[]);
+    let home = dir.path().join("home");
+    let fake_home = [("HOME", home.as_os_str())];
+    let repo = dir.path().join("repo-fake-home");
+    assert_dangling_refused(&repo, &home.join(MBX_VIEWS), &fake_home);
+    let xdg = dir.path().join("xdg");
+    let xdg_store = xdg.join("mbx/targets/v1/view");
+    let xdg_cache = [("XDG_CACHE_HOME", xdg.as_os_str())];
+    assert_dangling_refused(&dir.path().join("repo-xdg"), &xdg_store, &xdg_cache);
+}
+
+/// `repo`'s `target` dangles to `dest`, under `envs`.
+/// comply names the link and its target, then refuses.
+/// It creates nothing.
+#[cfg(unix)]
+fn assert_dangling_refused(repo: &Path, dest: &Path, envs: &[(&str, &OsStr)]) {
+    staged_crate(repo, &[]);
+    link_target(repo, dest);
+    let (code, stdout, stderr) = comply_staged_with(repo, envs);
+    let case = dest.display();
+    assert_eq!(code, Some(2), "{case}: {stdout}{stderr}");
+    for named in [repo.join("target"), dest.to_path_buf()] {
+        let named = named.display().to_string();
+        assert!(stderr.contains(&named), "{case}: {named} unnamed: {stderr}");
+    }
+    assert!(!dest.exists(), "comply created {case}");
 }
 
 // A refused toolchain is not present.
