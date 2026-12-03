@@ -650,6 +650,14 @@ pub fn is_templated(pair: Node, source: &[u8]) -> bool {
     written.is_some_and(|text| text.contains("{{"))
 }
 
+/// Whether `pair` holds a template or a non-empty scalar.
+/// An unquoted template parses as a mapping, not a scalar.
+#[must_use]
+pub fn is_set(pair: Node, source: &[u8]) -> bool {
+    is_templated(pair, source)
+        || pair_scalar_value(pair, source).is_some_and(|text| !text.is_empty())
+}
+
 /// Integer kubectl's YAML 1.1 loader reads from `text`.
 /// Underscores drop; signs and base prefixes apply.
 /// Prefixes: `0x`, `0o`, `0b`, or a leading `0`.

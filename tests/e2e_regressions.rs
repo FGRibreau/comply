@@ -7067,3 +7067,55 @@ fn a_staged_relabel_of_the_deployment_keeps_the_dangling_policy_finding() {
     let stdout = staged_manifest_findings(&before, &after);
     assert!(stdout.contains("[k8s-dangling-network-policy]"), "{stdout}");
 }
+
+// Helm renders an unquoted template; the field is set.
+// The empty copy shows each rule still fires.
+#[test]
+fn an_unquoted_template_value_sets_its_field() {
+    let templated = "apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: {{ .Release.Namespace }}
+spec:
+  strategy:
+    rollingUpdate:
+      maxUnavailable: {{ .Values.maxUnavailable }}
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: web:1.0
+          resources:
+            requests:
+              cpu: {{ .Values.cpu }}
+              memory: {{ .Values.memory }}
+            limits:
+              cpu: {{ .Values.cpu }}
+              memory: {{ .Values.memory }}
+";
+    let empty = templated
+        .replace("{{ .Release.Namespace }}", "''")
+        .replace("{{ .Values.cpu }}", "''")
+        .replace("{{ .Values.memory }}", "''")
+        .replace("{{ .Values.maxUnavailable }}", "''");
+    let files = [
+        ("templated.yaml", templated),
+        ("empty.yaml", empty.as_str()),
+    ];
+    let rules = [
+        "k8s-require-explicit-namespace",
+        "k8s-require-resource-limits",
+        "k8s-require-resource-requests",
+        "k8s-rolling-update-zero-unavailable",
+    ];
+    for rule in rules {
+        assert_eq!(flagged_files(&files, rule), ["empty.yaml"], "{rule}");
+    }
+}

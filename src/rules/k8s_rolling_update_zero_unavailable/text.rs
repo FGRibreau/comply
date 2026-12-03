@@ -21,7 +21,9 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         .and_then(|m| y::find_pair(m, source, "maxUnavailable"));
     match pair {
         Some(pair_node) => {
-            if y::pair_scalar_value(pair_node, source).as_deref() != Some("0") {
+            let is_zero = y::pair_scalar_value(pair_node, source).as_deref() == Some("0");
+            // A template is judged once rendered.
+            if !is_zero && !y::is_templated(pair_node, source) {
                 diagnostics.push(Diagnostic::at_node(
                     ctx.path,
                     &pair_node,

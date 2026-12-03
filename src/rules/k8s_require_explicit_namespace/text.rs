@@ -168,7 +168,7 @@ fn has_namespace(manifest: tree_sitter::Node, source: &[u8]) -> bool {
     let Some(pair) = y::find_pair(metadata, source, "namespace") else {
         return false;
     };
-    y::pair_scalar_value(pair, source).is_some_and(|v| !v.is_empty())
+    y::is_set(pair, source)
 }
 
 
