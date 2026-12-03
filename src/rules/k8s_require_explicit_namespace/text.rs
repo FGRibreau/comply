@@ -75,7 +75,15 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     if !y::is_k8s_manifest_mapping(node, source) || !is_applied_as_is(node, source) {
         return;
     }
-    let Some(kind) = y::manifest_kind(node, source) else { return; };
+    let kind_pair = y::find_pair(node, source, "kind");
+    let Some(kind) = y::manifest_kind(node, source) else {
+        // An alias, a block or binary data hides the kind.
+        if let Some(pair) = kind_pair.filter(|pair| !y::is_templated(*pair, source)) {
+            let message = "kind is unreadable; write it as a plain string.";
+            diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message.into(), Severity::Error));
+        }
+        return;
+    };
     let api_version = y::find_pair(node, source, "apiVersion")
         .and_then(|pair| y::pair_scalar_value(pair, source));
     if is_list(node, source) || is_namespaceless(api_version.as_deref(), &kind) {
@@ -84,7 +92,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     if has_namespace(node, source) {
         return;
     }
-    let anchor = y::find_pair(node, source, "kind").unwrap_or(node);
+    let anchor = kind_pair.unwrap_or(node);
     diagnostics.push(Diagnostic::at_node(
         ctx.path,
         &anchor,
@@ -128,9 +136,29 @@ fn is_list_item(mapping: tree_sitter::Node, source: &[u8]) -> bool {
 }
 
 /// Whether `mapping` lists objects rather than being one.
+/// Only items in block style are judged one by one.
 fn is_list(mapping: tree_sitter::Node, source: &[u8]) -> bool {
     let is_list_kind = y::manifest_kind(mapping, source).is_some_and(|kind| kind.ends_with("List"));
-    is_list_kind && y::has_key(mapping, source, "items")
+    let objects = y::descend_sequence(mapping, source, &["items"]);
+    is_list_kind && objects.is_some_and(has_block_mapping_items)
+}
+
+/// Whether `sequence` is a block sequence of block mappings only.
+fn has_block_mapping_items(sequence: tree_sitter::Node) -> bool {
+    let mut cursor = sequence.walk();
+    let is_block = sequence.kind() == "block_sequence";
+    is_block
+        && sequence
+            .named_children(&mut cursor)
+            .filter(|item| item.kind() != "comment")
+            .all(is_block_mapping_item)
+}
+
+/// Whether `item` of a block sequence holds a block mapping.
+fn is_block_mapping_item(item: tree_sitter::Node) -> bool {
+    let mut cursor = item.walk();
+    let block = item.named_children(&mut cursor).find(|node| node.kind() == "block_node");
+    block.and_then(y::as_mapping).is_some()
 }
 
 fn has_namespace(manifest: tree_sitter::Node, source: &[u8]) -> bool {
@@ -402,5 +430,33 @@ items:
     fn a_templated_api_version_matches_on_the_kind_alone() {
         let yaml = bare("\"{{ .Values.rbacApiVersion }}\"", "ClusterRole");
         assert!(run(&yaml).is_empty());
+    }
+
+    #[test]
+    fn flags_a_manifest_written_in_flow_style() {
+        let yaml = "{apiVersion: v1, kind: ConfigMap, metadata: {name: c}, data: {a: b}}\n";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_a_manifest_written_in_json() {
+        let json = "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"c\"},\"data\":{\"a\":\"b\"}}\n";
+        let found = crate::rules::test_helpers::run_rule_by_id(super::super::META.id, json, "m.json");
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn judges_a_list_whose_items_are_not_block_mappings() {
+        let yaml = "apiVersion: v1\nkind: List\nitems: [{apiVersion: v1, kind: ConfigMap, metadata: {name: c}, data: {a: b}}]\n";
+        assert!(!run(yaml).is_empty());
+    }
+
+    #[test]
+    fn flags_an_unreadable_kind() {
+        for kind in ["*k", "|-\n  ConfigMap", "!!binary Q29uZmlnTWFw"] {
+            let yaml = format!("metadata:\n  name: &k ConfigMap\napiVersion: v1\nkind: {kind}\n");
+            let found: Vec<String> = run(&yaml).into_iter().map(|diag| diag.message).collect();
+            assert_eq!(found, ["kind is unreadable; write it as a plain string."], "{kind}");
+        }
     }
 }

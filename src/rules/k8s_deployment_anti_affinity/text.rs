@@ -17,8 +17,7 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     }
     let Some(spec) = y::descend_mapping(node, source, &["spec"]) else { return; };
     let Some(replicas_pair) = y::find_pair(spec, source, "replicas") else { return; };
-    let Some(value) = y::pair_scalar_value(replicas_pair, source) else { return; };
-    let Ok(n) = value.parse::<i64>() else { return; };
+    let y::IntValue::Int(n) = y::pair_int_value(replicas_pair, source) else { return; };
     if n <= 1 {
         return;
     }

@@ -8,6 +8,10 @@
 //!
 //! Rules still run on the full file so context-dependent checks work;
 //! only the reporting step is filtered.
+//!
+//! A rule of `ABSENCE_RULES` flags a setting an object lacks.
+//! Its finding may sit on a line the change keeps.
+//! It stays when the change touches the object's YAML document.
 
 use anyhow::Result;
 use rustc_hash::FxHashMap;
@@ -18,10 +22,66 @@ use std::process::Command;
 use crate::cli::ScanMode;
 use crate::diagnostic::Diagnostic;
 
-/// Map from repo-relative file path to the 1-based line numbers that
-/// the selected scan mode introduced. `BTreeSet` keeps lookups O(log n)
-/// and the structure small for large diffs.
-pub type ChangedLines = FxHashMap<PathBuf, BTreeSet<usize>>;
+/// What the selected scan mode changed, per repo-relative file.
+/// Lines are 1-based, on the new side.
+/// `BTreeSet` keeps lookups O(log n) on large diffs.
+#[derive(Debug, Default)]
+pub struct ChangedLines {
+    /// Lines the change adds or modifies.
+    added: FxHashMap<PathBuf, BTreeSet<usize>>,
+    /// Lines right before a removal; 0 is the top.
+    removed: FxHashMap<PathBuf, BTreeSet<usize>>,
+    /// Lines opening a YAML document.
+    markers: FxHashMap<PathBuf, BTreeSet<usize>>,
+}
+
+impl ChangedLines {
+    /// Whether the change touches the document holding `line`.
+    /// Touching means adding or removing one of its lines.
+    /// A file without document markers is one document.
+    fn touches_document(&self, path: &Path, line: usize) -> bool {
+        let markers = self.markers.get(path);
+        let opening = markers.and_then(|set| set.range(..=line).next_back());
+        let start = opening.copied().unwrap_or(0);
+        let closing = markers.and_then(|set| set.range(line.saturating_add(1)..).next());
+        let end = closing.copied().unwrap_or(usize::MAX);
+        let is_added = self
+            .added
+            .get(path)
+            .is_some_and(|set| set.range(start..end).next().is_some());
+        // A removal right before the marker may touch either document.
+        let gaps = start.saturating_sub(1)..end;
+        let is_removed = self
+            .removed
+            .get(path)
+            .is_some_and(|set| set.range(gaps).next().is_some());
+        is_added || is_removed
+    }
+}
+
+/// Rules whose finding marks a setting an object lacks.
+const ABSENCE_RULES: &[&str] = &[
+    "k8s-deployment-anti-affinity",
+    "k8s-disallow-privilege-escalation",
+    "k8s-dnsconfig-options",
+    "k8s-job-ttl-required",
+    "k8s-min-replicas-two",
+    "k8s-no-default-service-account",
+    "k8s-pdb-eviction-policy",
+    "k8s-priority-class-name",
+    "k8s-require-drop-all-caps",
+    "k8s-require-explicit-namespace",
+    "k8s-require-ingress-tls",
+    "k8s-require-liveness-probe",
+    "k8s-require-read-only-root",
+    "k8s-require-readiness-probe",
+    "k8s-require-resource-limits",
+    "k8s-require-resource-requests",
+    "k8s-require-run-as-non-root",
+    "k8s-require-standard-labels",
+    "k8s-restart-policy-required",
+    "k8s-rolling-update-zero-unavailable",
+];
 
 /// Compute the set of changed lines per file for the given scan mode.
 /// `ScanMode::All` has no associated diff — returns an empty map and
@@ -32,9 +92,11 @@ pub fn changed_lines(mode: &ScanMode) -> Result<ChangedLines> {
         refuse_merge(sha)?;
     }
     let Some(mut cmd) = git_diff(mode, PATCH_FLAGS) else {
-        return Ok(FxHashMap::default());
+        return Ok(ChangedLines::default());
     };
-    Ok(parse_unified_diff(&run_git_diff(&mut cmd)?))
+    let mut changed = parse_unified_diff(&run_git_diff(&mut cmd)?);
+    changed.markers = document_markers(mode)?;
+    Ok(changed)
 }
 
 /// Refuses `sha` when it is a merge commit.
@@ -93,7 +155,7 @@ fn git_diff(mode: &ScanMode, flags: &[&str]) -> Option<Command> {
 pub fn refuse_unread(mode: &ScanMode, scope: &[PathBuf], changed: &ChangedLines) -> Result<()> {
     let unread: Vec<&PathBuf> = scope
         .iter()
-        .filter(|path| !changed.contains_key(*path))
+        .filter(|path| !changed.added.contains_key(*path))
         .collect();
     if unread.is_empty() {
         return Ok(());
@@ -146,11 +208,17 @@ fn parse_numstat(listing: &[u8]) -> FxHashMap<PathBuf, Option<usize>> {
 
 /// True if `diag` falls on a line that appears in the changed-lines set
 /// for its file. Missing file entry → dropped (the file didn't change).
+/// An absence finding stays when its document is touched.
 #[must_use]
 pub fn diag_in_diff(diag: &Diagnostic, changed: &ChangedLines) -> bool {
-    changed
-        .get(diag.path.as_ref() as &Path)
-        .is_some_and(|lines| lines.contains(&diag.line))
+    let path = diag.path.as_ref() as &Path;
+    let Some(lines) = changed.added.get(path) else {
+        return false;
+    };
+    if lines.contains(&diag.line) {
+        return true;
+    }
+    ABSENCE_RULES.contains(&diag.rule_id.as_ref()) && changed.touches_document(path, diag.line)
 }
 
 /// Return the absolute path to the git repository root (`git rev-parse
@@ -195,6 +263,7 @@ fn run_git_diff(cmd: &mut Command) -> Result<Vec<u8>> {
 /// Hunk headers are `@@ -X,Y +A,B @@` where `A` is the 1-based start
 /// line on the new side and `B` is the count (default 1 when omitted).
 /// Only the lines git prints with `+` count as changed.
+/// A line git prints with `-` marks the gap it leaves.
 ///
 /// Every `+++` file gets an entry, even one that adds nothing.
 /// `refuse_unread` tells a file git showed from one it hid.
@@ -204,21 +273,24 @@ fn run_git_diff(cmd: &mut Command) -> Result<Vec<u8>> {
 /// (a latin-1 CSV fixture, say) must not be able to break the scan.
 /// Only the two header forms above are decoded as text.
 fn parse_unified_diff(diff: &[u8]) -> ChangedLines {
-    let mut out: ChangedLines = FxHashMap::default();
+    let mut out = ChangedLines::default();
     let mut current: Option<PathBuf> = None;
     // Content can read like a header.
     // So a hunk is read by count.
     let mut hunk = Hunk::default();
 
     for line in diff.split(|&byte| byte == b'\n') {
-        match hunk.read(line) {
-            Step::Added(n) => {
-                if let Some(path) = current.as_ref() {
-                    out.entry(path.clone()).or_default().insert(n);
-                }
+        let (lines, n) = match hunk.read(line) {
+            Step::Added(n) => (&mut out.added, n),
+            Step::Removed(after) => (&mut out.removed, after),
+            Step::Kept => continue,
+            Step::Left => {
+                hunk = read_header(line, &mut current, &mut out);
+                continue;
             }
-            Step::Kept => {}
-            Step::Left => hunk = read_header(line, &mut current, &mut out),
+        };
+        if let Some(path) = current.as_ref() {
+            lines.entry(path.clone()).or_default().insert(n);
         }
     }
     out
@@ -231,7 +303,7 @@ fn read_header(line: &[u8], current: &mut Option<PathBuf>, out: &mut ChangedLine
     if let Some(rest) = line.strip_prefix(b"+++ ") {
         *current = parse_destination_path(rest);
         if let Some(path) = current.as_ref() {
-            out.entry(path.clone()).or_default();
+            out.added.entry(path.clone()).or_default();
         }
         return Hunk::default();
     }
@@ -241,7 +313,8 @@ fn read_header(line: &[u8], current: &mut Option<PathBuf>, out: &mut ChangedLine
     parse_hunk_header(header).unwrap_or_else(|| {
         // A hunk comply cannot read leaves its file unread.
         if let Some(path) = current.take() {
-            out.remove(&path);
+            out.added.remove(&path);
+            out.removed.remove(&path);
         }
         Hunk::default()
     })
@@ -262,7 +335,9 @@ struct Hunk {
 enum Step {
     /// A line git adds, by its new-side number.
     Added(usize),
-    /// A removed line, a context line, or a no-newline note.
+    /// A line git removes, by the new-side line before it.
+    Removed(usize),
+    /// A context line, or a no-newline note.
     Kept,
     /// Not a line of this hunk.
     Left,
@@ -282,7 +357,7 @@ impl Hunk {
             }
             Some(b'-') if self.old > 0 => {
                 self.old = self.old.saturating_sub(1);
-                Step::Kept
+                Step::Removed(self.next.saturating_sub(1))
             }
             // Config can print an empty context line bare.
             Some(b' ') | None if self.old > 0 && self.new > 0 => {
@@ -374,7 +449,13 @@ fn parse_hunk_header(body: &[u8]) -> Option<Hunk> {
     let ranges = std::str::from_utf8(body.get(..close)?).ok()?;
     let mut sides = ranges.split_whitespace();
     let (_, old) = hunk_range(sides.next()?.strip_prefix('-')?)?;
-    let (next, new) = hunk_range(sides.next()?.strip_prefix('+')?)?;
+    let (start, new) = hunk_range(sides.next()?.strip_prefix('+')?)?;
+    // An empty side names the line before its gap.
+    let next = if new == 0 {
+        start.saturating_add(1)
+    } else {
+        start
+    };
     sides.next().is_none().then_some(Hunk { old, new, next })
 }
 
@@ -385,6 +466,70 @@ fn hunk_range(range: &str) -> Option<(usize, usize)> {
         Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
         None => Some((range.parse().ok()?, 1)),
     }
+}
+
+/// Pattern of a line opening or closing a YAML document.
+const MARKER_PATTERN: &str = r"^(---|\.\.\.)([[:space:]]|$)";
+
+/// Document-opening lines per YAML file, on the side `mode` judges.
+/// A document runs to the next marker.
+fn document_markers(mode: &ScanMode) -> Result<FxHashMap<PathBuf, BTreeSet<usize>>> {
+    let (scope, rev): (&[&str], Option<&str>) = match mode {
+        ScanMode::All(_) => return Ok(FxHashMap::default()),
+        ScanMode::WorkingTree => (&[], None),
+        ScanMode::Staged => (&["--cached"], None),
+        ScanMode::LastCommit => (&[], Some("HEAD")),
+        ScanMode::Commit(sha) => (&[], Some(sha.as_str())),
+        ScanMode::Range(_, to) => (&[], Some(to.as_str())),
+    };
+    let mut cmd = Command::new("git");
+    // Config could add a column field to each record.
+    cmd.args([
+        "-c",
+        "grep.column=false",
+        "grep",
+        "--no-color",
+        "--no-textconv",
+        "--full-name",
+    ])
+    .args(["-I", "-z", "-n", "-o", "-E", "-e", MARKER_PATTERN])
+    .args(scope)
+    .args(rev)
+    .args(["--", ":(top,icase)*.yaml", ":(top,icase)*.yml"]);
+    let out = crate::files::run_git(&mut cmd, "git grep for --diff-only")?;
+    // Git exits 1 when no line matches.
+    let is_unmatched = out.status.code() == Some(1) && out.stdout.is_empty();
+    if !out.status.success() && !is_unmatched {
+        return Err(crate::files::git_failure("git grep for --diff-only", &out).into());
+    }
+    let prefix = rev.map(|rev| format!("{rev}:")).unwrap_or_default();
+    Ok(parse_markers(&out.stdout, &prefix))
+}
+
+/// Marker lines per file, read from `git grep` output.
+/// Each record: path, line, match, then a newline.
+/// `prefix` is the revision naming each path.
+fn parse_markers(listing: &[u8], prefix: &str) -> FxHashMap<PathBuf, BTreeSet<usize>> {
+    let mut out: FxHashMap<PathBuf, BTreeSet<usize>> = FxHashMap::default();
+    let mut fields = listing.split(|&byte| byte == 0);
+    let mut path = fields.next().unwrap_or_default();
+    while let (Some(number), Some(tail)) = (fields.next(), fields.next()) {
+        let name = std::str::from_utf8(path)
+            .ok()
+            .map(|name| name.strip_prefix(prefix).unwrap_or(name));
+        let line = std::str::from_utf8(number)
+            .ok()
+            .and_then(|number| number.parse().ok());
+        if let (Some(name), Some(line)) = (name, line) {
+            out.entry(PathBuf::from(name)).or_default().insert(line);
+        }
+        // A match holds no newline; the next path follows it.
+        path = tail
+            .splitn(2, |&byte| byte == b'\n')
+            .nth(1)
+            .unwrap_or_default();
+    }
+    out
 }
 
 /// Filter `diagnostics` in place, keeping only those that land on
@@ -421,7 +566,7 @@ diff --git a/foo.rs b/foo.rs
 +added line 3
 +added line 4
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         let lines = got.get(&PathBuf::from("foo.rs")).expect("file present");
         assert_eq!(lines.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
     }
@@ -436,7 +581,7 @@ diff --git a/foo.rs b/foo.rs
 +added 20
 +added 21
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         let lines = got.get(&PathBuf::from("bar.rs")).expect("file present");
         assert_eq!(lines.iter().copied().collect::<Vec<_>>(), vec![1, 20, 21]);
     }
@@ -452,7 +597,7 @@ diff --git a/foo.rs b/foo.rs
 @@ -1,0 +42 @@
 +single
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         let lines = got.get(&PathBuf::from("baz.rs")).expect("file present");
         assert_eq!(lines.iter().copied().collect::<Vec<_>>(), vec![42]);
     }
@@ -466,7 +611,7 @@ diff --git a/foo.rs b/foo.rs
 -removed
 -removed
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         assert_eq!(got.get(&PathBuf::from("del.rs")), Some(&BTreeSet::new()));
     }
 
@@ -476,7 +621,7 @@ diff --git a/foo.rs b/foo.rs
     fn context_lines_are_neither_changed_nor_headers() {
         let diff = b"+++ b/a.ts\n@@ -1,6 +1,6 @@\n x\n y\n-z\n+Z\n \n w\n v\n\
                      +++ b/b.ts\n@@ -0,0 +4 @@\n+q\n";
-        let got = parse_unified_diff(diff);
+        let got = parse_unified_diff(diff).added;
         let lines = |path: &str| {
             got[&PathBuf::from(path)]
                 .iter()
@@ -492,7 +637,7 @@ diff --git a/foo.rs b/foo.rs
     fn an_unreadable_hunk_header_drops_its_file() {
         let diff =
             b"+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n@@ -2 +x @@\n+z\n+++ b/b.ts\n@@ -0,0 +1 @@\n+q\n";
-        let got = parse_unified_diff(diff);
+        let got = parse_unified_diff(diff).added;
         assert!(!got.contains_key(&PathBuf::from("a.ts")), "{got:?}");
         assert!(got.contains_key(&PathBuf::from("b.ts")), "{got:?}");
     }
@@ -532,7 +677,7 @@ diff --git a/foo.rs b/foo.rs
 -file
 -deleted
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         assert!(got.is_empty());
     }
 
@@ -547,7 +692,7 @@ diff --git a/foo.rs b/foo.rs
 +b1
 +b2
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         let a = got.get(&PathBuf::from("a.rs")).expect("a.rs present");
         let b = got.get(&PathBuf::from("b.rs")).expect("b.rs present");
         assert_eq!(a.iter().copied().collect::<Vec<_>>(), vec![1]);
@@ -564,7 +709,7 @@ diff --git a/x.rs b/x.rs
 + real
  context (unified=0 should not emit this, but tolerate it)
 ";
-        let got = parse_unified_diff(diff.as_bytes());
+        let got = parse_unified_diff(diff.as_bytes()).added;
         let lines = got.get(&PathBuf::from("x.rs")).expect("x.rs present");
         assert_eq!(lines.iter().copied().collect::<Vec<_>>(), vec![1]);
     }
@@ -592,7 +737,7 @@ diff --git a/x.rs b/x.rs
         diff.extend_from_slice(b"+Nom;D\xe9signation\r\n");
         diff.extend_from_slice(b"+A;B\r\n");
 
-        let got = parse_unified_diff(&diff);
+        let got = parse_unified_diff(&diff).added;
         let ts = got.get(&PathBuf::from("a.ts")).expect("a.ts present");
         assert_eq!(ts.iter().copied().collect::<Vec<_>>(), vec![1]);
         let csv = got.get(&PathBuf::from("fixture.csv")).expect("csv present");
@@ -624,7 +769,7 @@ diff --git a/x.rs b/x.rs
         diff.extend_from_slice(b"+Th\xe9\n");
         diff.extend_from_slice(b"+++ b/raw.csv\n@@ -2,0 +9 @@ Caf\xe9\n+Th\xe9\n");
 
-        let got = parse_unified_diff(&diff);
+        let got = parse_unified_diff(&diff).added;
         let ts = got.get(&PathBuf::from("a.ts")).expect("a.ts present");
         assert_eq!(ts.iter().copied().collect::<Vec<_>>(), vec![2]);
         let csv = got.get(&PathBuf::from("sample.csv")).expect("csv present");
@@ -641,7 +786,7 @@ diff --git a/x.rs b/x.rs
         diff.extend_from_slice(b"+++ b/caf\xe9.csv\n@@ -0,0 +1 @@\n+x\n");
         diff.extend_from_slice(b"+++ b/ok.ts\n@@ -0,0 +7 @@\n+y\n");
 
-        let got = parse_unified_diff(&diff);
+        let got = parse_unified_diff(&diff).added;
         assert_eq!(got.len(), 1, "only the decodable path survives: {got:?}");
         let ok = got.get(&PathBuf::from("ok.ts")).expect("ok.ts present");
         assert_eq!(ok.iter().copied().collect::<Vec<_>>(), vec![7]);
@@ -652,7 +797,7 @@ diff --git a/x.rs b/x.rs
     fn a_quoted_destination_is_unquoted() {
         let diff = b"+++ \"b/caf\\303\\251.ts\"\n@@ -0,0 +1 @@\n+x\n\
                      +++ \"b/a\\tb\\\"c\\\\d.ts\"\n@@ -0,0 +2 @@\n+y\n";
-        let got = parse_unified_diff(diff);
+        let got = parse_unified_diff(diff).added;
         let lines = |path: &str| got.get(&PathBuf::from(path)).map(|set| set.len());
         assert_eq!(lines("café.ts"), Some(1), "{got:?}");
         assert_eq!(lines("a\tb\"c\\d.ts"), Some(1), "{got:?}");
@@ -662,7 +807,7 @@ diff --git a/x.rs b/x.rs
     #[test]
     fn an_unquoted_name_keeps_its_spaces() {
         let diff = b"+++ b/a b.ts\t\n@@ -0,0 +1 @@\n+x\n+++ b/c.ts \t\n@@ -0,0 +2 @@\n+y\n";
-        let got = parse_unified_diff(diff);
+        let got = parse_unified_diff(diff).added;
         assert!(got.contains_key(&PathBuf::from("a b.ts")), "{got:?}");
         assert!(got.contains_key(&PathBuf::from("c.ts ")), "{got:?}");
     }
@@ -681,7 +826,7 @@ diff --git a/x.rs b/x.rs
     fn an_added_line_like_a_header_keeps_the_file() {
         let diff = b"+++ b/a.ts\n@@ -0,0 +1,2 @@\n+++ x\n+y\n@@ -4,0 +7 @@\n+z\n\
                      \\ No newline at end of file\n";
-        let got = parse_unified_diff(diff);
+        let got = parse_unified_diff(diff).added;
         let a: Vec<usize> = got[&PathBuf::from("a.ts")].iter().copied().collect();
         assert_eq!(a, [1, 2, 7], "{got:?}");
         assert!(!got.contains_key(&PathBuf::from("x")), "{got:?}");
@@ -717,7 +862,7 @@ diff --git a/x.rs b/x.rs
     #[test]
     fn diag_in_diff_drops_file_not_in_diff() {
         use crate::diagnostic::Severity;
-        let changed: ChangedLines = FxHashMap::default();
+        let changed = ChangedLines::default();
         let diag = Diagnostic {
             path: std::sync::Arc::from(std::path::Path::new("nope.rs")),
             line: 1,
@@ -758,6 +903,88 @@ diff --git a/x.rs b/x.rs
         retain_in_diff(&mut diags, &changed);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule_id, "keep");
+    }
+
+    /// A finding of `rule` on `line` of `path`.
+    fn finding(path: &str, line: usize, rule: &'static str) -> Diagnostic {
+        Diagnostic {
+            path: std::sync::Arc::from(Path::new(path)),
+            line,
+            column: 1,
+            rule_id: rule.into(),
+            message: String::new(),
+            severity: crate::diagnostic::Severity::Error,
+            span: None,
+        }
+    }
+
+    /// Rules of the findings `changed` keeps among `diags`.
+    fn kept(mut diags: Vec<Diagnostic>, changed: &ChangedLines) -> Vec<String> {
+        retain_in_diff(&mut diags, changed);
+        diags
+            .into_iter()
+            .map(|diag| diag.rule_id.to_string())
+            .collect()
+    }
+
+    // The bench's D1: only the namespace line goes.
+    #[test]
+    fn keeps_an_absence_finding_of_a_manifest_that_lost_a_line() {
+        let diff = "+++ b/cm.yaml\n@@ -4 +3,0 @@\n-  namespace: prod\n";
+        let changed = parse_unified_diff(diff.as_bytes());
+        let diags = vec![
+            finding("cm.yaml", 2, "k8s-require-explicit-namespace"),
+            finding("cm.yaml", 2, "k8s-no-latest-image-tag"),
+        ];
+        assert_eq!(kept(diags, &changed), ["k8s-require-explicit-namespace"]);
+    }
+
+    #[test]
+    fn a_removal_marks_the_new_side_line_before_its_gap() {
+        let diff =
+            "+++ b/m.yaml\n@@ -1 +0,0 @@\n-e\n@@ -4 +2,0 @@\n-a\n@@ -9,2 +6 @@\n-b\n-c\n+d\n";
+        let got = parse_unified_diff(diff.as_bytes());
+        let path = PathBuf::from("m.yaml");
+        let gaps: Vec<usize> = got.removed[&path].iter().copied().collect();
+        let added: Vec<usize> = got.added[&path].iter().copied().collect();
+        assert_eq!((gaps, added), (vec![0, 2, 5], vec![6]));
+    }
+
+    #[test]
+    fn absence_rules_name_registered_rules() {
+        let rules = crate::rules::all_rule_defs_static();
+        for id in ABSENCE_RULES {
+            assert!(rules.iter().any(|rule| rule.meta.id == *id), "{id}");
+        }
+    }
+
+    // Two manifests; the change touches the second only.
+    #[test]
+    fn keeps_absence_findings_of_the_touched_document_only() {
+        let diff = "+++ b/all.yaml\n@@ -12 +11,0 @@\n-  namespace: prod\n";
+        let mut changed = parse_unified_diff(diff.as_bytes());
+        let listing = b"all.yaml\x007\x00---\n";
+        changed.markers = parse_markers(listing, "");
+        let diags = vec![
+            finding("all.yaml", 2, "k8s-require-explicit-namespace"),
+            finding("all.yaml", 9, "k8s-require-standard-labels"),
+        ];
+        assert_eq!(kept(diags, &changed), ["k8s-require-standard-labels"]);
+    }
+
+    #[test]
+    fn parses_the_document_markers_git_grep_lists() {
+        let listing =
+            b"HEAD:sub/m.YAML\x002\x00---\nHEAD:sub/m.YAML\x004\x00... \nHEAD:b.yml\x001\x00---\n";
+        let got = parse_markers(listing, "HEAD:");
+        let lines = |path: &str| {
+            got.get(Path::new(path))
+                .map(|set| set.iter().copied().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            (lines("sub/m.YAML"), lines("b.yml")),
+            (Some(vec![2, 4]), Some(vec![1]))
+        );
     }
 
     #[test]

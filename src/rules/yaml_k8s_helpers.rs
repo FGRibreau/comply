@@ -9,6 +9,9 @@
 //! - lists (`containers`, `volumes`, …) are `block_node` → `block_sequence`
 //!   → `block_sequence_item` → `block_node` → `block_mapping`.
 //!
+//! Flow style (`{…}`, `[…]`) takes the same paths through `flow_node`.
+//! JSON is flow style, so JSON manifests read alike.
+//!
 //! The helpers below wrap the repetitive "given a mapping, find this key,
 //! follow it into its nested mapping" traversal so each rule's body stays
 //! focused on the k8s semantics (is it a Deployment? does the container
@@ -16,13 +19,47 @@
 
 use tree_sitter::Node;
 
+use crate::diagnostic::Diagnostic;
+use crate::files::Language;
+use crate::rules::backend::{AstCheck, Backend, CheckCtx, TextCheck};
+
+/// Backends judging a manifest written in YAML or in JSON.
+#[must_use]
+pub fn manifest_backends<C: AstCheck + 'static>(check: impl Fn() -> C) -> Vec<(Language, Backend)> {
+    vec![
+        (Language::Yaml, Backend::TreeSitter(Box::new(check()))),
+        (
+            Language::Json,
+            Backend::Text(Box::new(JsonManifest(check()))),
+        ),
+    ]
+}
+
+/// A manifest check run on JSON through the YAML grammar.
+struct JsonManifest<C>(C);
+
+impl<C: AstCheck> TextCheck for JsonManifest<C> {
+    fn prefilter(&self) -> Option<&'static [&'static str]> {
+        self.0.prefilter()
+    }
+
+    fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
+        let mut parser = tree_sitter::Parser::new();
+        let source = ctx.source.as_bytes();
+        let tree = crate::parsing::parse_with_grammar(&mut parser, Language::Yaml, source);
+        tree.map(|tree| self.0.check(ctx, &tree))
+            .unwrap_or_default()
+    }
+}
+
 /// Whether `node` is a mapping with `apiVersion` and `kind`.
 /// Nested, it also needs `metadata`; else it references an object.
 #[must_use]
 pub fn is_k8s_manifest_mapping(node: Node, source: &[u8]) -> bool {
     let is_typed = has_key(node, source, "apiVersion") && has_key(node, source, "kind");
     let is_object = is_document_top(node) || has_key(node, source, "metadata");
-    node.kind() == "block_mapping" && is_typed && is_object
+    let is_mapping = matches!(node.kind(), "block_mapping" | "flow_mapping");
+    is_mapping && is_typed && is_object
 }
 
 /// Whether `mapping` is the top mapping of a YAML document.
@@ -32,112 +69,220 @@ pub fn is_document_top(mapping: Node) -> bool {
     holder.is_some_and(|holder| holder.kind() == "document")
 }
 
-/// Return the `block_mapping` inside a `document` node (skipping the
-/// intermediate `block_node`), if any.
+/// The mapping inside a `document` node, if any.
+/// It unwraps the `block_node` or `flow_node` between them.
 #[must_use]
 pub fn top_mapping_of_document(document: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = document.walk();
-    let block_node = document
-        .named_children(&mut cursor)
-        .find(|c| c.kind() == "block_node")?;
-    let mut cursor = block_node.walk();
-    block_node
-        .named_children(&mut cursor)
-        .find(|c| c.kind() == "block_mapping")
+    let node = document.named_children(&mut cursor).find(is_wrapper)?;
+    as_mapping(node)
 }
 
-/// Does `mapping` (a `block_mapping`) contain a pair whose key equals `key`?
+/// Whether `node` is a `block_node` or a `flow_node`.
+fn is_wrapper(node: &Node) -> bool {
+    matches!(node.kind(), "block_node" | "flow_node")
+}
+
+/// Does `mapping` contain a pair whose key equals `key`?
 #[must_use]
 pub fn has_key(mapping: Node, source: &[u8], key: &str) -> bool {
     find_pair(mapping, source, key).is_some()
 }
 
-/// Find the `block_mapping_pair` under `mapping` whose key equals `key`.
+/// Find the pair under `mapping` whose key equals `key`.
 #[must_use]
 pub fn find_pair<'t>(mapping: Node<'t>, source: &[u8], key: &str) -> Option<Node<'t>> {
     let mut cursor = mapping.walk();
     mapping.named_children(&mut cursor).find(|child| {
-        child.kind() == "block_mapping_pair"
+        matches!(child.kind(), "block_mapping_pair" | "flow_pair")
             && pair_key_text(*child, source).as_deref() == Some(key)
     })
 }
 
-/// Key text of a `block_mapping_pair`, stripped of wrapping quotes.
+/// Key text of a mapping pair, as `scalar_text` reads it.
 #[must_use]
 pub fn pair_key_text(pair: Node, source: &[u8]) -> Option<String> {
-    let key_node = pair.named_child(0)?;
-    let raw = key_node.utf8_text(source).ok()?;
-    Some(raw.trim().trim_matches('"').trim_matches('\'').to_string())
+    scalar_text(pair.child_by_field_name("key")?, source)
 }
 
-/// Value text of a `block_mapping_pair` when the value is a scalar.
-/// Returns `None` for nested mapping / sequence values.
+/// Value text of a mapping pair holding a scalar.
+/// Read as `scalar_text` reads it.
 #[must_use]
 pub fn pair_scalar_value(pair: Node, source: &[u8]) -> Option<String> {
-    let value_node = pair.named_child(1)?;
-    if value_node.kind() != "flow_node" {
-        return None;
-    }
-    let raw = value_node.utf8_text(source).ok()?;
-    Some(raw.trim().trim_matches('"').trim_matches('\'').to_string())
+    scalar_text(pair_value_node(pair)?, source)
 }
 
-/// Value node (2nd named child) of a `block_mapping_pair`, whatever its kind.
+/// Value node of a mapping pair, whatever its kind.
 #[must_use]
 pub fn pair_value_node<'t>(pair: Node<'t>) -> Option<Node<'t>> {
-    pair.named_child(1)
+    pair.child_by_field_name("value")
 }
 
-/// Unwrap `flow_node` / `block_node` indirections to reach a `block_mapping`.
+/// Text of scalar `node`, as a YAML loader reads it.
+/// Anchors and tags drop; escapes and line folds resolve.
+/// `None` for collections, aliases, binary data and bad escapes.
+fn scalar_text(node: Node, source: &[u8]) -> Option<String> {
+    if node.kind() != "flow_node" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let is_binary = node.named_children(&mut cursor).any(|part| {
+        part.kind() == "tag" && is_binary_tag(part.utf8_text(source).unwrap_or_default())
+    });
+    let content = node
+        .named_children(&mut cursor)
+        .find(|part| !matches!(part.kind(), "anchor" | "tag" | "comment"))?;
+    let raw = content.utf8_text(source).ok()?;
+    let body = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
+    let text = match content.kind() {
+        "plain_scalar" => Some(fold_lines(raw)),
+        "single_quote_scalar" => Some(fold_lines(body).replace("''", "'")),
+        "double_quote_scalar" => unescape_double(body),
+        _ => None,
+    };
+    text.filter(|_| !is_binary)
+}
+
+/// Whether `tag` may name binary data, which a loader decodes.
+/// A `%` escape may spell it, so it counts too.
+fn is_binary_tag(tag: &str) -> bool {
+    tag.trim_end_matches('>').ends_with("binary") || tag.contains('%')
+}
+
+/// `raw`, each line break and indent folded to a space.
+fn fold_lines(raw: &str) -> String {
+    let mut lines = raw.split('\n');
+    let mut folded = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        folded.truncate(folded.trim_end().len());
+        folded.push(' ');
+        folded.push_str(line.trim_start());
+    }
+    folded
+}
+
+/// Body of a double-quoted scalar, lines folded and escapes decoded.
+/// A backslash ending a line joins it to the next.
+fn unescape_double(body: &str) -> Option<String> {
+    let mut lines = body.split('\n');
+    let mut joined = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        let kept = joined.trim_end_matches('\r').len();
+        let backslashes = joined
+            .get(..kept)
+            .unwrap_or_default()
+            .chars()
+            .rev()
+            .take_while(|&c| c == '\\');
+        let is_escaped = backslashes.fold(false, |is_odd, _| !is_odd);
+        if is_escaped {
+            joined.truncate(kept.saturating_sub(1));
+        } else {
+            joined.truncate(joined.trim_end().len());
+            joined.push(' ');
+        }
+        joined.push_str(line.trim_start());
+    }
+    decode_escapes(&joined)
+}
+
+/// `text` with each backslash escape decoded.
+/// `None` on an escape a YAML loader rejects.
+fn decode_escapes(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let decoded = match c {
+            '\\' => decode_escape(&mut chars)?,
+            other => other,
+        };
+        out.push(decoded);
+    }
+    Some(out)
+}
+
+/// The character an escape stands for, read past its backslash.
+fn decode_escape(chars: &mut std::str::Chars) -> Option<char> {
+    let width = match chars.next()? {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        letter => return simple_escape(letter),
+    };
+    let digits: String = chars.by_ref().take(width).collect();
+    let is_hex = digits.len() == width && digits.chars().all(|c| c.is_ascii_hexdigit());
+    let code = u32::from_str_radix(&digits, 16).ok().filter(|_| is_hex)?;
+    char::from_u32(code)
+}
+
+/// The character a one-letter escape stands for.
+fn simple_escape(letter: char) -> Option<char> {
+    let decoded = match letter {
+        '0' => '\0',
+        'a' => '\u{7}',
+        'b' => '\u{8}',
+        't' | '\t' => '\t',
+        'n' => '\n',
+        'v' => '\u{b}',
+        'f' => '\u{c}',
+        'r' => '\r',
+        'e' => '\u{1b}',
+        'N' => '\u{85}',
+        '_' => '\u{a0}',
+        'L' => '\u{2028}',
+        'P' => '\u{2029}',
+        ' ' | '"' | '\'' | '/' | '\\' => letter,
+        _ => return None,
+    };
+    Some(decoded)
+}
+
+/// Unwrap `flow_node` / `block_node` indirections to reach a mapping.
 #[must_use]
 pub fn as_mapping<'t>(node: Node<'t>) -> Option<Node<'t>> {
-    if node.kind() == "block_mapping" {
+    let is_mapping = |n: &Node| matches!(n.kind(), "block_mapping" | "flow_mapping");
+    if is_mapping(&node) {
         return Some(node);
     }
-    if node.kind() == "block_node" {
+    if is_wrapper(&node) {
         let mut cursor = node.walk();
-        return node
-            .named_children(&mut cursor)
-            .find(|c| c.kind() == "block_mapping");
+        return node.named_children(&mut cursor).find(is_mapping);
     }
     None
 }
 
-/// Unwrap indirections to reach a `block_sequence`.
+/// Unwrap indirections to reach a sequence.
 #[must_use]
 pub fn as_sequence<'t>(node: Node<'t>) -> Option<Node<'t>> {
-    if node.kind() == "block_sequence" {
+    let is_sequence = |n: &Node| matches!(n.kind(), "block_sequence" | "flow_sequence");
+    if is_sequence(&node) {
         return Some(node);
     }
-    if node.kind() == "block_node" {
+    if is_wrapper(&node) {
         let mut cursor = node.walk();
-        return node
-            .named_children(&mut cursor)
-            .find(|c| c.kind() == "block_sequence");
+        return node.named_children(&mut cursor).find(is_sequence);
     }
     None
 }
 
-/// Iterate the inner `block_mapping` of each `block_sequence_item`, skipping
-/// items whose value isn't a mapping.
+/// The mapping of each item of `sequence`.
+/// Items holding no mapping are skipped.
 #[must_use]
 pub fn sequence_item_mappings<'t>(sequence: Node<'t>) -> Vec<Node<'t>> {
-    let mut out = Vec::new();
     let mut cursor = sequence.walk();
-    for item in sequence.named_children(&mut cursor) {
-        if item.kind() != "block_sequence_item" {
-            continue;
-        }
-        let mut inner = item.walk();
-        if let Some(block_node) = item
-            .named_children(&mut inner)
-            .find(|c| c.kind() == "block_node")
-            && let Some(mapping) = as_mapping(block_node)
-        {
-            out.push(mapping);
-        }
+    sequence
+        .named_children(&mut cursor)
+        .filter_map(|item| as_mapping(item_node(item)?))
+        .collect()
+}
+
+/// Node an item of a block or flow sequence holds.
+fn item_node(item: Node) -> Option<Node> {
+    if item.kind() != "block_sequence_item" {
+        return Some(item);
     }
-    out
+    let mut cursor = item.walk();
+    item.named_children(&mut cursor).find(is_wrapper)
 }
 
 /// Starting from a top-level manifest `block_mapping`, return the `kind`
@@ -217,4 +362,150 @@ pub fn containers_of_pod_spec<'t>(
         out.extend(sequence_item_mappings(seq));
     }
     out
+}
+
+/// What a numeric field holds, as `pair_int_value` reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntValue {
+    /// A YAML 1.1 integer.
+    Int(i64),
+    /// A template expression, judged once rendered.
+    Templated,
+    /// Anything else: no value, a float, an alias, a word.
+    Unreadable,
+}
+
+/// The integer the value of `pair` holds.
+#[must_use]
+pub fn pair_int_value(pair: Node, source: &[u8]) -> IntValue {
+    if is_templated(pair, source) {
+        return IntValue::Templated;
+    }
+    match pair_scalar_value(pair, source)
+        .as_deref()
+        .and_then(yaml_int)
+    {
+        Some(n) => IntValue::Int(n),
+        None => IntValue::Unreadable,
+    }
+}
+
+/// Whether the value of `pair` holds a template expression.
+#[must_use]
+pub fn is_templated(pair: Node, source: &[u8]) -> bool {
+    let written = pair_value_node(pair).and_then(|node| node.utf8_text(source).ok());
+    written.is_some_and(|text| text.contains("{{"))
+}
+
+/// Integer kubectl's YAML 1.1 loader reads from `text`.
+/// Underscores drop; signs and base prefixes apply.
+/// Prefixes: `0x`, `0o`, `0b`, or a leading `0`.
+/// `None` otherwise, floats included.
+#[must_use]
+pub fn yaml_int(text: &str) -> Option<i64> {
+    let digits = text.replace('_', "");
+    let (is_negative, unsigned) = match digits.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, digits.strip_prefix('+').unwrap_or(&digits)),
+    };
+    let (radix, body) = int_base(unsigned);
+    let is_valid = !body.is_empty() && body.chars().all(|c| c.is_digit(radix));
+    let magnitude = i64::from_str_radix(body, radix).ok().filter(|_| is_valid)?;
+    if is_negative {
+        return magnitude.checked_neg();
+    }
+    Some(magnitude)
+}
+
+/// Radix and digits of an unsigned YAML 1.1 integer.
+fn int_base(unsigned: &str) -> (u32, &str) {
+    const PREFIXES: [(&str, u32); 6] = [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ];
+    let prefixed = PREFIXES
+        .iter()
+        .find_map(|&(prefix, radix)| Some((radix, unsigned.strip_prefix(prefix)?)));
+    let octal = unsigned
+        .strip_prefix('0')
+        .filter(|body| !body.is_empty())
+        .map(|body| (8, body));
+    prefixed.or(octal).unwrap_or((10, unsigned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `check` on the top mapping of `yaml`'s one document.
+    fn with_top<T>(yaml: &str, check: impl Fn(Node, &[u8]) -> T) -> T {
+        let mut parser = tree_sitter::Parser::new();
+        let language = crate::files::Language::Yaml;
+        let tree = crate::parsing::parse_with_grammar(&mut parser, language, yaml.as_bytes())
+            .expect("the YAML parses");
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let document = root
+            .named_children(&mut cursor)
+            .find(|node| node.kind() == "document")
+            .expect("one document");
+        let top = top_mapping_of_document(document).expect("a top mapping");
+        check(top, yaml.as_bytes())
+    }
+
+    /// Value of `key` in the top mapping of `yaml`.
+    fn value_of(yaml: &str, key: &str) -> Option<String> {
+        with_top(yaml, |top, source| {
+            find_pair(top, source, key).and_then(|pair| pair_scalar_value(pair, source))
+        })
+    }
+
+    #[test]
+    fn a_scalar_reads_as_a_yaml_loader_reads_it() {
+        let yaml = "a: !!str Kind\nb: &k Kind\nc: \"K\\u0069nd\"\nd: 'it''s'\n\
+                    e: *k\nf: !!binary S2luZA==\ng: !local Kind\nh: # note\n  Kind\n";
+        for key in ["a", "b", "c", "g", "h"] {
+            assert_eq!(value_of(yaml, key).as_deref(), Some("Kind"), "{key}");
+        }
+        assert_eq!(value_of(yaml, "d").as_deref(), Some("it's"));
+        assert_eq!(value_of(yaml, "e"), None);
+        assert_eq!(value_of(yaml, "f"), None);
+    }
+
+    #[test]
+    fn integers_read_as_yaml_1_1() {
+        let cases = [
+            ("1", Some(1)),
+            ("0x1", Some(1)),
+            ("0o17", Some(15)),
+            ("017", Some(15)),
+            ("0b11", Some(3)),
+            ("1_000", Some(1000)),
+            ("+3", Some(3)),
+            ("-2", Some(-2)),
+            ("1.0", None),
+            ("0x", None),
+            ("0x-1", None),
+            ("one", None),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(yaml_int(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_flow_mapping_reads_as_a_manifest() {
+        let yaml = "{apiVersion: v1, kind: ConfigMap, metadata: {name: c, namespace: prod}}\n";
+        let namespace = with_top(yaml, |top, source| {
+            let metadata = descend_mapping(top, source, &["metadata"]);
+            let pair = metadata.and_then(|mapping| find_pair(mapping, source, "namespace"));
+            let is_manifest = is_k8s_manifest_mapping(top, source);
+            is_manifest.then(|| pair.and_then(|pair| pair_scalar_value(pair, source)))
+        });
+        assert_eq!(namespace.flatten().as_deref(), Some("prod"));
+    }
 }

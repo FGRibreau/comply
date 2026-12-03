@@ -12,27 +12,23 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
         let Some(ports) = y::descend_sequence(container, source, &["ports"]) else { continue; };
         for port_map in y::sequence_item_mappings(ports) {
             let Some(cp_pair) = y::find_pair(port_map, source, "containerPort") else { continue; };
-            let Some(cp_str) = y::pair_scalar_value(cp_pair, source) else { continue; };
-            let Ok(cp) = cp_str.trim().parse::<u32>() else { continue; };
-            if cp != 22 { continue; }
-            // Protocol absent or TCP both flag.
-            let proto = y::find_pair(port_map, source, "protocol")
-                .and_then(|p| y::pair_scalar_value(p, source));
-            let proto_is_tcp = match proto.as_deref() {
-                None => true,
-                Some(p) => p.eq_ignore_ascii_case("TCP"),
+            let message = match y::pair_int_value(cp_pair, source) {
+                y::IntValue::Int(22) if is_tcp(port_map, source) => {
+                    "Container exposes TCP port 22 (SSH); remove and use `kubectl exec` for debugging."
+                }
+                y::IntValue::Unreadable => "containerPort is unreadable; write a plain integer.",
+                // Another port, UDP, or a template passes.
+                _ => continue,
             };
-            if proto_is_tcp {
-                diagnostics.push(Diagnostic::at_node(
-                    ctx.path,
-                    &cp_pair,
-                    super::META.id,
-                    "Container exposes TCP port 22 (SSH); remove and use `kubectl exec` for debugging.".into(),
-                    Severity::Error,
-                ));
-            }
+            diagnostics.push(Diagnostic::at_node(ctx.path, &cp_pair, super::META.id, message.into(), Severity::Error));
         }
     }
+}
+
+/// Whether `port_map` speaks TCP; an absent protocol means TCP.
+fn is_tcp(port_map: tree_sitter::Node, source: &[u8]) -> bool {
+    let proto = y::find_pair(port_map, source, "protocol").and_then(|p| y::pair_scalar_value(p, source));
+    proto.is_none_or(|p| p.eq_ignore_ascii_case("TCP"))
 }
 
 
@@ -63,6 +59,19 @@ mod tests {
     fn flags_ssh_port() {
         let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        image: nginx:1.0\n        ports:\n        - containerPort: 22";
         assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_a_port_written_with_underscores() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        image: nginx:1.0\n        ports:\n        - containerPort: 2_2";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_an_unreadable_port() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        image: nginx:1.0\n        ports:\n        - containerPort: 22.0";
+        let found: Vec<String> = run(yaml).into_iter().map(|diag| diag.message).collect();
+        assert_eq!(found, ["containerPort is unreadable; write a plain integer."]);
     }
 
     #[test]

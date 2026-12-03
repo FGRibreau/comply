@@ -11,17 +11,15 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
         let Some(ports) = y::descend_sequence(container, source, &["ports"]) else { continue; };
         for port_map in y::sequence_item_mappings(ports) {
             let Some(cp_pair) = y::find_pair(port_map, source, "containerPort") else { continue; };
-            let Some(cp_str) = y::pair_scalar_value(cp_pair, source) else { continue; };
-            let Ok(cp) = cp_str.trim().parse::<u32>() else { continue; };
-            if cp < 1024 {
-                diagnostics.push(Diagnostic::at_node(
-                    ctx.path,
-                    &cp_pair,
-                    super::META.id,
-                    "Container binds a privileged port (<1024); use a high port and expose via a Service.".into(),
-                    Severity::Error,
-                ));
-            }
+            let message = match y::pair_int_value(cp_pair, source) {
+                y::IntValue::Int(cp) if cp < 1024 => {
+                    "Container binds a privileged port (<1024); use a high port and expose via a Service."
+                }
+                y::IntValue::Unreadable => "containerPort is unreadable; write a plain integer.",
+                // A high port, or a template, passes.
+                y::IntValue::Int(_) | y::IntValue::Templated => continue,
+            };
+            diagnostics.push(Diagnostic::at_node(ctx.path, &cp_pair, super::META.id, message.into(), Severity::Error));
         }
     }
 }
@@ -54,6 +52,19 @@ mod tests {
     fn flags_port_80() {
         let yaml = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - name: app\n    image: nginx:1.0\n    ports:\n    - containerPort: 80";
         assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_a_port_written_in_hexadecimal() {
+        let yaml = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - name: app\n    image: nginx:1.0\n    ports:\n    - containerPort: 0x50";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_an_unreadable_port() {
+        let yaml = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - name: app\n    image: nginx:1.0\n    ports:\n    - containerPort: 80.0";
+        let found: Vec<String> = run(yaml).into_iter().map(|diag| diag.message).collect();
+        assert_eq!(found, ["containerPort is unreadable; write a plain integer."]);
     }
 
     #[test]

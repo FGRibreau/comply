@@ -2,7 +2,7 @@
 
 # comply rule catalog
 
-2096 rules across 153 categories.
+2097 rules across 153 categories.
 
 ## Categories
 
@@ -115,7 +115,7 @@
 - [rust > security](#rust-security) (2 rules)
 - [rust > serde](#rust-serde) (1 rules)
 - [rust > testing](#rust-testing) (2 rules)
-- [security](#security) (66 rules)
+- [security](#security) (67 rules)
 - [security > api-design](#security-api-design) (1 rules)
 - [security > code-quality](#security-code-quality) (3 rules)
 - [security > regex](#security-regex) (2 rules)
@@ -2111,6 +2111,7 @@
 | `security-require-pkce-oauth` | OAuth authorize URLs must include a `code_challenge` (PKCE). | Generate a PKCE verifier/challenge and append `code_challenge` and `code_challenge_method` to the authorize URL. |
 | `security-require-rate-limit-auth` | Auth routes (`/login`, `/signup`, `/reset`) must be rate-limited. | Add a rate-limit middleware (e.g. `rateLimit`, `rateLimiter`) to the auth route handler chain. |
 | `serialize-javascript-no-unsafe` | `serialize(value, { unsafe: true })` disables HTML escaping (XSS risk). | Don't use unsafe option in serialize-javascript, it disables HTML escaping. |
+| `yaml-no-unicode-line-break` | YAML 1.1 loaders, kubectl among them, read NEL, LS and PS as line breaks; comply's YAML 1.2 parser does not, so the two read different documents. | Replace the character with a plain newline, or quote the scalar that holds it. |
 
 ## security > api-design
 

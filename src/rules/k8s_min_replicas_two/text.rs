@@ -20,17 +20,13 @@ crate::ast_check! { prefilter = ["apiVersion"] => |node, source, ctx, diagnostic
     let replicas_pair = spec.and_then(|s| y::find_pair(s, source, field));
     match replicas_pair {
         Some(pair) => {
-            let value = y::pair_scalar_value(pair, source).unwrap_or_default();
-            if let Ok(n) = value.parse::<i64>()
-                && n < 2 {
-                    diagnostics.push(Diagnostic::at_node(
-                        ctx.path,
-                        &pair,
-                        super::META.id,
-                        format!("{field} must be >= 2 for availability (found {n})."),
-                        Severity::Error,
-                    ));
-                }
+            let message = match y::pair_int_value(pair, source) {
+                y::IntValue::Int(n) if n < 2 => format!("{field} must be >= 2 for availability (found {n})."),
+                y::IntValue::Unreadable => format!("{field} is unreadable; write a plain integer."),
+                // Two or more, or a template, passes.
+                y::IntValue::Int(_) | y::IntValue::Templated => return,
+            };
+            diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
         }
         None => {
             // Deployment without explicit replicas defaults to 1 — flag on `kind:`.
@@ -91,6 +87,19 @@ mod tests {
     #[test]
     fn flags_hpa_min_one() {
         let yaml = "apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nspec:\n  minReplicas: 1\n  maxReplicas: 5";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_an_unreadable_replica_count() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 2.5";
+        let found: Vec<String> = run(yaml).into_iter().map(|diag| diag.message).collect();
+        assert_eq!(found, ["replicas is unreadable; write a plain integer."]);
+    }
+
+    #[test]
+    fn reads_a_yaml_1_1_replica_count() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 0x1";
         assert_eq!(run(yaml).len(), 1);
     }
 
