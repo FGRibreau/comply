@@ -94,6 +94,7 @@ pub fn lint_files(
             members,
             root: cargo_root,
             build_dir,
+            test_features,
         } = workspace_layout(&root)?;
         let (files_in_ws, outside) = split_by_membership(&root, &files_in_ws, &members);
         if !outside.is_empty() {
@@ -104,11 +105,12 @@ pub fn lint_files(
             Unanalyzed::Refuse => crate::runner_helpers::cargo_package_args(&root, &files_in_ws),
             Unanalyzed::Note(_) => vec!["--workspace".to_owned()],
         };
+        let cargo_runs = test_features.runs(&packages);
         // Another copy, or a source dated back, may fool cargo.
         let mut provenance = provenance::Provenance::open(&cargo_root, &build_dir)?;
         let manifest = root.join(MANIFEST);
         let mut run = |pass| {
-            let invoke = || invoke_clippy(&root, &packages, &lint_args, &clippy_conf.dir, pass);
+            let invoke = || invoke_clippy(&root, &cargo_runs, &lint_args, &clippy_conf.dir, pass);
             provenance.pass(&manifest, invoke)
         };
         let mut output = run(Pass::Lint)?;
@@ -564,12 +566,37 @@ enum Pass {
     Capped,
 }
 
-/// Runs one cargo pass over `workspace` and captures its output.
-/// `packages` holds `--workspace` or the `-p` flags.
-/// `clippy_conf_dir` holds comply's generated `clippy.toml`.
+/// Runs one cargo pass over `workspace`, capturing its output.
+/// `runs` holds each run's packages, targets and features.
+/// Outputs join; a failed run's status wins.
+/// `clippy_conf_dir` holds the generated `clippy.toml`.
 fn invoke_clippy(
     workspace: &Path,
-    packages: &[String],
+    runs: &[Vec<String>],
+    lint_args: &[String],
+    clippy_conf_dir: &Path,
+    pass: Pass,
+) -> Result<std::process::Output> {
+    let mut joined = std::process::Output {
+        status: std::process::ExitStatus::default(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    for run in runs {
+        let output = invoke_run(workspace, run, lint_args, clippy_conf_dir, pass)?;
+        if joined.status.success() {
+            joined.status = output.status;
+        }
+        joined.stdout.extend(output.stdout);
+        joined.stderr.extend(output.stderr);
+    }
+    Ok(joined)
+}
+
+/// Runs cargo once for `pass`, with the arguments `run`.
+fn invoke_run(
+    workspace: &Path,
+    run: &[String],
     lint_args: &[String],
     clippy_conf_dir: &Path,
     pass: Pass,
@@ -581,9 +608,8 @@ fn invoke_clippy(
     } else {
         build_command("cargo-clippy", &["clippy"], workspace)?
     };
-    cmd.args(packages);
+    cmd.args(run);
     cmd.args([
-        "--all-targets",
         // One failed crate must not hide an unrelated one.
         "--keep-going",
         "--message-format=json",
@@ -732,6 +758,104 @@ struct Layout {
     root: PathBuf,
     /// The directory holding cargo's units.
     build_dir: PathBuf,
+    /// The features each member's tests need.
+    test_features: TestFeatures,
+}
+
+/// Each member's `[package.metadata.comply] test-features`.
+/// Its tests build with them, its shipped targets without.
+pub(crate) struct TestFeatures {
+    /// The features of each member that names some.
+    by_package: BTreeMap<String, Vec<String>>,
+    /// The members with a library target.
+    libraries: BTreeSet<String>,
+}
+
+/// The target kinds `--lib` selects.
+const LIBRARY_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+
+impl TestFeatures {
+    /// Reads them from `cargo metadata`, refusing a malformed table.
+    fn read(packages: &[schema::MetadataPackage]) -> Result<Self> {
+        let mut read = Self {
+            by_package: BTreeMap::new(),
+            libraries: BTreeSet::new(),
+        };
+        for package in packages {
+            let mut kinds = package.targets.iter().flat_map(|target| &target.kind);
+            if kinds.any(|kind| LIBRARY_KINDS.contains(&kind.as_str())) {
+                read.libraries.insert(package.name.clone());
+            }
+            let features = package_test_features(package)?;
+            if !features.is_empty() {
+                read.by_package.insert(package.name.clone(), features);
+            }
+        }
+        Ok(read)
+    }
+
+    /// The arguments of each cargo run over `packages`.
+    /// Without test features, one run takes every target.
+    /// Cargo applies a feature to every target of a run.
+    pub(crate) fn runs(&self, packages: &[String]) -> Vec<Vec<String>> {
+        let is_selected = |name: &String| {
+            packages
+                .iter()
+                .any(|arg| arg == "--workspace" || arg == name)
+        };
+        let features: Vec<String> = self
+            .by_package
+            .iter()
+            .filter(|(name, _)| is_selected(name))
+            .flat_map(|(name, features)| features.iter().map(move |f| format!("{name}/{f}")))
+            .collect();
+        let with = |targets: &[&str]| -> Vec<String> {
+            let targets = targets.iter().map(|target| (*target).to_owned());
+            packages.iter().cloned().chain(targets).collect()
+        };
+        if features.is_empty() {
+            return vec![with(&["--all-targets"])];
+        }
+        // `--lib` fails when no selected package has a library.
+        let shipped = if self.libraries.iter().any(is_selected) {
+            with(&["--lib", "--bins", "--examples"])
+        } else {
+            with(&["--bins", "--examples"])
+        };
+        let mut tests = with(&["--tests", "--benches", "--features"]);
+        tests.push(features.join(","));
+        vec![shipped, tests]
+    }
+}
+
+/// The `test-features` of `package`, each one a feature it declares.
+fn package_test_features(package: &schema::MetadataPackage) -> Result<Vec<String>> {
+    let Some(table) = package.metadata.get("comply") else {
+        return Ok(Vec::new());
+    };
+    let refuse = |detail: String| crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "{} ({}): [package.metadata.comply] {detail}; no Rust file was linted",
+            package.name,
+            path_line(&package.manifest_path)
+        ),
+    };
+    let read: schema::ComplyMetadata =
+        serde_json::from_value(table.clone()).map_err(|e| refuse(e.to_string()))?;
+    let unknown = read
+        .test_features
+        .iter()
+        .find(|feature| !package.features.contains_key(*feature));
+    if let Some(feature) = unknown {
+        let detail = format!("test-features names `{feature}`, not a feature of the package");
+        return Err(refuse(detail).into());
+    }
+    Ok(read.test_features)
+}
+
+/// The test features of `workspace`'s members.
+pub(crate) fn test_features(workspace: &Path) -> Result<TestFeatures> {
+    workspace_layout(workspace).map(|layout| layout.test_features)
 }
 
 /// The members of `workspace`, and where cargo builds them.
@@ -756,6 +880,7 @@ fn workspace_layout(workspace: &Path) -> Result<Layout> {
     }
     let metadata: schema::Metadata =
         serde_json::from_slice(&output.stdout).context("failed to parse `cargo metadata`")?;
+    let test_features = TestFeatures::read(&metadata.packages)?;
     let members = metadata
         .packages
         .into_iter()
@@ -767,6 +892,7 @@ fn workspace_layout(workspace: &Path) -> Result<Layout> {
         build_dir: metadata
             .build_directory
             .unwrap_or(metadata.target_directory),
+        test_features,
     })
 }
 
@@ -1485,6 +1611,30 @@ mod tests {
         assert_eq!(named.count(), crate::toolchain::NAMED_FILES, "{message}");
         assert!(message.contains("\nand 10 more crate(s)\n"), "{message}");
         assert!(!message.contains("src/"), "{message}");
+    }
+
+    // A run takes its own packages' test features only.
+    // `--lib` needs a selected library.
+    #[test]
+    fn test_features_reach_the_selected_packages_tests() {
+        let words = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let features = TestFeatures {
+            by_package: [("a", "x"), ("b", "y")]
+                .map(|(name, feature)| (name.to_owned(), words(&[feature])))
+                .into(),
+            libraries: ["b".to_owned()].into(),
+        };
+        let shipped = words(&["-p", "a", "--bins", "--examples"]);
+        let tests = words(&["-p", "a", "--tests", "--benches", "--features", "a/x"]);
+        assert_eq!(features.runs(&words(&["-p", "a"])), [shipped, tests]);
+        let all = features.runs(&words(&["--workspace"]));
+        assert_eq!(
+            all[0],
+            words(&["--workspace", "--lib", "--bins", "--examples"])
+        );
+        assert_eq!(all[1].last().map(String::as_str), Some("a/x,b/y"));
+        let plain = words(&["-p", "c", "--all-targets"]);
+        assert_eq!(features.runs(&words(&["-p", "c"])), [plain]);
     }
 
     #[test]

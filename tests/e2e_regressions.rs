@@ -4205,6 +4205,109 @@ fn clippy_that_cannot_compile_is_an_error_not_all_clear() {
         .stderr(predicate::str::contains("mismatched types"));
 }
 
+/// The manifest of `seamed`, with `table` under `[package.metadata.comply]`.
+fn seamed_manifest(table: &str) -> String {
+    format!(
+        "[package]\nname = \"seamed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\ntest-seams = []\n\n[package.metadata.comply]\n{table}\n\n[workspace]\n"
+    )
+}
+
+/// A crate whose tests need its `test-seams` feature.
+/// `is_none` ships without it; `seam` exists only with it.
+const SEAMED_LIB: &str = "#[cfg(all(test, not(feature = \"test-seams\")))]\n\
+    compile_error!(\"the tests need --features test-seams\");\n\n\
+    #[cfg(not(feature = \"test-seams\"))]\npub fn is_none(v: &[u8]) -> bool {\n    v.len() == 0\n}\n\n\
+    #[cfg(feature = \"test-seams\")]\npub fn seam(v: &[u8]) -> bool {\n    v.len() == 0\n}\n";
+
+const TEST_SEAMS: &str = "test-features = [\"test-seams\"]";
+
+/// Comply over the `seamed` crate in `dir`.
+fn seamed_run(dir: &std::path::Path) -> std::process::Output {
+    common::comply()
+        .arg(dir)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .output()
+        .unwrap()
+}
+
+// A crate's tests once built without the features they need.
+// Its `compile_error!` then stopped every pass.
+#[test]
+fn test_features_build_the_tests_and_leave_the_shipped_code_as_built() {
+    let denied = "#![deny(clippy::len_zero)]\n";
+    for (prefix, lines) in [("", [6, 11]), (denied, [7, 12])] {
+        let manifest = seamed_manifest(TEST_SEAMS);
+        let lib = format!("{prefix}{SEAMED_LIB}");
+        let dir = rust_crate(&[
+            ("Cargo.toml", manifest.as_str()),
+            ("src/lib.rs", lib.as_str()),
+        ]);
+        let output = seamed_run(dir.path());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{prefix}{stdout}{stderr}");
+        for line in lines {
+            let finding = format!("src/lib.rs:{line}:5");
+            assert!(stdout.contains(&finding), "{finding}: {stdout}{stderr}");
+        }
+        assert_eq!(stdout.matches("clippy::len_zero").count(), 2, "{stdout}");
+    }
+}
+
+// A typo in a key or feature once went unseen.
+// The tests then failed to build, for no named reason.
+#[test]
+fn a_malformed_test_features_value_names_its_manifest() {
+    for (table, named) in [
+        ("test-features = [\"test-seam\"]", "`test-seam`"),
+        ("test-features = \"test-seams\"", "invalid type"),
+        (
+            "test-feature = [\"test-seams\"]",
+            "unknown field `test-feature`",
+        ),
+    ] {
+        let manifest = seamed_manifest(table);
+        let dir = rust_crate(&[
+            ("Cargo.toml", manifest.as_str()),
+            ("src/lib.rs", SEAMED_LIB),
+        ]);
+        let output = seamed_run(dir.path());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{table}: {stderr}");
+        for part in ["seamed", "Cargo.toml", "[package.metadata.comply]", named] {
+            assert!(
+                stderr.contains(part),
+                "{part} missing for {table}: {stderr}"
+            );
+        }
+    }
+}
+
+// `--fix` once built the tests without their features.
+// It then fixed no code only they compile.
+#[test]
+fn fix_builds_the_tests_with_their_test_features() {
+    let manifest = seamed_manifest(TEST_SEAMS);
+    let dir = rust_crate(&[
+        ("Cargo.toml", manifest.as_str()),
+        ("src/lib.rs", SEAMED_LIB),
+        (".gitignore", "target/\n"),
+    ]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    let output = common::comply()
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args(["--fix", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lib = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    assert_eq!(lib.matches("v.is_empty()").count(), 2, "{lib}\n{stderr}");
+}
+
 /// Crate `a`, and `b` which depends on it.
 /// `b` holds a `clippy::len_zero`.
 fn dependent_crates(files: &[(&str, &str)]) -> TempDir {

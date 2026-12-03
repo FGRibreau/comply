@@ -145,7 +145,27 @@ pub struct Metadata {
 /// External wire format mirror — see comply:rust-serde-deny-unknown-fields.
 #[derive(Debug, Deserialize)]
 pub struct MetadataPackage {
+    /// The name `-p` selects the package by.
+    pub name: String,
     pub manifest_path: std::path::PathBuf,
+    /// The features the package declares, optional dependencies included.
+    #[serde(default)]
+    pub features: std::collections::BTreeMap<String, IgnoredAny>,
+    /// The `[package.metadata]` table, or `null`.
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub targets: Vec<CargoTarget>,
     #[serde(default, flatten)]
     pub _extra: IgnoredAny,
+}
+
+/// What a crate sets under `[package.metadata.comply]`.
+/// An unknown key is refused, never skipped.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ComplyMetadata {
+    /// The features comply builds the crate's tests with.
+    #[serde(default)]
+    pub test_features: Vec<String>,
 }

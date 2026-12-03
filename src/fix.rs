@@ -253,30 +253,32 @@ fn invoke_clippy_fix(
     files: &[&SourceFile],
 ) -> Result<()> {
     let manifest = workspace.join("Cargo.toml");
-    let mut cmd = crate::clippy::build_command("cargo-clippy", &["clippy"], workspace)?;
-    cmd.args(packages);
-    cmd.args([
-        "--fix",
-        // clippy refuses dirty or staged trees without these.
-        "--all-targets",
-        "--allow-dirty",
-        "--allow-staged",
-        "--quiet",
-        "--manifest-path",
-    ]);
-    cmd.arg(&manifest);
     let clippy_conf = crate::clippy::config_writer::materialize(config, workspace, files)?;
-    let (key, val) = crate::clippy::config_writer::env_var_for_dir(&clippy_conf.dir);
-    cmd.env(key, val);
-    crate::clippy::use_sqlx_query_cache(&mut cmd, workspace);
-    cmd.arg("--");
     let bindings = crate::rules::collect_clippy_bindings();
-    cmd.args(crate::clippy::lint_args(&bindings, config));
+    let lint_args = crate::clippy::lint_args(&bindings, config);
+    // Test features reach test targets only, as in the lint.
+    for run in crate::clippy::test_features(workspace)?.runs(packages) {
+        let mut cmd = crate::clippy::build_command("cargo-clippy", &["clippy"], workspace)?;
+        cmd.args(run);
+        cmd.args([
+            "--fix",
+            // clippy refuses dirty or staged trees without these.
+            "--allow-dirty",
+            "--allow-staged",
+            "--quiet",
+            "--manifest-path",
+        ]);
+        cmd.arg(&manifest);
+        let (key, val) = crate::clippy::config_writer::env_var_for_dir(&clippy_conf.dir);
+        cmd.env(key, val);
+        crate::clippy::use_sqlx_query_cache(&mut cmd, workspace);
+        cmd.arg("--").args(&lint_args);
 
-    let output = crate::runner_helpers::run_bounded(&mut cmd, FIX_TIMEOUT, "cargo")?
-        .ok_or_else(|| ran_past("cargo clippy --fix"))?;
-    if !output.status.success() && output.status.code() != Some(101) {
-        return Err(failed("cargo clippy --fix", &output).into());
+        let output = crate::runner_helpers::run_bounded(&mut cmd, FIX_TIMEOUT, "cargo")?
+            .ok_or_else(|| ran_past("cargo clippy --fix"))?;
+        if !output.status.success() && output.status.code() != Some(101) {
+            return Err(failed("cargo clippy --fix", &output).into());
+        }
     }
     Ok(())
 }
