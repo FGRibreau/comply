@@ -132,8 +132,19 @@ type Record = (PathBuf, Entry, String);
 /// The index entries of the repository at `top`.
 /// An index with unmerged entries is refused.
 pub(crate) fn entries(top: &Path) -> Result<Entries> {
-    let label = "git ls-files -s -v";
+    entries_by(git_in(top))
+}
+
+/// The entries of the repository's own index, whatever `GIT_INDEX_FILE` names.
+pub(crate) fn own_entries(top: &Path) -> Result<Entries> {
     let mut cmd = git_in(top);
+    cmd.env_remove("GIT_INDEX_FILE");
+    entries_by(cmd)
+}
+
+/// The entries of the index the git `cmd` reads.
+fn entries_by(mut cmd: Command) -> Result<Entries> {
+    let label = "git ls-files -s -v";
     cmd.args(["ls-files", "-z", "-s", "-v"]);
     let stdout = stdout_of(cmd, label)?;
     let mut entries = Entries::default();

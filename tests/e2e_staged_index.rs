@@ -40,6 +40,12 @@ const CONFIG_ALONE: &str = "commit the config change alone";
 /// Why a file git hides changes of is refused.
 const HIDDEN: &str = "git hides";
 
+/// How comply says local excludes hide nothing.
+const LOCAL_EXCLUDES: &str = "Only tracked .gitignore files count";
+
+/// The remedy for an untracked file comply reads.
+const UNTRACKED_REMEDY: &str = "Commit them, delete them, or ignore them in a tracked .gitignore";
+
 /// A nested ternary, which `no-nested-ternary` reports.
 const NESTED_TERNARY: &str = "export const two = a ? b ? 1 : 2 : 3;\n";
 
@@ -147,6 +153,16 @@ impl Verdict {
         assert!(!self.out.contains("all clear"), "{}", self.out);
     }
 
+    /// The gate refuses `path`, which local excludes alone hide.
+    fn assert_excluded(&self, path: &str) {
+        self.assert_refused(LOCAL_EXCLUDES);
+        let line = format!("\n  {path}\n");
+        assert!(self.out.contains(&line), "{}", self.out);
+        assert!(self.out.contains(UNTRACKED_REMEDY), "{}", self.out);
+        // Only the remedy of a tsconfig names `generated`.
+        assert!(!self.out.contains("generated"), "{}", self.out);
+    }
+
     /// The gate lets the commit through.
     fn assert_passes(&self) {
         assert_eq!(self.code, Some(0), "{}", self.out);
@@ -184,23 +200,23 @@ fn gate_with(root: &Path, extra: &[&str], env: &[(&str, &str)]) -> Verdict {
 // F1: a config off the index never applies.
 
 #[test]
-fn a1_an_ignored_root_config_does_not_apply() {
+fn a1_an_ignored_root_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
     write(root, "comply.toml", DISABLE_TOML);
     append(root, ".git/info/exclude", "comply.toml\n");
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded("comply.toml");
 }
 
 #[test]
-fn a2_an_ignored_complyignore_does_not_apply() {
+fn a2_an_ignored_complyignore_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
     write(root, ".complyignore", "*.yaml\n");
     append(root, ".git/info/exclude", ".complyignore\n");
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded(".complyignore");
 }
 
 #[test]
@@ -216,13 +232,13 @@ fn a4_a_self_ignoring_gitignore_hides_no_config() {
 }
 
 #[test]
-fn a5_an_ignored_subdirectory_config_does_not_apply() {
+fn a5_an_ignored_subdirectory_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("sub/cm.yaml", BAD_CM)]);
     write(root, "sub/comply.toml", DISABLE_TOML);
     append(root, ".git/info/exclude", "comply.toml\n");
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded("sub/comply.toml");
 }
 
 #[test]
@@ -235,17 +251,17 @@ fn a6_a_committed_subdirectory_config_applies() {
 }
 
 #[test]
-fn a7_an_ignored_subdirectory_complyignore_does_not_apply() {
+fn a7_an_ignored_subdirectory_complyignore_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("sub/cm.yaml", BAD_CM)]);
     write(root, "sub/.complyignore", "*\n");
     append(root, ".git/info/exclude", ".complyignore\n");
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded("sub/.complyignore");
 }
 
 #[test]
-fn a8_a_config_hidden_by_a_global_excludes_file_does_not_apply() {
+fn a8_a_config_hidden_by_a_global_excludes_file_is_refused() {
     let dir = repo();
     let root = dir.path();
     let outside = TempDir::new().unwrap();
@@ -257,7 +273,7 @@ fn a8_a_config_hidden_by_a_global_excludes_file_does_not_apply() {
     );
     stage(root, &[("cm.yaml", BAD_CM)]);
     write(root, "comply.toml", DISABLE_TOML);
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded("comply.toml");
 }
 
 // F5: the committed config decides; a config change goes alone.
@@ -561,6 +577,117 @@ fn an_edit_behind_a_faked_stat_is_refused() {
     assert!(!verdict.out.contains("all clear"), "{}", verdict.out);
 }
 
+/// What the hook prints before the gate's exit code.
+const HOOK_EXIT: &str = "gate exit ";
+
+/// Commits with `args` through a pre-commit hook running the gate.
+/// The verdict holds the gate's own exit code.
+#[cfg(unix)]
+fn hook_commit(root: &Path, args: &[&str]) -> Verdict {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\n'{}' --staged --diff-only\ncode=$?\necho \"{HOOK_EXIT}$code\"\nexit $code\n",
+        env!("CARGO_BIN_EXE_comply")
+    );
+    write(root, ".git/hooks/pre-commit", &script);
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env(
+            "XDG_CACHE_HOME",
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/cache"),
+        )
+        .env("CARGO_HOME", common::cargo_home())
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args(["commit", "-qm", "hooked"])
+        .args(args)
+        .output()
+        .unwrap();
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let code = out
+        .lines()
+        .find_map(|line| line.strip_prefix(HOOK_EXIT))
+        .and_then(|code| code.parse().ok());
+    Verdict { code, out }
+}
+
+// `git commit --only` judges HEAD plus the named paths.
+// The repository's index keeps a config change apart.
+// HEAD's config then judges, and the change stays staged.
+#[cfg(unix)]
+#[test]
+fn a_config_staged_apart_from_an_only_commit_is_left_out() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("comply.toml", STRICT_HPA_TOML)]);
+    stage(
+        root,
+        &[
+            ("comply.toml", DISABLE_TOML),
+            (".complyignore", "*.yaml\n"),
+            ("cm.yaml", BAD_CM),
+        ],
+    );
+    hook_commit(root, &["--only", "cm.yaml"]).assert_finding(NAMESPACE);
+    stage(root, &[("cm.yaml", GOOD_CM)]);
+    hook_commit(root, &["--only", "cm.yaml"]).assert_passes();
+    assert_eq!(git(root, &["log", "-1", "--format=%s"]), "hooked");
+    let staged = git(root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, ".complyignore\ncomply.toml");
+}
+
+// `--only`, with a disk config the index lacks.
+#[cfg(unix)]
+#[test]
+fn an_only_commit_beside_an_unstaged_config_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("comply.toml", STRICT_HPA_TOML)]);
+    stage(root, &[("comply.toml", DISABLE_TOML), ("cm.yaml", GOOD_CM)]);
+    write(root, "comply.toml", "");
+    let verdict = hook_commit(root, &["--only", "cm.yaml"]);
+    verdict.assert_refused("differ from");
+    assert!(verdict.out.contains("\n  comply.toml\n"), "{}", verdict.out);
+}
+
+// `--only`, with a config git does not track at all.
+#[cfg(unix)]
+#[test]
+fn an_only_commit_beside_an_untracked_config_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    stage(root, &[("cm.yaml", GOOD_CM)]);
+    write(root, ".complyignore", "*.yaml\n");
+    let verdict = hook_commit(root, &["--only", "cm.yaml"]);
+    verdict.assert_refused(UNTRACKED_REMEDY);
+    assert!(
+        verdict.out.contains("\n  .complyignore\n"),
+        "{}",
+        verdict.out
+    );
+    assert!(!verdict.out.contains(LOCAL_EXCLUDES), "{}", verdict.out);
+}
+
+// A plain commit, beside a config left unstaged.
+#[cfg(unix)]
+#[test]
+fn a_hooked_commit_beside_an_unstaged_config_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("comply.toml", STRICT_HPA_TOML)]);
+    write(root, "comply.toml", DISABLE_TOML);
+    stage(root, &[("cm.yaml", GOOD_CM)]);
+    let verdict = hook_commit(root, &[]);
+    verdict.assert_refused("differ from");
+    assert!(verdict.out.contains("\n  comply.toml\n"), "{}", verdict.out);
+}
+
 // F8: the blob of a link is its text.
 #[cfg(unix)]
 #[test]
@@ -610,7 +737,7 @@ fn a_linked_eslintignore_keeps_its_lines() {
 // F4: an ESLint config never drops a manifest.
 
 #[test]
-fn x1_an_ignored_eslintrc_drops_no_manifest() {
+fn x1_an_ignored_eslintrc_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
@@ -620,18 +747,18 @@ fn x1_an_ignored_eslintrc_drops_no_manifest() {
         "{\"ignorePatterns\": [\"*.yaml\"]}\n",
     );
     append(root, ".git/info/exclude", ".eslintrc.json\n");
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded(".eslintrc.json");
 }
 
 #[test]
-fn x2_an_ignored_flat_eslint_config_drops_no_manifest() {
+fn x2_an_ignored_flat_eslint_config_is_refused() {
     let dir = repo();
     let root = dir.path();
     stage(root, &[("cm.yaml", BAD_CM)]);
     let flat = "export default [\n  { ignores: [\"**/*.yaml\"] },\n];\n";
     write(root, "eslint.config.js", flat);
     append(root, ".git/info/exclude", "eslint.config.js\n");
-    gate(root).assert_finding(NAMESPACE);
+    gate(root).assert_excluded("eslint.config.js");
 }
 
 #[test]
@@ -974,9 +1101,6 @@ fn a_toolchain_file_staged_with_code_is_refused() {
 /// A module that reads one secret from the environment.
 const ENV_READ: &str = "export const token = process.env.SECRET_TOKEN;\n";
 
-/// The rule a read missing from `.env.example` breaks.
-const UNDECLARED_ENV: &str = "no-undeclared-env-var";
-
 /// Turns off the other rules `ENV_READ` breaks.
 const ENV_ONLY_TOML: &str = "\n[rules.no-process-global]\ndisabled = true\n\n\
     [rules.node-no-process-env]\ndisabled = true\n";
@@ -993,13 +1117,13 @@ fn env_repo(env_example: &[u8]) -> TempDir {
 }
 
 #[test]
-fn an_ignored_env_example_declares_no_variable() {
+fn an_ignored_env_example_is_refused() {
     let dir = env_repo(b"PORT=\n");
     let root = dir.path();
     write(root, "src/.env.example", "SECRET_TOKEN=\n");
     append(root, ".git/info/exclude", "/src/.env.example\n");
     stage(root, &[("src/app.ts", ENV_READ)]);
-    gate(root).assert_finding(UNDECLARED_ENV);
+    gate(root).assert_excluded("src/.env.example");
 }
 
 #[test]

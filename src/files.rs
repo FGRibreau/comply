@@ -544,6 +544,8 @@ pub struct Divergence {
     paths: FxHashSet<PathBuf>,
     /// The untracked files among them.
     untracked: FxHashSet<PathBuf>,
+    /// The untracked files only local excludes hide.
+    excluded: FxHashSet<PathBuf>,
     /// Files whose changes git hides from its diff.
     /// Paths are absolute.
     hidden: FxHashSet<PathBuf>,
@@ -638,6 +640,7 @@ impl Divergence {
             listed: listed.to_vec(),
             paths,
             untracked,
+            excluded: FxHashSet::default(),
             hidden,
             entries,
             judged,
@@ -721,9 +724,11 @@ impl Divergence {
             .into_iter()
             .filter(|path| !members.contains(path) && !self.paths.contains(path))
             .collect();
+        // git listed none of them, so an exclude hides each.
         for path in self.unignored(&loose)? {
             self.paths.insert(path.clone());
-            self.untracked.insert(path);
+            self.untracked.insert(path.clone());
+            self.excluded.insert(path);
         }
         let fresh: Vec<PathBuf> = tracked
             .iter()
@@ -960,8 +965,6 @@ impl Divergence {
     }
 
     /// Refuses differing files read to decide on `listed`.
-    /// A staged run reads comply's own from the index.
-    /// Only those a tool reads then count.
     fn refuse_decisive(&self, listed: &[PathBuf]) -> Result<()> {
         let leaving = self.closure.leaving();
         if !leaving.is_empty() {
@@ -998,14 +1001,19 @@ impl Divergence {
         let is_read = |path: &Path| {
             let is_beside =
                 is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir));
-            let is_comply_read = !self.is_staged && (is_config_in(path, &dirs) || is_beside);
+            let is_comply_read = is_config_in(path, &dirs) || is_beside;
             is_comply_read || members.contains(path)
         };
-        let (mut untracked, mut found): (Vec<&Path>, Vec<&Path>) = self
+        let read: Vec<&Path> = self
             .paths
             .iter()
             .map(PathBuf::as_path)
             .filter(|path| is_read(path))
+            .collect();
+        let left = self.left_staged(&read)?;
+        let (mut untracked, mut found): (Vec<&Path>, Vec<&Path>) = read
+            .into_iter()
+            .filter(|path| !left.contains(*path))
             .partition(|path| self.untracked.contains(*path));
         untracked.sort_unstable();
         if !untracked.is_empty() {
@@ -1013,9 +1021,13 @@ impl Divergence {
                 .iter()
                 .map(|path| self.inside(path).unwrap_or(path))
                 .collect();
+            let is_excluded = untracked.iter().any(|path| self.excluded.contains(*path));
+            let note = if is_excluded { LOCAL_EXCLUDES } else { "" };
             let what = format!(
-                "comply reads these file(s) to decide what it lints and how, but git does \
-                 not track them:{}\nCommit them, or ignore them in a tracked .gitignore",
+                "these file(s) differ from {}: git does not track them, and comply \
+                 {TO_DECIDE}:{}\n{note}Commit them, delete them, or ignore them in a \
+                 tracked .gitignore",
+                self.against,
                 crate::toolchain::named_paths(&shown, crate::toolchain::NAMED_FILES)
             );
             return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
@@ -1052,17 +1064,54 @@ impl Divergence {
     }
 
     /// Refuses the differing configs of `dirs`.
-    /// A staged run reads its own configs from the index.
     fn refuse_configs_in(&self, dirs: &FxHashSet<PathBuf>) -> Result<()> {
         let mut found: Vec<&Path> = self
             .paths
             .iter()
             .map(PathBuf::as_path)
             .filter(|path| is_config_in(path, dirs))
-            .filter(|path| !self.is_staged || config_files::has_role(path, Role::ReadByTool))
             .collect();
+        let left = self.left_staged(&found)?;
+        found.retain(|path| !left.contains(*path));
         found.sort_unstable();
         self.refuse(&found, TO_DECIDE)
+    }
+
+    /// The configs of `found` only comply reads, left staged apart.
+    /// `git commit --only` judges HEAD plus the named paths.
+    /// The repository's index keeps the rest, like the disk.
+    fn left_staged(&self, found: &[&Path]) -> Result<FxHashSet<PathBuf>> {
+        let is_temporary = self.index_digests.len() > 1;
+        let members: FxHashSet<PathBuf> = self
+            .closure
+            .inside_paths()
+            .into_iter()
+            .map(|path| self.top.join(path))
+            .collect();
+        let own: Vec<PathBuf> = found
+            .iter()
+            .filter(|path| is_read_by_comply_only(path) && !members.contains(**path))
+            .map(|path| path.to_path_buf())
+            .collect();
+        if !is_temporary || own.is_empty() {
+            return Ok(FxHashSet::default());
+        }
+        let entries = crate::index_view::own_entries(&self.top)?;
+        let hashed: Vec<(&PathBuf, &str)> = own
+            .iter()
+            .filter_map(|path| {
+                let entry = self.inside(path).and_then(|inside| entries.get(inside))?;
+                let is_file = path.symlink_metadata().is_ok_and(|meta| meta.is_file());
+                (entry.is_regular() && is_file).then_some((path, entry.oid()))
+            })
+            .collect();
+        let differing: FxHashSet<PathBuf> = self.differing_files(&hashed)?.into_iter().collect();
+        // Safe: the judged tree carries HEAD's committed config.
+        Ok(hashed
+            .into_iter()
+            .map(|(path, _)| path.clone())
+            .filter(|path| !differing.contains(path))
+            .collect())
     }
 
     /// Refuses `read`, differing files comply read as `how` says.
@@ -1372,6 +1421,16 @@ pub fn refuse_foreign_configs(
 
 /// Why comply reads a config or exclusion file.
 const TO_DECIDE: &str = "reads them to decide what it lints and how";
+
+/// Why local excludes do not hide a file comply reads.
+const LOCAL_EXCLUDES: &str = "Only tracked .gitignore files count, not .git/info/exclude \
+     or core.excludesFile: no commit holds those. ";
+
+/// Whether only comply reads `path`, from the index.
+fn is_read_by_comply_only(path: &Path) -> bool {
+    config_files::has_role(path, Role::ReadByComply)
+        && !config_files::has_role(path, Role::ReadByTool)
+}
 
 /// Whether comply reads the config `path` in `dirs`.
 fn is_config_in(path: &Path, dirs: &FxHashSet<PathBuf>) -> bool {
