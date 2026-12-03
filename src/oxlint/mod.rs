@@ -249,25 +249,17 @@ fn keep_jest_no_export(diag: &Diagnostic, project: &ProjectCtx) -> bool {
 
 /// The diagnostics on `changed` files.
 /// oxlint prints a path relative to `cwd`, its working directory.
+/// Changed files are relative to it too.
 fn on_changed_files(
     diags: Vec<Diagnostic>,
     changed: &[&SourceFile],
     cwd: &Path,
 ) -> Vec<Diagnostic> {
-    let changed = changed_path_set(changed);
+    let key = |path: &Path| crate::changed_lines::repo_relative(path, cwd, cwd);
+    let changed: FxHashSet<PathBuf> = changed.iter().map(|f| key(&f.path)).collect();
     diags
         .into_iter()
-        .filter(|diag| {
-            let path = cwd.join(&*diag.path);
-            changed.contains(&std::fs::canonicalize(&path).unwrap_or(path))
-        })
-        .collect()
-}
-
-fn changed_path_set(files: &[&SourceFile]) -> FxHashSet<PathBuf> {
-    files
-        .iter()
-        .map(|f| std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone()))
+        .filter(|diag| changed.contains(&key(&diag.path)))
         .collect()
 }
 
@@ -625,32 +617,6 @@ mod tests {
     // 2. Run `comply --working-tree --type-aware` on B.tsx only
     // 3. Expect: no no-unsafe-* errors in B.tsx
     // Reproducer from issue: mutations.ts with comply-ignore-file: unused-file
-
-    #[test]
-    fn changed_path_set_retains_changed_files_and_drops_program_files() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let changed_path = dir.path().join("B.tsx");
-        let unchanged_path = dir.path().join("A.ts");
-        std::fs::write(&changed_path, "").unwrap();
-        std::fs::write(&unchanged_path, "").unwrap();
-
-        let changed_sf = SourceFile {
-            path: changed_path.clone(),
-            language: crate::files::Language::Tsx,
-        };
-        let set = changed_path_set(&[&changed_sf]);
-
-        // B.tsx (changed) resolves and is present
-        assert!(
-            set.contains(&std::fs::canonicalize(&changed_path).unwrap()),
-            "changed file must be in set"
-        );
-        // A.ts (unchanged program file) is absent
-        assert!(
-            !set.contains(&std::fs::canonicalize(&unchanged_path).unwrap()),
-            "unchanged file must not be in set"
-        );
-    }
 
     #[test]
     fn diagnostics_on_changed_files_survive_in_every_path_form() {

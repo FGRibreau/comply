@@ -731,9 +731,10 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     if cli.diff_only {
         let changed = changed_lines::changed_lines(&mode)?;
         paths_root = changed_lines::git_repo_root().unwrap_or(paths_root);
+        let cwd = std::env::current_dir()?;
         for diag in &mut after_suppressions {
-            let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root);
-            diag.path = std::sync::Arc::from(normalised);
+            let relative = changed_lines::repo_relative(diag.path.as_ref(), &cwd, &paths_root);
+            diag.path = std::sync::Arc::from(relative);
         }
         changed_lines::retain_in_diff(&mut after_suppressions, &changed);
     }

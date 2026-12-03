@@ -931,3 +931,120 @@ fn git_modes_keep_tsgolint_findings_from_any_directory() {
         }
     }
 }
+
+/// A repository with changes in `src/sub` for every git mode.
+fn repo_changed_in_src_sub() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let base = "CREATE TABLE t (id INT);\n";
+    fs::write(sub.join("a.sql"), base).unwrap();
+    fs::write(sub.join("b.sql"), base).unwrap();
+    fs::write(sub.join("a.ts"), "export const one = 1;\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "first"]);
+    // Committed, then staged, then unstaged: one finding each.
+    let json = |table: &str| format!("CREATE TABLE {table} (data JSON);\n");
+    fs::write(sub.join("a.sql"), format!("{base}{}", json("u"))).unwrap();
+    fs::write(sub.join("a.ts"), "export const one = 1;\ndebugger;\n").unwrap();
+    git(root, &["commit", "-qam", "second"]);
+    let staged = format!("{base}{}{}", json("u"), json("v"));
+    fs::write(sub.join("a.sql"), staged).unwrap();
+    git(root, &["add", "-A"]);
+    fs::write(sub.join("b.sql"), format!("{base}{}", json("w"))).unwrap();
+    dir
+}
+
+/// Findings as (path from `root`, line, rule).
+fn findings_from(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    args: &[&str],
+) -> std::collections::BTreeSet<(String, u64, String)> {
+    let out = common::comply()
+        .current_dir(cwd)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "{args:?} in {cwd:?}: {stdout}{stderr}"
+    );
+    // `--diff-only` prints paths from the root, others from `cwd`.
+    let base = if args.contains(&"--diff-only") {
+        root
+    } else {
+        cwd
+    };
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    findings
+        .iter()
+        .map(|finding| {
+            let path = fs::canonicalize(base.join(finding["path"].as_str().unwrap())).unwrap();
+            let path = path.strip_prefix(root).unwrap().display().to_string();
+            let rule = finding["ruleId"].as_str().unwrap().to_owned();
+            (path, finding["line"].as_u64().unwrap(), rule)
+        })
+        .collect()
+}
+
+/// Every directory down to the changes sees the same findings.
+#[test]
+fn every_directory_sees_the_same_findings_in_every_mode() {
+    let dir = repo_changed_in_src_sub();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (src, sub) = (root.join("src"), root.join("src/sub"));
+    // Each directory, and how a full scan names `src/sub` there.
+    let dirs = [(&root, "src/sub"), (&src, "sub"), (&sub, ".")];
+    let mut modes: Vec<Vec<&str>> = vec![Vec::new()];
+    // `--commit` crashes in a subdirectory, a separate defect.
+    let git_modes: [&[&str]; 4] = [
+        &["--working-tree"],
+        &["--staged"],
+        &["--last-commit"],
+        &["--range", "HEAD~1", "HEAD"],
+    ];
+    for mode in git_modes {
+        modes.push(mode.to_vec());
+        modes.push([mode, &["--diff-only"]].concat());
+    }
+    for mode in &modes {
+        let runs: Vec<_> = dirs
+            .iter()
+            .map(|(cwd, scan)| {
+                let args = if mode.is_empty() {
+                    vec![*scan]
+                } else {
+                    mode.clone()
+                };
+                findings_from(&root, cwd, &args)
+            })
+            .collect();
+        assert!(!runs[0].is_empty(), "{mode:?} found nothing at the root");
+        for (run, (cwd, _)) in runs.iter().zip(&dirs).skip(1) {
+            assert_eq!(run, &runs[0], "{mode:?} in {}", cwd.display());
+        }
+    }
+}
+
+/// Frozen counterexample: this said all clear before.
+#[test]
+fn staged_diff_only_in_a_subdirectory_keeps_the_staged_line() {
+    let dir = repo_changed_in_src_sub();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let found = findings_from(&root, &root.join("src"), &["--staged", "--diff-only"]);
+    let staged = (
+        "src/sub/a.sql".to_owned(),
+        3,
+        "sql-jsonb-not-json".to_owned(),
+    );
+    assert!(found.contains(&staged), "{found:?}");
+}

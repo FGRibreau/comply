@@ -190,15 +190,18 @@ pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines)
     diagnostics.retain(|d| diag_in_diff(d, changed));
 }
 
-/// Normalise a diagnostic's path to repo-relative form for lookup in
-/// the `ChangedLines` map. Git emits repo-relative paths; diagnostics
-/// may carry absolute paths (rules get a `&Path` that can be either).
-/// Strips the `repo_root` prefix when present; otherwise returns the
-/// path unchanged.
+/// `path` relative to the repository `root`.
+///
+/// A relative `path` is read from `cwd`. Both sides are canonicalised:
+/// symlinked prefixes still match. A path outside `root` stays absolute.
 #[must_use]
-pub fn normalise_path(path: &Path, repo_root: &Path) -> PathBuf {
-    path.strip_prefix(repo_root)
-        .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
+pub fn repo_relative(path: &Path, cwd: &Path, root: &Path) -> PathBuf {
+    let joined = cwd.join(path);
+    let real = std::fs::canonicalize(&joined)
+        .unwrap_or_else(|_| crate::rules::path_utils::normalize_lexical(&joined));
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    real.strip_prefix(&real_root)
+        .map_or_else(|_| real.clone(), Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -463,14 +466,30 @@ diff --git a/x.rs b/x.rs
     }
 
     #[test]
-    fn normalise_path_strips_repo_root() {
-        let got = normalise_path(Path::new("/repo/src/f.rs"), Path::new("/repo"));
-        assert_eq!(got, PathBuf::from("src/f.rs"));
-    }
-
-    #[test]
-    fn normalise_path_leaves_unrelated_paths() {
-        let got = normalise_path(Path::new("src/f.rs"), Path::new("/repo"));
-        assert_eq!(got, PathBuf::from("src/f.rs"));
+    fn repo_relative_reads_every_path_form_the_same() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+        let sub = real.join("src/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(real.join("src/f.rs"), "").unwrap();
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The process runs elsewhere, so `cwd` must be joined.
+        let forms = [
+            (real.clone(), "src/f.rs".to_owned()),
+            (real.join("src"), "f.rs".to_owned()),
+            (sub.clone(), "../f.rs".to_owned()),
+            (link.join("src"), "f.rs".to_owned()),
+            (sub.clone(), real.join("src/f.rs").display().to_string()),
+            (sub, link.join("src/f.rs").display().to_string()),
+        ];
+        for (cwd, path) in forms {
+            for root in [&real, &link] {
+                let got = repo_relative(Path::new(&path), &cwd, root);
+                assert_eq!(got, PathBuf::from("src/f.rs"), "{path} from {cwd:?}");
+            }
+        }
+        let outside = real.with_file_name("other.rs");
+        assert_eq!(repo_relative(&outside, &real, &real), outside);
     }
 }
