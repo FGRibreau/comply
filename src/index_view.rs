@@ -82,7 +82,7 @@ pub(crate) type Blobs = FxHashMap<String, Vec<u8>>;
 /// Git at `top`, blind to stat tricks and replacements.
 /// A faked stat then shows as a change.
 pub(crate) fn git_in(top: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::files::git_command();
     cmd.current_dir(top).args([
         "--no-replace-objects",
         "-c",

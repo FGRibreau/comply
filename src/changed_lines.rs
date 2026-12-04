@@ -368,7 +368,7 @@ pub fn diag_in_diff(diag: &Diagnostic, changed: &ChangedLines) -> bool {
 /// available — callers treat that as "no prefix stripping needed".
 #[must_use]
 pub fn git_repo_root() -> Option<PathBuf> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::files::git_command();
     cmd.args(["rev-parse", "--show-toplevel"]);
     let out = crate::files::run_git(&mut cmd, "git rev-parse --show-toplevel").ok()?;
     if !out.status.success() {

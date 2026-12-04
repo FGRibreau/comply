@@ -5,7 +5,7 @@
 //! `block-on-in-async`, `sync-io-in-async`). Rule of three: extract.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
@@ -4220,21 +4220,8 @@ fn rust_escape_value(escape: &str) -> Option<char> {
 /// Lexical path equality that folds away `.`/`..` components, so
 /// `dir/./unix.rs` and `dir/unix.rs` compare equal without touching the disk.
 fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
-    normalize_lexically(a) == normalize_lexically(b)
-}
-
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    use crate::rules::path_utils::normalize_lexical;
+    normalize_lexical(a) == normalize_lexical(b)
 }
 
 /// True if the `match_arm`'s body is a single diverging or early-exit

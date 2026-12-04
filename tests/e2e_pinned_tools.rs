@@ -3,6 +3,8 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/hermetic_git.rs"]
+mod hermetic_git;
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -16,7 +18,7 @@ const FLAWED: &str = "export async function work(): Promise<void> {}\n\n\
     export function run(): void {\n  debugger;\n  work();\n}\n";
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = hermetic_git::command()
         .args(args)
         .current_dir(dir)
         .output()

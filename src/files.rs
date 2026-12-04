@@ -25,6 +25,7 @@ use std::process::Command;
 use crate::cli::ScanMode;
 use crate::config_files::{self, Role};
 use crate::index_view::Entries;
+use crate::rules::path_utils::normalize_lexical;
 
 const TS_EXTENSIONS: &[&str] = &["ts", "mts", "cts"];
 const TSX_EXTENSIONS: &[&str] = &["tsx", "jsx"];
@@ -293,6 +294,20 @@ pub(crate) fn test_git() -> Command {
         }
     }
     cmd
+}
+
+/// The git comply runs.
+/// It reads the index a hook names.
+#[cfg(not(test))]
+pub(crate) fn git_command() -> Command {
+    Command::new("git")
+}
+
+/// The git comply runs, under a unit test.
+/// It keeps to the test's own repository.
+#[cfg(test)]
+pub(crate) fn git_command() -> Command {
+    test_git()
 }
 
 /// The first git failure a root check met.
@@ -1517,23 +1532,12 @@ fn is_beside_listed(locale_dirs: &FxHashSet<&Path>, path: &Path) -> bool {
 
 /// `path` from `cwd`, its `.` and `..` resolved by name.
 pub(crate) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
-    let mut resolved = PathBuf::new();
-    for part in cwd.join(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            other => resolved.push(other),
-        }
-    }
-    resolved
+    normalize_lexical(&cwd.join(path))
 }
 
 /// `path` named from `cwd`, as a scan names changed files.
 /// By name only: links stay as written.
 pub(crate) fn named_from(cwd: &Path, path: &Path) -> PathBuf {
-    use crate::rules::path_utils::normalize_lexical;
     relative_to(&normalize_lexical(&cwd.join(path)), &normalize_lexical(cwd))
 }
 
@@ -1636,7 +1640,7 @@ fn is_index_ignored(file: &Path, matchers: &mut FxHashMap<PathBuf, Option<Gitign
 
 /// The absolute root of the repository that holds `dir`.
 fn git_toplevel(dir: &Path) -> Result<PathBuf> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"]);

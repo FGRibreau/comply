@@ -3868,6 +3868,17 @@ fn written(file: &std::path::Path, wait: std::time::Duration) -> String {
     }
 }
 
+/// `comply` as a process a test signals.
+/// Under a hook, it stays in its own repository.
+#[cfg(unix)]
+fn comply_process() -> std::process::Command {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("comply"));
+    for key in common::hook_vars() {
+        command.env_remove(key);
+    }
+    command
+}
+
 // Ctrl-C sends SIGINT; a supervisor sends SIGTERM.
 // Either stops comply mid-build, and the build script with it.
 #[cfg(unix)]
@@ -3881,7 +3892,7 @@ fn a_signal_to_comply_stops_the_tools_it_started() {
         ]);
         let marks = TempDir::new().unwrap();
         let pid_file = marks.path().join("build.pid");
-        let mut comply = std::process::Command::new(assert_cmd::cargo::cargo_bin("comply"))
+        let mut comply = comply_process()
             .current_dir(dir.path())
             .env("HOME", env!("CARGO_TARGET_TMPDIR"))
             .env("SLEEPER_PID_FILE", &pid_file)
@@ -3936,7 +3947,7 @@ fn a_signal_to_comply_stops_its_fixers() {
         );
         fs::write(&node, body).unwrap();
         fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut comply = std::process::Command::new(assert_cmd::cargo::cargo_bin("comply"))
+        let mut comply = comply_process()
             .current_dir(dir)
             .env("HOME", env!("CARGO_TARGET_TMPDIR"))
             .env(

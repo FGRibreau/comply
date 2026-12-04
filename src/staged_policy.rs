@@ -1582,20 +1582,16 @@ mod tests {
     fn a_member_keeps_the_format_it_was_first_reached_as() {
         let dir = tempfile::TempDir::new().expect("a directory");
         let top = dir.path().canonicalize().expect("resolved");
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .current_dir(&top)
-                .args(args)
-                .status()
-                .expect("git runs");
-            assert!(status.success(), "{args:?}");
-        };
-        git(&["init", "-q"]);
+        crate::files::git_init(&top);
         let config = r#"{"extends": "./base.json"}"#;
         std::fs::write(top.join("tsconfig.json"), config).expect("written");
         std::fs::write(top.join("base.json"), "{}").expect("written");
         std::os::unix::fs::symlink("base.json", top.join("l.json")).expect("linked");
-        git(&["add", "."]);
+        let added = crate::files::test_git()
+            .current_dir(&top)
+            .args(["add", "."])
+            .status();
+        assert!(added.is_ok_and(|status| status.success()), "git add");
         let entries = crate::index_view::entries(&top).expect("entries");
         let mut loader = Loader::new(&top);
         let mut blobs = Blobs::default();

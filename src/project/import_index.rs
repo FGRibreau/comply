@@ -59,6 +59,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::files::{Language, SourceFile};
 use crate::rules::no_implicit_deps::is_bare_specifier;
+use crate::rules::path_utils::normalize_lexical;
 use crate::rules::walker::walk_tree;
 
 /// Kind of an exported symbol. Tracks syntactic shape, not type — `Function`
@@ -4958,7 +4959,7 @@ fn resolve_relative(
 fn resolve_dynamic_dir(importer: &Path, rel: &str) -> Option<PathBuf> {
     let base_dir = importer.parent()?;
     let joined = base_dir.join(rel);
-    Some(std::fs::canonicalize(&joined).unwrap_or_else(|_| lexical_normalize(&joined)))
+    Some(std::fs::canonicalize(&joined).unwrap_or_else(|_| normalize_lexical(&joined)))
 }
 
 /// Resolve an `import.meta.glob` pattern declared in `importer` to the set of
@@ -5001,7 +5002,7 @@ fn resolve_glob_import_targets(
     // directory in the static prefix is a symlink; fall back to lexical
     // normalization for synthetic paths that don't exist on disk (mirrors
     // `resolve_dynamic_dir`).
-    let resolved_base = std::fs::canonicalize(&base).unwrap_or_else(|_| lexical_normalize(&base));
+    let resolved_base = std::fs::canonicalize(&base).unwrap_or_else(|_| normalize_lexical(&base));
     let Ok(glob) = GlobBuilder::new(remainder).literal_separator(true).build() else {
         return Vec::new();
     };
@@ -5037,32 +5038,12 @@ fn split_glob_pattern(pattern: &str) -> (&str, &str) {
     }
 }
 
-/// Probe an absolute path (without or with extension) against the known set,
-/// trying bare, each TS/JS extension, and `index.*` variants.
-/// Resolve `.`/`..` components purely lexically — no filesystem access, no
-/// symlink resolution. Used as a fast pre-check against the canonical `known`
-/// set before falling back to `std::fs::canonicalize`.
-fn lexical_normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut pb = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                pb.pop();
-            }
-            other => pb.push(other.as_os_str()),
-        }
-    }
-    pb
-}
-
 /// `path` in canonical form, when comply finds a file there.
 fn found_file(path: &Path) -> Option<PathBuf> {
     if !crate::index_view::is_file(path) {
         return None;
     }
-    Some(std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path)))
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path)))
 }
 
 /// TypeScript source extensions to try when an import specifier carries a
@@ -5147,6 +5128,8 @@ fn subpath_import_target_path(dir: &Path, target: &str) -> PathBuf {
     dir.join(rel)
 }
 
+/// Probes `raw` against `known`, bare or with each extension.
+/// It also tries the `index.*` files inside it.
 fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs", "vue"];
     // Declaration-only directory entries. TypeScript resolves `import './dir'`
@@ -5193,12 +5176,12 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
     // reachable only through a symlink misses here and falls to the syscall
     // pass, preserving behavior.
     if let Some(ext) = known_ext {
-        let n = lexical_normalize(raw);
+        let n = normalize_lexical(raw);
         if known.contains(&n) {
             return Some(n);
         }
         for ts_ext in ts_counterpart_exts(ext) {
-            let n = lexical_normalize(&raw.with_extension(ts_ext));
+            let n = normalize_lexical(&raw.with_extension(ts_ext));
             if known.contains(&n) {
                 return Some(n);
             }
@@ -5208,20 +5191,20 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
             && let Some(raw_str) = raw.to_str()
         {
             for ext in EXTS {
-                let n = lexical_normalize(&PathBuf::from(format!("{raw_str}.{ext}")));
+                let n = normalize_lexical(&PathBuf::from(format!("{raw_str}.{ext}")));
                 if known.contains(&n) {
                     return Some(n);
                 }
             }
         }
         for ext in EXTS {
-            let n = lexical_normalize(&raw.with_extension(ext));
+            let n = normalize_lexical(&raw.with_extension(ext));
             if known.contains(&n) {
                 return Some(n);
             }
         }
         for ext in EXTS {
-            let n = lexical_normalize(&raw.join(format!("index.{ext}")));
+            let n = normalize_lexical(&raw.join(format!("index.{ext}")));
             if known.contains(&n) {
                 return Some(n);
             }
