@@ -475,19 +475,11 @@ fn commit_of(rev: &str) -> Result<String> {
 /// A git scope also returns what differs from its revision.
 #[must_use = "discovered files must be linted or the scan was wasted"]
 pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)> {
-    let files = match mode {
-        ScanMode::All(path) => {
-            SCAN_ROOT.get_or_init(|| scanned_dir(path));
-            return Ok((walk(path, None)?, None));
-        }
-        ScanMode::WorkingTree => git_diff_files(&[])?,
-        ScanMode::Staged => git_diff_files(&["--cached"])?,
-        // `HEAD~1 HEAD` — without the second `HEAD`, git diffs against the
-        // working tree and mixes unstaged changes into "last commit" results.
-        ScanMode::LastCommit => git_diff_files(&["HEAD~1", "HEAD"])?,
-        ScanMode::Commit(sha) => git_show_files(sha)?,
-        ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
-    };
+    if let ScanMode::All(path) = mode {
+        SCAN_ROOT.get_or_init(|| scanned_dir(path));
+        return Ok((walk(path, None)?, None));
+    }
+    let files = parse_git_output(&changed_output(mode)?)?;
     let top = git_toplevel(Path::new("."))?;
     let base = working_directory()?;
     // git lists paths from the repository root.
@@ -1646,7 +1638,7 @@ fn is_index_ignored(file: &Path, matchers: &mut FxHashMap<PathBuf, Option<Gitign
 }
 
 /// The absolute root of the repository that holds `dir`.
-fn git_toplevel(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn git_toplevel(dir: &Path) -> Result<PathBuf> {
     let mut cmd = git_command();
     cmd.arg("-C")
         .arg(dir)
@@ -1858,20 +1850,46 @@ pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The `-z` names git prints for the files `mode` changes.
+/// A path scan changes none.
+fn changed_output(mode: &ScanMode) -> Result<Vec<u8>> {
+    match mode {
+        ScanMode::All(_) => Ok(Vec::new()),
+        ScanMode::WorkingTree => git_diff_output(&[]),
+        ScanMode::Staged => git_diff_output(&["--cached"]),
+        // Without the second `HEAD`, git diffs the working tree.
+        // That would mix unstaged changes in.
+        ScanMode::LastCommit => git_diff_output(&["HEAD~1", "HEAD"]),
+        ScanMode::Commit(sha) => git_show_output(sha),
+        ScanMode::Range(from, to) => git_diff_output(&[from.as_str(), to.as_str()]),
+    }
+}
+
+/// Every file `mode` changes, from the repository root.
+/// Unlike a scan, it keeps files of no language.
+pub(crate) fn changed_names(mode: &ScanMode) -> Result<Vec<PathBuf>> {
+    let stdout = changed_output(mode)?;
+    let names = stdout
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+        .filter_map(crate::index_view::path_of);
+    Ok(names.collect())
+}
+
 /// `git diff --name-only` with the given args. Used for working-tree, staged,
 /// last-commit, and range modes.
 /// Paths come from the repository root, whatever the working directory.
-fn git_diff_files(args: &[&str]) -> Result<Vec<SourceFile>> {
+fn git_diff_output(args: &[&str]) -> Result<Vec<u8>> {
     let mut cmd = crate::index_view::git_in(Path::new("."));
     cmd.arg("diff")
         .args(args)
         .args(["-z", "--name-only", "--diff-filter=d", "--no-relative"]);
-    capture_git_output(cmd, "git diff")
+    git_stdout(cmd, "git diff")
 }
 
 /// `git show --name-only` for a single commit — handles initial and merge
 /// commits, which `git diff <sha>~1 <sha>` cannot.
-fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
+fn git_show_output(sha: &str) -> Result<Vec<u8>> {
     let mut cmd = crate::index_view::git_in(Path::new("."));
     cmd.args([
         "show",
@@ -1881,13 +1899,7 @@ fn git_show_files(sha: &str) -> Result<Vec<SourceFile>> {
         "--diff-filter=d",
     ])
     .arg(sha);
-    capture_git_output(cmd, "git show")
-}
-
-/// Spawn git, validate exit status, then classify the output paths.
-/// Centralizes the bail-on-error pattern so future git modes can't forget it.
-fn capture_git_output(cmd: Command, label: &str) -> Result<Vec<SourceFile>> {
-    parse_git_output(&git_stdout(cmd, label)?)
+    git_stdout(cmd, "git show")
 }
 
 /// The stdout of the git `cmd` named `label`.

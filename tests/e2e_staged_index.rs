@@ -57,6 +57,10 @@ const LEN_ZERO: &str =
 /// A clean crate root.
 const CLEAN_LIB: &str = "//! Fixture.\n/// One.\npub const ONE: u8 = 1;\n";
 
+/// The manifest of a one-crate workspace.
+const FIXTURE_MANIFEST: &str = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\
+                                edition = \"2021\"\n\n[workspace]\n";
+
 /// A member manifest pinning its own dependency version.
 const STRAY_MEMBER: &str = "[package]\nname = \"member\"\nversion = \"0.1.0\"\n\
                             edition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n";
@@ -576,14 +580,12 @@ fn ts_repo() -> TempDir {
 fn rust_repo() -> TempDir {
     let dir = repo();
     let root = dir.path();
-    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-                    [workspace]\n";
     let dep = "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
     commit(
         root,
         &[
             (".gitignore", "target/\n"),
-            ("Cargo.toml", manifest),
+            ("Cargo.toml", FIXTURE_MANIFEST),
             ("src/lib.rs", CLEAN_LIB),
             ("dep/Cargo.toml", dep),
             (
@@ -965,6 +967,142 @@ fn an_ordinary_profile_is_judged_and_is_policy() {
     let manifest = manifest_with(root, profile);
     stage(root, &[("Cargo.toml", &manifest), ("src/lib.rs", LEN_ZERO)]);
     gate(root).assert_refused(CONFIG_ALONE);
+}
+
+// rustc compiles a file `#[path]` or `include!` loads as Rust.
+
+/// A crate root loading code from files not named `.rs`.
+const HIDDEN_LIB: &str = "//! Fixture.\n#![deny(missing_docs)]\n/// Imp.\n\
+                          #[path = \"imp.txt\"]\npub mod imp;\ninclude!(\"gen.in\");\n";
+
+/// How a refusal spells the `#[path]` load of `HIDDEN_LIB`.
+const PATH_LOAD: &str = "src/lib.rs: #[path = \"imp.txt\"]";
+
+/// How a refusal spells its `include!` load.
+const INCLUDE_LOAD: &str = "src/lib.rs: include!(\"gen.in\")";
+
+/// The function of `LEN_ZERO`, as an included file holds it.
+const LEN_ZERO_ITEM: &str = "/// Empty.\npub fn none(v: &[u8]) -> bool {\n    v.len() == 0\n}\n";
+
+/// A crate root reading data and a template.
+const DATA_LIB: &str = "//! Fixture.\n#![deny(missing_docs)]\n/// Greeting.\n\
+                        pub const GREETING: &str = include_str!(\"data.txt\");\n/// Logo.\n\
+                        pub const LOGO: &[u8] = include_bytes!(\"blob.bin\");\n/// Page.\n\
+                        #[derive(askama::Template)]\n#[template(path = \"hello.html\")]\n\
+                        pub struct Hello;\n";
+
+/// The manifest of a stand-in for askama's derive.
+const ASKAMA_MANIFEST: &str = "[package]\nname = \"askama\"\nversion = \"0.1.0\"\n\
+                               edition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\nproc-macro = true\n";
+
+/// The stand-in derive.
+/// Like askama's, it includes the template's bytes.
+const ASKAMA_DERIVE: &str = r#"//! Stand-in for askama's derive.
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+/// Includes the template, as askama does.
+#[proc_macro_derive(Template, attributes(template))]
+pub fn template(input: TokenStream) -> TokenStream {
+    let text = input.to_string();
+    let name = text.split("path = \"").nth(1).and_then(|rest| rest.split('"').next());
+    let name = name.unwrap_or_default();
+    let dir = "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/templates/";
+    format!("const _: &[u8] = include_bytes!({dir}{name}\"));")
+        .parse()
+        .unwrap()
+}
+"#;
+
+/// A full scan in `root`, as CI runs it.
+fn sweep(root: &Path) -> Verdict {
+    let mut command = common::comply();
+    command
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target"));
+    verdict_of(&command.output().unwrap())
+}
+
+/// A committed crate loading `imp` and an included file.
+fn hidden_repo(imp: &str) -> TempDir {
+    let dir = repo();
+    commit(
+        dir.path(),
+        &[
+            (".gitignore", "target/\n"),
+            ("Cargo.toml", FIXTURE_MANIFEST),
+            ("src/lib.rs", HIDDEN_LIB),
+            ("src/imp.txt", imp),
+            ("src/gen.in", "/// Three.\npub const THREE: u8 = 3;\n"),
+        ],
+    );
+    dir
+}
+
+/// A committed crate reading data and an askama template.
+fn data_repo() -> TempDir {
+    let dir = repo();
+    let manifest = format!(
+        "{FIXTURE_MANIFEST}\n[workspace.lints.rust]\nmissing_docs = \"deny\"\n\n\
+         [profile.release]\nlto = \"fat\"\ncodegen-units = 1\n\n\
+         [dependencies]\naskama = {{ path = \"vendor/askama\" }}\n"
+    );
+    commit(
+        dir.path(),
+        &[
+            (".gitignore", "target/\n"),
+            ("Cargo.toml", &manifest),
+            ("vendor/askama/Cargo.toml", ASKAMA_MANIFEST),
+            ("vendor/askama/lib.rs", ASKAMA_DERIVE),
+            ("src/lib.rs", DATA_LIB),
+            ("src/data.txt", "one\n"),
+            ("src/blob.bin", "1"),
+            ("templates/hello.html", "<p>1</p>\n"),
+        ],
+    );
+    dir
+}
+
+// comply judges Rust by name.
+// So a commit touching such a load is refused.
+#[test]
+fn a_commit_loading_code_from_a_file_not_named_rs_is_refused() {
+    let lib = format!("{HIDDEN_LIB}/// Four.\npub const FOUR: u8 = 4;\n");
+    for (rel, text, load) in [
+        ("src/imp.txt", LEN_ZERO, PATH_LOAD),
+        ("src/gen.in", LEN_ZERO_ITEM, INCLUDE_LOAD),
+        ("src/lib.rs", lib.as_str(), PATH_LOAD),
+    ] {
+        let dir = hidden_repo("/// Two.\npub const TWO: u8 = 2;\n");
+        stage(dir.path(), &[(rel, text)]);
+        gate(dir.path()).assert_refused(load);
+    }
+}
+
+// A full scan refuses them too.
+#[test]
+fn a_full_scan_refuses_code_loaded_from_a_file_not_named_rs() {
+    let dir = hidden_repo(LEN_ZERO);
+    let verdict = sweep(dir.path());
+    verdict.assert_refused(PATH_LOAD);
+    verdict.assert_refused(INCLUDE_LOAD);
+}
+
+// Data and templates a crate reads are no code.
+#[test]
+fn data_and_templates_a_crate_reads_pass_both_runs() {
+    let dir = data_repo();
+    let root = dir.path();
+    stage(
+        root,
+        &[
+            ("src/data.txt", "two\n"),
+            ("src/blob.bin", "2"),
+            ("templates/hello.html", "<p>2</p>\n"),
+        ],
+    );
+    gate(root).assert_passes();
+    sweep(root).assert_clear();
 }
 
 // git hides how the disk differs.

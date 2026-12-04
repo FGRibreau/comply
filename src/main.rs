@@ -30,6 +30,7 @@ mod files;
 mod fix;
 mod frameworks;
 mod function_duplicate_detection;
+mod hidden_rust;
 mod icu;
 mod ignore_comments;
 mod index_view;
@@ -767,6 +768,7 @@ fn lint_with_rules(
 ) -> Result<bool> {
     let mode = cli::ScanMode::All(path);
     let (discovered, divergence) = files::discover(&mode)?;
+    hidden_rust::refuse(&mode, &discovered)?;
     if discovered.is_empty() {
         if should_emit_json {
             println!("[]");
@@ -839,6 +841,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     }
     let t_discovery = Instant::now();
     let (discovered, divergence) = files::discover(&mode)?;
+    hidden_rust::refuse(&mode, &discovered)?;
     timings.discovery = t_discovery.elapsed();
     let changed = cli
         .diff_only
