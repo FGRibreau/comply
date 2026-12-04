@@ -142,19 +142,24 @@ impl ChangedLines {
     }
 
     /// Base lines of lines `first` to `last` of `path`.
-    /// The base lines a hunk among them replaced count too.
+    /// Kept lines give theirs; a hunk pairs no line.
+    /// Lines all changed give the lines their hunks replaced.
     #[must_use]
     pub fn base_lines(&self, path: &Path, first: usize, last: usize) -> BTreeSet<usize> {
         let hunks = self.hunks_of(path);
         let added = self.added.get(path);
-        let kept = (first..=last)
+        let kept: BTreeSet<usize> = (first..=last)
             .filter(|line| added.is_none_or(|lines| !lines.contains(line)))
-            .map(|line| base_line(hunks, line));
-        let replaced = hunks
+            .map(|line| base_line(hunks, line))
+            .collect();
+        if !kept.is_empty() {
+            return kept;
+        }
+        hunks
             .iter()
             .filter(|sides| sides.meets(first, last))
-            .flat_map(|sides| sides.old_lines());
-        kept.chain(replaced).collect()
+            .flat_map(|sides| sides.old_lines())
+            .collect()
     }
 
     /// The hunks of `path`, in order.
@@ -822,7 +827,7 @@ pub fn take_measured(diagnostics: &mut Vec<Diagnostic>) -> Vec<Diagnostic> {
 
 /// The `measured` findings the change makes.
 /// A file finding stays when the file grew.
-/// A touched block stays when it outgrew its base.
+/// A touched block stays when its linked blocks outgrew theirs.
 pub fn judge_measured(
     mode: &ScanMode,
     top: &Path,
@@ -850,18 +855,17 @@ pub fn judge_measured(
         let before = base
             .remove(&path)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        let blocks = before
-            .as_deref()
-            .map_or_else(Vec::new, |text| base_blocks(&file, text, &rules, config));
         let now = crate::index_view::read_to_string(&file).ok();
-        sides.insert(
-            path,
-            Measured {
-                now,
-                before,
-                blocks,
-            },
-        );
+        let blocks_of = |text: Option<&str>| {
+            text.map_or_else(Vec::new, |text| over_budget(&file, text, &rules, config))
+        };
+        let measured = Measured {
+            now_blocks: blocks_of(now.as_deref()),
+            before_blocks: blocks_of(before.as_deref()),
+            now,
+            before,
+        };
+        sides.insert(path, measured);
     }
     Ok(measured
         .into_iter()
@@ -878,12 +882,14 @@ struct Measured {
     now: Option<String>,
     /// The base text; `None` when the base lacks the file.
     before: Option<String>,
+    /// Over-budget blocks of the judged text.
+    now_blocks: Vec<Block>,
     /// Over-budget blocks of the base.
-    blocks: Vec<BaseBlock>,
+    before_blocks: Vec<Block>,
 }
 
-/// A base block over budget.
-struct BaseBlock {
+/// A block over budget.
+struct Block {
     /// Its first line.
     first: usize,
     /// Its last line.
@@ -907,21 +913,71 @@ impl Measured {
         if !changed.touches_lines(path, first, last) {
             return false;
         }
-        let old = changed.base_lines(path, first, last);
-        let paired = self
-            .blocks
+        let start = self
+            .now_blocks
             .iter()
-            .filter(|block| old.range(block.first..=block.last).next().is_some())
-            .map(|block| block.words)
-            .max();
-        let words = crate::rules::comment_max_block_words::words_in(&diag.message);
-        match (paired, words) {
-            (Some(Some(before)), Some(words)) => words > before,
-            // A block new to the budget stays.
-            // So does an unread count.
+            .position(|block| block.first == first);
+        start.is_none_or(|start| self.outgrows(path, start, changed))
+    }
+
+    /// Whether the blocks linked to new block `start` outgrew theirs.
+    /// A block new to the budget links none. It grows.
+    fn outgrows(&self, path: &Path, start: usize, changed: &ChangedLines) -> bool {
+        let links: Vec<BTreeSet<usize>> = self
+            .now_blocks
+            .iter()
+            .map(|block| {
+                let old = changed.base_lines(path, block.first, block.last);
+                let before = self.before_blocks.iter().enumerate();
+                before
+                    .filter(|(_, base)| old.range(base.first..=base.last).next().is_some())
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .collect();
+        let (news, bases) = linked_blocks(&links, start);
+        let now = words_of(&self.now_blocks, &news);
+        match (now, words_of(&self.before_blocks, &bases)) {
+            (Some(now), Some(before)) => now > before,
+            // An unread count keeps the finding.
             _ => true,
         }
     }
+}
+
+/// The new and base blocks linked to new block `start`.
+/// `links` holds the base blocks each new block pairs.
+fn linked_blocks(links: &[BTreeSet<usize>], start: usize) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let bases_of = |news: &BTreeSet<usize>| -> BTreeSet<usize> {
+        let linked = news.iter().filter_map(|&index| links.get(index));
+        linked.flatten().copied().collect()
+    };
+    let mut news = BTreeSet::from([start]);
+    // Each round adds a block, so `links.len()` rounds end it.
+    for _ in 0..links.len() {
+        let bases = bases_of(&news);
+        let reached: BTreeSet<usize> = links
+            .iter()
+            .enumerate()
+            .filter(|(index, linked)| news.contains(index) || !linked.is_disjoint(&bases))
+            .map(|(index, _)| index)
+            .collect();
+        if reached.len() == news.len() {
+            break;
+        }
+        news = reached;
+    }
+    let bases = bases_of(&news);
+    (news, bases)
+}
+
+/// The summed words of blocks `picked`.
+/// `None` when one is unread.
+fn words_of(blocks: &[Block], picked: &BTreeSet<usize>) -> Option<usize> {
+    picked.iter().try_fold(0_usize, |sum, &index| {
+        let words = blocks.get(index)?.words?;
+        Some(sum.saturating_add(words))
+    })
 }
 
 /// The first and last lines of block finding `diag`.
@@ -936,14 +992,14 @@ fn block_lines(diag: &Diagnostic, text: &str) -> (usize, usize) {
     (diag.line, diag.line.saturating_add(breaks))
 }
 
-/// The over-budget blocks of `text`, the base of `file`.
-/// Only the block `rules` run.
-fn base_blocks(
+/// The over-budget blocks of `text`, a side of `file`.
+/// Only the block `rules` run, without suppressions.
+fn over_budget(
     file: &Path,
     text: &str,
     rules: &[crate::rules::RuleDef],
     config: &crate::config::Config,
-) -> Vec<BaseBlock> {
+) -> Vec<Block> {
     let Some(language) = Language::from_path(file) else {
         return Vec::new();
     };
@@ -962,7 +1018,7 @@ fn base_blocks(
         .map(|diag| {
             let (first, last) = block_lines(diag, text);
             let words = crate::rules::comment_max_block_words::words_in(&diag.message);
-            BaseBlock { first, last, words }
+            Block { first, last, words }
         })
         .collect()
 }
@@ -1545,6 +1601,8 @@ diff --git a/x.rs b/x.rs
         assert_eq!(base(3, 4), [2, 3]);
         // A replaced line gives the base line it replaced.
         assert_eq!(base(5, 5), [4]);
+        // Beside kept lines, a hunk pairs none of its lines.
+        assert_eq!(base(4, 6), [3, 5]);
         // An added line alone has no base.
         assert!(base(2, 2).is_empty());
     }

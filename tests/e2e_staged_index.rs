@@ -2192,6 +2192,9 @@ fn a_renamed_json_service_account_is_missed_by_its_pod() {
     gate(dir.path()).assert_finding("k8s-non-existent-service-account");
 }
 
+/// The code line after a block.
+const KEPT_CODE: &str = "export const kept = 1;\n";
+
 /// A module: `line_count` comment lines of seven words, then code.
 /// Each names its number; a diff places it.
 fn ts_block(line_count: usize) -> String {
@@ -2203,7 +2206,7 @@ fn ts_block(line_count: usize) -> String {
         .take(line_count)
         .map(|number| format!("// {number} block keeps saying more words here\n"))
         .collect();
-    text.push_str("export const kept = 1;\n");
+    text.push_str(KEPT_CODE);
     text
 }
 
@@ -2224,7 +2227,7 @@ const SIZE_RULE: &str = "file-size-limit";
 
 /// A module of `count` lines, all alike.
 fn kept_lines(count: usize) -> String {
-    "export const kept = 1;\n".repeat(count)
+    KEPT_CODE.repeat(count)
 }
 
 // A block grows below its first line.
@@ -2259,6 +2262,47 @@ fn a_block_that_keeps_its_size_or_shrinks_passes() {
 fn a_change_beside_a_long_block_passes() {
     let before = ts_block(5);
     let verdict = staged_change("b.ts", &before, &before.replace("kept = 1", "kept = 2"));
+    assert!(!verdict.out.contains(BLOCK_RULE), "{}", verdict.out);
+}
+
+/// Block A of `a_lines` lines, `between`, then twelve-line block B.
+/// `b_first` opens B; code ends the module.
+fn two_blocks(a_lines: usize, between: &str, b_first: &str) -> String {
+    let mut text = ts_block(a_lines).replace(KEPT_CODE, "");
+    text.push_str(between);
+    text.push_str(b_first);
+    for _ in 1..12 {
+        text.push_str("// b block keeps saying other words here\n");
+    }
+    text.push_str("export const other = 2;\n");
+    text
+}
+
+/// The first line of block B, as committed.
+const B_FIRST: &str = "// b block keeps saying first words here\n";
+
+// A grows while one hunk also meets a larger B.
+#[test]
+fn a_block_grown_beside_a_larger_one_is_refused() {
+    let before = two_blocks(5, KEPT_CODE, B_FIRST);
+    let new_first = "// b block keeps saying new words here\n";
+    let after = two_blocks(8, "export const kept = 2;\n", new_first);
+    let verdict = staged_change("b.ts", &before, &after);
+    verdict.assert_finding(BLOCK_RULE);
+    let blocks: Vec<&str> = verdict
+        .out
+        .lines()
+        .filter(|line| line.contains(BLOCK_RULE))
+        .map(|line| line.split(": error").next().unwrap_or(line))
+        .collect();
+    assert_eq!(blocks, ["b.ts:1:1"], "{}", verdict.out);
+}
+
+// Two blocks merge and keep their words.
+#[test]
+fn two_blocks_merged_whole_pass() {
+    let before = two_blocks(5, KEPT_CODE, B_FIRST);
+    let verdict = staged_change("b.ts", &before, &two_blocks(5, "", B_FIRST));
     assert!(!verdict.out.contains(BLOCK_RULE), "{}", verdict.out);
 }
 
