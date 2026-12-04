@@ -987,3 +987,38 @@ fn mocks_above_the_root_are_flagged_in_every_path_form() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A `globalSetup` that climbs above the root names another file.
+/// The local router file keeps its `setup` export reported.
+#[test]
+fn a_global_setup_above_the_root_names_another_file() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"fx","private":true,"dependencies":{"react":"^18.0.0"},"devDependencies":{"vitest":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("vitest.config.ts"),
+        "export default { test: { globalSetup: '../../app/global-setup.tsx' } };\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::write(
+        root.join("app/global-setup.tsx"),
+        "import React from 'react';\n\
+         export default function Page() { return <div />; }\n\
+         export function setup() {}\n",
+    )
+    .unwrap();
+    let absolute = root.to_str().unwrap().to_owned();
+    let mut wrong = Vec::new();
+    for arg in [".", "app", absolute.as_str()] {
+        let found = findings_by_name(&root, "react-refresh-only-export-components", arg);
+        if found != [("global-setup.tsx".to_string(), 3)] {
+            wrong.push(format!("{arg}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

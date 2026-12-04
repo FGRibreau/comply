@@ -3086,6 +3086,61 @@ mod aux_path_tests {
         }
     }
 
+    /// Directories `a` and `b` in `dir`, `depth` levels down.
+    fn grow_tree(dir: &Path, depth: usize) {
+        let Some(below) = depth.checked_sub(1) else {
+            return;
+        };
+        for name in ["a", "b"] {
+            let child = dir.join(name);
+            std::fs::create_dir(&child).unwrap();
+            grow_tree(&child, below);
+        }
+    }
+
+    /// Each path of four segments or fewer.
+    /// A segment is `a`, `b`, `.` or `..`.
+    fn short_paths() -> Vec<PathBuf> {
+        let mut layer = vec![PathBuf::new()];
+        let mut all = layer.clone();
+        for _ in 0..4 {
+            layer = layer
+                .iter()
+                .flat_map(|path| ["a", "b", ".", ".."].map(|segment| path.join(segment)))
+                .collect();
+            all.extend(layer.iter().cloned());
+        }
+        all
+    }
+
+    /// The lexical form reaches the directory the filesystem reaches.
+    /// Checked absolute, relative and above `/`, over every short path.
+    #[test]
+    fn normalize_lexical_agrees_with_the_filesystem() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        grow_tree(&top, 8);
+        let base = top.join("a/b/a/b");
+        let above_root = Path::new("/..").join(base.strip_prefix("/").unwrap());
+        for path in short_paths() {
+            let reached = std::fs::canonicalize(base.join(&path)).unwrap();
+            assert_eq!(normalize_lexical(&base.join(&path)), reached, "{path:?}");
+            assert_eq!(
+                normalize_lexical(&above_root.join(&path)),
+                reached,
+                "{path:?}"
+            );
+            let relative = normalize_lexical(&path);
+            let rejoined = std::fs::canonicalize(base.join(&relative)).unwrap();
+            assert_eq!(rejoined, reached, "{path:?} gave {relative:?}");
+            let mut rest = relative
+                .components()
+                .skip_while(|c| *c == std::path::Component::ParentDir);
+            let normal = |c: std::path::Component<'_>| matches!(c, std::path::Component::Normal(_));
+            assert!(rest.all(normal), "{path:?} gave {relative:?}");
+        }
+    }
+
     /// An empty relative root holds every path without a leading `..`.
     #[test]
     fn is_lexically_within_reads_an_empty_relative_root() {
