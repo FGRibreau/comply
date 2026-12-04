@@ -34,6 +34,8 @@ pub struct ChangedLines {
     added: FxHashMap<PathBuf, BTreeSet<usize>>,
     /// Lines right before a removal; 0 is the top.
     removed: FxHashMap<PathBuf, BTreeSet<usize>>,
+    /// Both sides of each hunk, in order.
+    hunks: FxHashMap<PathBuf, Vec<Sides>>,
     /// Lines opening a YAML document.
     markers: FxHashMap<PathBuf, BTreeSet<usize>>,
     /// Kinds of the documents the change touches.
@@ -128,6 +130,36 @@ impl ChangedLines {
     #[must_use]
     pub fn deleted(&self) -> &[PathBuf] {
         &self.deleted
+    }
+
+    /// Whether the change touches lines `first` to `last` of `path`.
+    /// A removal between two of them touches them.
+    #[must_use]
+    pub fn touches_lines(&self, path: &Path, first: usize, last: usize) -> bool {
+        self.hunks_of(path)
+            .iter()
+            .any(|sides| sides.meets(first, last))
+    }
+
+    /// Base lines of lines `first` to `last` of `path`.
+    /// The base lines a hunk among them replaced count too.
+    #[must_use]
+    pub fn base_lines(&self, path: &Path, first: usize, last: usize) -> BTreeSet<usize> {
+        let hunks = self.hunks_of(path);
+        let added = self.added.get(path);
+        let kept = (first..=last)
+            .filter(|line| added.is_none_or(|lines| !lines.contains(line)))
+            .map(|line| base_line(hunks, line));
+        let replaced = hunks
+            .iter()
+            .filter(|sides| sides.meets(first, last))
+            .flat_map(|sides| sides.old_lines());
+        kept.chain(replaced).collect()
+    }
+
+    /// The hunks of `path`, in order.
+    fn hunks_of(&self, path: &Path) -> &[Sides] {
+        self.hunks.get(path).map_or(&[], Vec::as_slice)
     }
 
     /// Linked rules whose kinds the change may touch.
@@ -455,14 +487,19 @@ fn read_header(line: &[u8], current: &mut Option<PathBuf>, out: &mut ChangedLine
     let Some(header) = line.strip_prefix(b"@@ ") else {
         return Hunk::default();
     };
-    parse_hunk_header(header).unwrap_or_else(|| {
+    let Some(hunk) = parse_hunk_header(header) else {
         // A hunk comply cannot read leaves its file unread.
         if let Some(path) = current.take() {
             out.added.remove(&path);
             out.removed.remove(&path);
+            out.hunks.remove(&path);
         }
-        Hunk::default()
-    })
+        return Hunk::default();
+    };
+    if let Some(path) = current.as_ref() {
+        out.hunks.entry(path.clone()).or_default().push(hunk.sides);
+    }
+    hunk
 }
 
 /// What is left to read of a hunk.
@@ -474,6 +511,55 @@ struct Hunk {
     new: usize,
     /// Number of the next new-side line.
     next: usize,
+    /// The ranges its header names.
+    sides: Sides,
+}
+
+/// Both sides of a hunk, each as `(start, count)`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Sides {
+    /// The base side.
+    old: (usize, usize),
+    /// The new side.
+    new: (usize, usize),
+}
+
+impl Sides {
+    /// Whether the hunk changes new lines `first` to `last`.
+    /// A removal counts when a line of them follows it.
+    fn meets(self, first: usize, last: usize) -> bool {
+        let (start, count) = self.new;
+        if count == 0 {
+            return (first..last).contains(&start);
+        }
+        start <= last && first <= side_end(self.new)
+    }
+
+    /// The base lines the hunk replaces.
+    fn old_lines(self) -> std::ops::Range<usize> {
+        let (start, count) = self.old;
+        start..start.saturating_add(count)
+    }
+}
+
+/// The last line of side `(start, count)`.
+/// An empty side gives the line before its gap.
+fn side_end((start, count): (usize, usize)) -> usize {
+    match count {
+        0 => start,
+        _ => start.saturating_add(count).saturating_sub(1),
+    }
+}
+
+/// The base line of new `line`, which no hunk changed.
+/// The last hunk before it gives the shift.
+fn base_line(hunks: &[Sides], line: usize) -> usize {
+    match hunks.iter().rfind(|sides| side_end(sides.new) < line) {
+        Some(sides) => line
+            .saturating_sub(side_end(sides.new))
+            .saturating_add(side_end(sides.old)),
+        None => line,
+    }
 }
 
 /// What one hunk line was.
@@ -592,16 +678,23 @@ fn unquote(quoted: &[u8]) -> Option<Vec<u8>> {
 fn parse_hunk_header(body: &[u8]) -> Option<Hunk> {
     let close = body.windows(3).position(|window| window == b" @@")?;
     let ranges = std::str::from_utf8(body.get(..close)?).ok()?;
-    let mut sides = ranges.split_whitespace();
-    let (_, old) = hunk_range(sides.next()?.strip_prefix('-')?)?;
-    let (start, new) = hunk_range(sides.next()?.strip_prefix('+')?)?;
+    let mut ranges = ranges.split_whitespace();
+    let old = hunk_range(ranges.next()?.strip_prefix('-')?)?;
+    let new = hunk_range(ranges.next()?.strip_prefix('+')?)?;
+    let (start, count) = new;
     // An empty side names the line before its gap.
-    let next = if new == 0 {
+    let next = if count == 0 {
         start.saturating_add(1)
     } else {
         start
     };
-    sides.next().is_none().then_some(Hunk { old, new, next })
+    let hunk = Hunk {
+        old: old.1,
+        new: count,
+        next,
+        sides: Sides { old, new },
+    };
+    ranges.next().is_none().then_some(hunk)
 }
 
 /// `(start, count)` of one side of a hunk, such as `14,2`.
@@ -710,6 +803,168 @@ fn parse_markers(listing: &[u8], prefix: &str) -> FxHashMap<PathBuf, BTreeSet<us
 /// An empty change keeps none.
 pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines) {
     diagnostics.retain(|d| diag_in_diff(d, changed));
+}
+
+/// Rule whose findings measure a comment block.
+const BLOCK_RULE: &str = crate::rules::comment_max_block_words::META.id;
+/// Rule whose findings measure a whole file.
+const FILE_RULE: &str = crate::rules::file_size_limit::META.id;
+
+/// Takes out the findings [`judge_measured`] decides.
+pub fn take_measured(diagnostics: &mut Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let is_measured = |diag: &Diagnostic| [BLOCK_RULE, FILE_RULE].contains(&diag.rule_id.as_ref());
+    let (measured, kept) = std::mem::take(diagnostics)
+        .into_iter()
+        .partition(is_measured);
+    *diagnostics = kept;
+    measured
+}
+
+/// The `measured` findings the change makes.
+/// A file finding stays when the file grew.
+/// A touched block stays when it outgrew its base.
+pub fn judge_measured(
+    mode: &ScanMode,
+    top: &Path,
+    changed: &ChangedLines,
+    measured: Vec<Diagnostic>,
+    config: &crate::config::Config,
+) -> Result<Vec<Diagnostic>> {
+    if measured.is_empty() {
+        return Ok(measured);
+    }
+    let paths: BTreeSet<PathBuf> = measured
+        .iter()
+        .map(|diag| diag.path.to_path_buf())
+        .collect();
+    let mut base: FxHashMap<PathBuf, Vec<u8>> = base_files(mode, top, |path| paths.contains(path))?
+        .into_iter()
+        .collect();
+    let rules: Vec<crate::rules::RuleDef> = crate::rules::all_rule_defs()
+        .into_iter()
+        .filter(|rule| rule.meta.id == BLOCK_RULE)
+        .collect();
+    let mut sides: FxHashMap<PathBuf, Measured> = FxHashMap::default();
+    for path in paths {
+        let file = top.join(&path);
+        let before = base
+            .remove(&path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let blocks = before
+            .as_deref()
+            .map_or_else(Vec::new, |text| base_blocks(&file, text, &rules, config));
+        let now = crate::index_view::read_to_string(&file).ok();
+        sides.insert(
+            path,
+            Measured {
+                now,
+                before,
+                blocks,
+            },
+        );
+    }
+    Ok(measured
+        .into_iter()
+        .filter(|diag| {
+            let side = sides.get(diag.path.as_ref() as &Path);
+            side.is_none_or(|side| side.makes(diag, changed))
+        })
+        .collect())
+}
+
+/// One file as [`judge_measured`] reads it.
+struct Measured {
+    /// The judged text; `None` when unread.
+    now: Option<String>,
+    /// The base text; `None` when the base lacks the file.
+    before: Option<String>,
+    /// Over-budget blocks of the base.
+    blocks: Vec<BaseBlock>,
+}
+
+/// A base block over budget.
+struct BaseBlock {
+    /// Its first line.
+    first: usize,
+    /// Its last line.
+    last: usize,
+    /// Its word count; `None` when unread.
+    words: Option<usize>,
+}
+
+impl Measured {
+    /// Whether the change makes `diag`.
+    fn makes(&self, diag: &Diagnostic, changed: &ChangedLines) -> bool {
+        let (Some(now), Some(before)) = (&self.now, &self.before) else {
+            // A new or unread file keeps its findings.
+            return true;
+        };
+        if diag.rule_id == FILE_RULE {
+            return now.lines().count() > before.lines().count();
+        }
+        let path = diag.path.as_ref() as &Path;
+        let (first, last) = block_lines(diag, now);
+        if !changed.touches_lines(path, first, last) {
+            return false;
+        }
+        let old = changed.base_lines(path, first, last);
+        let paired = self
+            .blocks
+            .iter()
+            .filter(|block| old.range(block.first..=block.last).next().is_some())
+            .map(|block| block.words)
+            .max();
+        let words = crate::rules::comment_max_block_words::words_in(&diag.message);
+        match (paired, words) {
+            (Some(Some(before)), Some(words)) => words > before,
+            // A block new to the budget stays.
+            // So does an unread count.
+            _ => true,
+        }
+    }
+}
+
+/// The first and last lines of block finding `diag`.
+/// Its span covers the block's lines in `text`.
+fn block_lines(diag: &Diagnostic, text: &str) -> (usize, usize) {
+    let block = diag
+        .span
+        .and_then(|(start, len)| text.get(start..start.saturating_add(len)));
+    let breaks = block.map_or(0, |lines| {
+        lines.trim_end_matches('\n').matches('\n').count()
+    });
+    (diag.line, diag.line.saturating_add(breaks))
+}
+
+/// The over-budget blocks of `text`, the base of `file`.
+/// Only the block `rules` run.
+fn base_blocks(
+    file: &Path,
+    text: &str,
+    rules: &[crate::rules::RuleDef],
+    config: &crate::config::Config,
+) -> Vec<BaseBlock> {
+    let Some(language) = Language::from_path(file) else {
+        return Vec::new();
+    };
+    let project = crate::project::ProjectCtx::empty();
+    let dispatch = crate::engine::LangDispatch::build(rules, language, &project, config);
+    let found = crate::engine::lint_in_memory_with_dispatch(
+        file,
+        language,
+        text,
+        config,
+        &dispatch,
+        Some(&project),
+    );
+    found
+        .iter()
+        .map(|diag| {
+            let (first, last) = block_lines(diag, text);
+            let words = crate::rules::comment_max_block_words::words_in(&diag.message);
+            BaseBlock { first, last, words }
+        })
+        .collect()
 }
 
 /// The repo-relative form of a diagnostic's path.
@@ -1271,5 +1526,39 @@ diff --git a/x.rs b/x.rs
             Path::new("/repo/src"),
         );
         assert_eq!(got, PathBuf::from("src/f.rs"));
+    }
+
+    // Six base lines. A line is added, one replaced, one removed.
+    const MOVES: &str = "+++ b/a.ts\n@@ -1,0 +2 @@\n+n\n@@ -4 +5 @@\n-o\n+n\n@@ -6 +6,0 @@\n-o\n";
+
+    #[test]
+    fn a_kept_line_maps_to_its_base_line() {
+        let changed = parse_unified_diff(MOVES.as_bytes());
+        let path = Path::new("a.ts");
+        let base = |first, last| {
+            changed
+                .base_lines(path, first, last)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(base(1, 1), [1]);
+        assert_eq!(base(3, 4), [2, 3]);
+        // A replaced line gives the base line it replaced.
+        assert_eq!(base(5, 5), [4]);
+        // An added line alone has no base.
+        assert!(base(2, 2).is_empty());
+    }
+
+    #[test]
+    fn a_hunk_touches_the_lines_it_changes_or_splits() {
+        let changed = parse_unified_diff(MOVES.as_bytes());
+        let touches = |first, last| changed.touches_lines(Path::new("a.ts"), first, last);
+        assert!(touches(2, 2));
+        assert!(touches(4, 5));
+        assert!(!touches(3, 4));
+        // The removal after line 6 sits inside lines 6-7.
+        assert!(touches(6, 7));
+        assert!(!touches(6, 6));
+        assert!(!touches(1, 1));
     }
 }

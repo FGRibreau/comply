@@ -2175,3 +2175,107 @@ fn a_renamed_json_service_account_is_missed_by_its_pod() {
     stage(dir.path(), &[("k8s/sa.json", &json_account("web"))]);
     gate(dir.path()).assert_finding("k8s-non-existent-service-account");
 }
+
+/// A module: `line_count` comment lines of seven words, then code.
+/// Each names its number; a diff places it.
+fn ts_block(line_count: usize) -> String {
+    let numbers = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ];
+    let mut text: String = numbers
+        .iter()
+        .take(line_count)
+        .map(|number| format!("// {number} block keeps saying more words here\n"))
+        .collect();
+    text.push_str("export const kept = 1;\n");
+    text
+}
+
+/// The gate once `after` replaces the committed `before` at `rel`.
+fn staged_change(rel: &str, before: &str, after: &str) -> Verdict {
+    let dir = ts_repo();
+    let root = dir.path();
+    commit(root, &[(rel, before)]);
+    stage(root, &[(rel, after)]);
+    gate(root)
+}
+
+/// The rule measuring comment blocks.
+const BLOCK_RULE: &str = "comment-max-block-words";
+
+/// The rule measuring whole files.
+const SIZE_RULE: &str = "file-size-limit";
+
+/// A module of `count` lines, all alike.
+fn kept_lines(count: usize) -> String {
+    "export const kept = 1;\n".repeat(count)
+}
+
+// A block grows below its first line.
+// Or it becomes too long.
+#[test]
+fn a_block_that_grows_or_becomes_too_long_is_refused() {
+    for (before, after) in [(5, 6), (4, 5)] {
+        staged_change("b.ts", &ts_block(before), &ts_block(after)).assert_finding(BLOCK_RULE);
+    }
+}
+
+// The first line changes; the block keeps or cuts words.
+#[test]
+fn a_block_that_keeps_its_size_or_shrinks_passes() {
+    let before = ts_block(6);
+    for first in [
+        "// one block keeps saying other words here",
+        "// one block keeps",
+    ] {
+        let after = before.replacen("// one block keeps saying more words here", first, 1);
+        let verdict = staged_change("b.ts", &before, &after);
+        assert!(
+            !verdict.out.contains(BLOCK_RULE),
+            "{first}: {}",
+            verdict.out
+        );
+    }
+}
+
+// The code beside an old long block changes.
+#[test]
+fn a_change_beside_a_long_block_passes() {
+    let before = ts_block(5);
+    let verdict = staged_change("b.ts", &before, &before.replace("kept = 1", "kept = 2"));
+    assert!(!verdict.out.contains(BLOCK_RULE), "{}", verdict.out);
+}
+
+// The disk holds another block than the index.
+// The gate judges neither and names the file.
+#[test]
+fn a_block_is_never_judged_from_the_disk() {
+    for disk in [ts_block(4), ts_block(8)] {
+        let dir = ts_repo();
+        let root = dir.path();
+        commit(root, &[("b.ts", &ts_block(4))]);
+        stage(root, &[("b.ts", &ts_block(5))]);
+        write(root, "b.ts", &disk);
+        gate(root).assert_refused_naming("copy differs from the index", "b.ts");
+    }
+}
+
+// A file over its limit grows.
+// Or a file crosses its limit.
+#[test]
+fn a_file_that_grows_over_its_limit_or_crosses_it_is_refused() {
+    for (before, after) in [(600, 601), (499, 501)] {
+        staged_change("utils.ts", &kept_lines(before), &kept_lines(after))
+            .assert_finding(SIZE_RULE);
+    }
+}
+
+// The first line changes; the file keeps or loses lines.
+#[test]
+fn a_file_over_its_limit_that_keeps_its_size_or_shrinks_passes() {
+    for after in [600, 599] {
+        let changed = kept_lines(after).replacen("kept = 1", "kept = 0", 1);
+        let verdict = staged_change("utils.ts", &kept_lines(600), &changed);
+        assert!(!verdict.out.contains(SIZE_RULE), "{after}: {}", verdict.out);
+    }
+}

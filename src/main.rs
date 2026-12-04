@@ -928,9 +928,13 @@ fn lint_project(cli: &Cli) -> Result<bool> {
             let normalised = changed_lines::normalise_path(diag.path.as_ref(), &paths_root, &base);
             diag.path = std::sync::Arc::from(normalised);
         }
+        let measured = changed_lines::take_measured(&mut after_suppressions);
         changed_lines::retain_in_diff(&mut after_suppressions, changed);
         // A diff mode judges every file with one config.
         if let Some((config, _)) = groups.first() {
+            let made =
+                changed_lines::judge_measured(&mode, &paths_root, changed, measured, config)?;
+            after_suppressions.extend(made);
             let diff = Diff {
                 mode: &mode,
                 changed,
