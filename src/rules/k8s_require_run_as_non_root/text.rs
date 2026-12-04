@@ -1,11 +1,16 @@
-//! k8s-require-run-as-non-root tree-sitter backend (YAML AST).
+//! k8s-require-run-as-non-root backend (YAML AST).
 //!
-//! Each container, init containers included, must run as non-root.
-//! A container's own `runAsNonRoot` wins over the pod's.
-//! The pod's value applies to silent containers.
+//! Each container, init ones included, must run as non-root.
+//! Its own `runAsNonRoot` wins over the pod's.
+//! A silent or null one takes the pod's.
+
+use tree_sitter::Node;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers::{self as y, FieldValue};
+
+/// The field this rule reads.
+const RUN_AS_NON_ROOT: &str = "runAsNonRoot";
 
 crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
@@ -13,7 +18,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
-    let path = ["securityContext", "runAsNonRoot"];
+    let path = ["securityContext", RUN_AS_NON_ROOT];
     let is_pod_safe = run_as_non_root(pod_spec, source).is_some_and(is_non_root);
     let is_pod_omitted = y::is_omitted_by_patch(node, pod_spec, &path, ctx);
     let is_omitted = |container| is_pod_omitted && y::is_omitted_by_patch(node, container, &path, ctx);
@@ -36,10 +41,35 @@ crate::ast_check! { |node, source, ctx, diagnostics|
 
 /// The `runAsNonRoot` the `securityContext` of `holder` sets.
 /// The holder is a pod spec or a container.
-fn run_as_non_root(holder: tree_sitter::Node, source: &[u8]) -> Option<FieldValue<bool>> {
+/// A quoted value is a string, which this boolean refuses.
+fn run_as_non_root(holder: Node, source: &[u8]) -> Option<FieldValue<bool>> {
     let sec = y::descend_mapping(holder, source, &["securityContext"])?;
-    let pair = y::find_pair(sec, source, "runAsNonRoot")?;
-    Some(y::pair_bool_value(pair, source))
+    let pair = y::find_pair(sec, source, RUN_AS_NON_ROOT)?;
+    match y::pair_bool_value(pair, source) {
+        FieldValue::Read(_) if is_quoted(pair) => Some(FieldValue::Unreadable),
+        FieldValue::Unreadable if is_null(sec, pair, source) => None,
+        value @ (FieldValue::Read(_) | FieldValue::Templated | FieldValue::Unreadable) => {
+            Some(value)
+        }
+    }
+}
+
+/// Whether `pair` holds `~`, `null` or nothing at all.
+/// `sec` is the mapping holding `pair`.
+fn is_null(sec: Node, pair: Node, source: &[u8]) -> bool {
+    let is_empty = |(key, text): &(String, String)| key == RUN_AS_NON_ROOT && text.is_empty();
+    let is_text = y::pair_scalar_value(pair, source).is_some();
+    !is_text && y::scalar_pairs(sec, source).iter().any(is_empty)
+}
+
+/// Whether the value of `pair` is written in quotes.
+fn is_quoted(pair: Node) -> bool {
+    let Some(value) = y::pair_value_node(pair) else {
+        return false;
+    };
+    let mut cursor = value.walk();
+    let mut parts = value.named_children(&mut cursor);
+    parts.any(|part| matches!(part.kind(), "double_quote_scalar" | "single_quote_scalar"))
 }
 
 /// Whether `value` keeps the process off root.

@@ -370,24 +370,59 @@ fn assert_judged_whole_alone(stdout: &str, file: &str) {
     }
 }
 
-/// A Deployment whose pod sets `runAsNonRoot: true`.
-/// Its container and its init container hold `own` too.
-fn non_root_pod(own: &str) -> String {
+/// A pod security context running as non-root.
+const NON_ROOT_POD: &str = "runAsNonRoot: true";
+
+/// A pod security context silent on `runAsNonRoot`.
+const SILENT_POD: &str = "runAsUser: 1000";
+
+/// A Deployment whose pod security context holds `pod`.
+/// Its container and its init container hold `own`.
+fn deployment(pod: &str, own: &str) -> String {
     format!(
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  \
-         template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      \
+         template:\n    spec:\n      securityContext:\n        {pod}\n      \
          containers:\n        - name: app\n          image: app:1\n{own}      \
          initContainers:\n        - name: init\n          image: init:1\n{own}"
     )
 }
 
+/// A container security context setting `runAsNonRoot` to `value`.
+fn own_value(value: &str) -> String {
+    format!("          securityContext:\n            runAsNonRoot: {value}\n")
+}
+
+/// How many containers of `manifest` may run as root.
+fn root_containers(manifest: &str) -> usize {
+    let stdout = scan(&[("web.yaml", manifest)]);
+    stdout.matches("[k8s-require-run-as-non-root]").count()
+}
+
 // A container's own runAsNonRoot wins over the pod's.
 #[test]
 fn a_container_running_as_root_under_a_non_root_pod_is_reported() {
-    let own = "          securityContext:\n            runAsNonRoot: false\n";
-    let flagged = |stdout: String| stdout.matches("[k8s-require-run-as-non-root]").count();
-    assert_eq!(flagged(scan(&[("web.yaml", &non_root_pod(own))])), 2);
-    assert_eq!(flagged(scan(&[("web.yaml", &non_root_pod(""))])), 0);
+    assert_eq!(
+        root_containers(&deployment(NON_ROOT_POD, &own_value("false"))),
+        2
+    );
+    assert_eq!(root_containers(&deployment(NON_ROOT_POD, "")), 0);
+}
+
+// The API drops a null field: the pod's value applies.
+// A string is no boolean, whatever the pod sets.
+#[test]
+fn a_null_container_value_follows_the_pod_and_a_string_does_not() {
+    for null in ["null", "~", ""] {
+        let own = own_value(null);
+        assert_eq!(
+            root_containers(&deployment(NON_ROOT_POD, &own)),
+            0,
+            "{null}"
+        );
+        assert_eq!(root_containers(&deployment(SILENT_POD, &own)), 2, "{null}");
+    }
+    let quoted = own_value("\"true\"");
+    assert_eq!(root_containers(&deployment(NON_ROOT_POD, &quoted)), 2);
 }
 
 // kubectl merges a patch into a live object.
