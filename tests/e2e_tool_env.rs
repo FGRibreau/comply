@@ -563,6 +563,33 @@ fn a_hiding_cargo_config_stops_fix_before_any_fixer() {
     assert_eq!(script, USELESS_RENAME, "{stderr}");
 }
 
+// A remapped source path points findings at no judged file.
+// Each remapping option is refused by name.
+#[test]
+fn a_rustflag_remapping_source_paths_is_refused() {
+    for (flags, named) in [
+        (
+            "\"--remap-path-prefix=src=x\"",
+            "(--remap-path-prefix=src=x)",
+        ),
+        (
+            "\"--remap-path-prefix\", \"src=x\"",
+            "(--remap-path-prefix)",
+        ),
+        ("\"--remap-path-scope=all\"", "(--remap-path-scope=all)"),
+        ("\"-Zremap-cwd-prefix=x\"", "(-Zremap-cwd-prefix=x)"),
+        ("\"-Z\", \"remap_path_scope=all\"", "(remap_path_scope=all)"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let config = format!("[build]\nrustflags = [{flags}]\n");
+        staged_crate(&repo, &[(".cargo/config.toml", &config)]);
+        let (code, stdout, stderr) = comply_staged(&repo, &[]);
+        assert_eq!(code, Some(2), "{flags}: {stdout}{stderr}");
+        assert!(stderr.contains(named), "{flags}: {stderr}");
+    }
+}
+
 // A toolchain named by path runs whatever binaries sit there.
 #[test]
 fn a_toolchain_named_by_path_in_the_repository_is_refused() {

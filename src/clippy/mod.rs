@@ -124,7 +124,7 @@ pub fn lint_files(
             &root,
             &file_filter,
             &remap,
-        ));
+        )?);
     }
 
     // What cargo compiled must match the judged revision.
@@ -510,7 +510,7 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
     Err(crate::toolchain::ToolchainError::Unusable {
         what: format!(
             "these cargo configs allow or cap lints in rustflags, read rustflags from a file, \
-             inject crate attributes, stop rustc before its lints, or set clippy's variables or \
+             inject crate attributes, remap source paths, stop rustc before its lints, or set clippy's variables or \
              RUSTC_BOOTSTRAP in [env] or in a build script override's rustc-env, so clippy \
              would hide findings. {}",
             remedies.join(". ")
@@ -646,16 +646,28 @@ fn rustflags_words(value: &toml::Value) -> Vec<String> {
 
 /// `-Z` options that may hide findings.
 /// A crate attribute may allow lints.
+/// A remapped path names no judged file.
 /// The others stop rustc before its lints.
-const HIDING_UNSTABLE_OPTIONS: [&str; 4] = [
+const HIDING_UNSTABLE_OPTIONS: [&str; 6] = [
     "crate-attr",
     "no-analysis",
     "parse-crate-root-only",
+    "remap-cwd-prefix",
+    "remap-path-scope",
     "unpretty",
 ];
 
+/// Long options that may hide findings.
+/// They allow or cap lints, or remap source paths.
+const HIDING_LONG_OPTIONS: [&str; 4] = [
+    "--allow",
+    "--cap-lints",
+    "--remap-path-prefix",
+    "--remap-path-scope",
+];
+
 /// Whether `word` allows or caps lints, as `-Awarnings` does.
-/// So may an argument file, or a `-Z` option.
+/// So may an argument file, a remap, or `-Z`.
 /// A warn, deny or forbid hides nothing.
 fn is_hiding_flag(word: &str) -> bool {
     // rustc reads `_` in an option name as `-`.
@@ -663,7 +675,7 @@ fn is_hiding_flag(word: &str) -> bool {
     let is_unstable = HIDING_UNSTABLE_OPTIONS
         .iter()
         .any(|name| option.starts_with(name));
-    let is_long = ["--allow", "--cap-lints"].iter().any(|long| {
+    let is_long = HIDING_LONG_OPTIONS.iter().any(|long| {
         word.strip_prefix(long)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
     });
@@ -1291,42 +1303,57 @@ fn parse_clippy_jsonl(
     workspace_root: &Path,
     file_filter: &FxHashSet<PathBuf>,
     remap: &FxHashMap<String, &'static RuleMeta>,
-) -> Vec<Diagnostic> {
+) -> Result<Vec<Diagnostic>> {
     // `--all-targets` reports a finding once per target.
     let mut seen = FxHashSet::default();
-    compiler_messages(stdout)
-        .filter_map(|diag| clippy_finding(diag, workspace_root, file_filter, remap))
-        .filter(|found| {
-            seen.insert((
-                found.path.clone(),
-                found.line,
-                found.column,
-                found.rule_id.clone(),
-                found.message.clone(),
-            ))
-        })
-        .collect()
+    let mut found = Vec::new();
+    for diag in compiler_messages(stdout) {
+        let Some(finding) = clippy_finding(diag, workspace_root, file_filter, remap)? else {
+            continue;
+        };
+        let is_new = seen.insert((
+            finding.path.clone(),
+            finding.line,
+            finding.column,
+            finding.rule_id.clone(),
+            finding.message.clone(),
+        ));
+        if is_new {
+            found.push(finding);
+        }
+    }
+    Ok(found)
 }
 
 /// The finding of `diag`, if comply surfaces it.
+/// A real file outside `file_filter` is not judged.
+/// A finding on no real file is refused, never lost.
 fn clippy_finding(
     diag: RustcDiagnostic,
     workspace_root: &Path,
     file_filter: &FxHashSet<PathBuf>,
     remap: &FxHashMap<String, &'static RuleMeta>,
-) -> Option<Diagnostic> {
-    let code = diag.code.as_ref()?.code.clone();
+) -> Result<Option<Diagnostic>> {
+    let Some(code) = diag.code.as_ref().map(|code| code.code.clone()) else {
+        return Ok(None);
+    };
     let rule_id = match remap.get(&code) {
         Some(meta) => std::borrow::Cow::Borrowed(meta.id),
         None if code.starts_with("clippy::") => std::borrow::Cow::Owned(code.clone()),
-        None => return None,
+        None => return Ok(None),
     };
-    let span = diag.spans.iter().find(|s| s.is_primary)?;
+    let Some(span) = diag.spans.iter().find(|s| s.is_primary) else {
+        return Err(lost_finding(&code, None, &diag.message));
+    };
     let span_path = span_path(span, workspace_root);
     if !file_filter.contains(&span_path) {
-        return None;
+        return if span_path.is_file() {
+            Ok(None)
+        } else {
+            Err(lost_finding(&code, Some(span), &diag.message))
+        };
     }
-    Some(Diagnostic {
+    Ok(Some(Diagnostic {
         path: std::sync::Arc::from(span_path.as_path()),
         line: span.line_start.max(1),
         column: span.column_start.max(1),
@@ -1334,7 +1361,27 @@ fn clippy_finding(
         message: with_disallowed_reason(diag.message, &diag.children, &code),
         severity: Severity::Error,
         span: None,
-    })
+    }))
+}
+
+/// Refuses a finding comply cannot place in a real file.
+/// Remapped source paths would lose it.
+fn lost_finding(code: &str, span: Option<&RustcSpan>, message: &str) -> anyhow::Error {
+    let place = span.map_or_else(
+        || "no primary span".to_owned(),
+        |span| {
+            let file = path_line(Path::new(&span.file_name));
+            format!("{file}, line {}", span.line_start)
+        },
+    );
+    crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "clippy reported {code} at {place}, which is no file of the workspace, \
+             so comply cannot judge that finding: {}. Drop any rustflag that remaps source paths",
+            crate::runner_helpers::excerpt(message.as_bytes())
+        ),
+    }
+    .into()
 }
 
 /// The file of `span`, in the form `file_filter` holds.
@@ -1868,35 +1915,44 @@ mod tests {
         let mut filter = FxHashSet::default();
         filter.insert(PathBuf::from("/abs/src/main.rs"));
 
-        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
+        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap).unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].rule_id, "rust-no-unwrap");
         assert_eq!(diagnostics[0].line, 10);
         assert_eq!(diagnostics[0].column, 5);
     }
 
+    // A real file outside the filter is not judged.
+    // A finding on no real file is refused by name.
+    // So is one without a primary span.
     #[test]
-    fn parse_clippy_jsonl_filters_out_unrelated_files() {
-        const META: RuleMeta = RuleMeta {
-            id: "rust-no-unwrap",
-            description: "no unwrap",
-            remediation: "use ?",
-            severity: Severity::Error,
-            doc_url: None,
-            categories: &[],
-            skip_in_test_dir: false,
-            skip_in_relaxed_dir: false,
+    fn parse_clippy_jsonl_refuses_a_finding_on_no_real_file() {
+        let remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
+        let dir = tempfile::TempDir::new().unwrap();
+        touch(dir.path(), &["src/other.rs"]);
+        let message = |spans: &str| {
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"message":"used unwrap","code":{{"code":"clippy::unwrap_used"}},"level":"warning","spans":[{spans}]}}}}"#
+            )
         };
-        let mut remap: FxHashMap<String, &'static RuleMeta> = FxHashMap::default();
-        remap.insert("clippy::unwrap_used".to_string(), &META);
-
-        let json = br#"{"reason":"compiler-message","message":{"message":"used unwrap","code":{"code":"clippy::unwrap_used"},"level":"warning","spans":[{"file_name":"/abs/other.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#;
-
+        let span = |file: &str| {
+            format!(r#"{{"file_name":"{file}","line_start":3,"column_start":1,"is_primary":true}}"#)
+        };
         let mut filter = FxHashSet::default();
-        filter.insert(PathBuf::from("/abs/wanted.rs"));
-
-        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
-        assert!(diagnostics.is_empty());
+        filter.insert(dir.path().join("src/wanted.rs"));
+        let unjudged = message(&span("src/other.rs"));
+        let found = parse_clippy_jsonl(unjudged.as_bytes(), dir.path(), &filter, &remap);
+        assert!(found.unwrap().is_empty());
+        for (spans, named) in [
+            (span("x/lib.rs"), "x/lib.rs, line 3"),
+            (String::new(), "no primary span"),
+        ] {
+            let lost = message(&spans);
+            let err = parse_clippy_jsonl(lost.as_bytes(), dir.path(), &filter, &remap).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("clippy::unwrap_used"), "{text}");
+            assert!(text.contains(named), "{text}");
+        }
     }
 
     // cargo may pass a tool's raw bytes through.
@@ -1908,7 +1964,7 @@ mod tests {
         json.extend_from_slice(br#"{"reason":"compiler-message","message":{"message":"needless borrow","code":{"code":"clippy::needless_borrow"},"level":"warning","spans":[{"file_name":"/abs/src/main.rs","line_start":4,"column_start":2,"is_primary":true}]}}"#);
         let mut filter = FxHashSet::default();
         filter.insert(PathBuf::from("/abs/src/main.rs"));
-        let diagnostics = parse_clippy_jsonl(&json, Path::new("/abs"), &filter, &remap);
+        let diagnostics = parse_clippy_jsonl(&json, Path::new("/abs"), &filter, &remap).unwrap();
         assert_eq!(diagnostics.len(), 1);
     }
 
@@ -1954,7 +2010,7 @@ mod tests {
         let filter: FxHashSet<PathBuf> = FxHashSet::default();
         let json = br#"{"reason":"build-finished","success":true}
 {"reason":"compiler-artifact","package_id":"x"}"#;
-        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
+        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap).unwrap();
         assert!(diagnostics.is_empty());
     }
 
@@ -1966,7 +2022,7 @@ mod tests {
         let mut filter = FxHashSet::default();
         filter.insert(PathBuf::from("/abs/src/main.rs"));
 
-        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
+        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap).unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].rule_id, "clippy::needless_borrow");
         assert_eq!(diagnostics[0].message, "needless borrow");
@@ -1981,7 +2037,7 @@ mod tests {
         let mut filter = FxHashSet::default();
         filter.insert(PathBuf::from("/abs/src/main.rs"));
 
-        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
+        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap).unwrap();
         assert!(diagnostics.is_empty());
     }
 
@@ -1992,7 +2048,7 @@ mod tests {
         let mut filter = FxHashSet::default();
         filter.insert(PathBuf::from("/abs/src/main.rs"));
 
-        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap);
+        let diagnostics = parse_clippy_jsonl(json, Path::new("/abs"), &filter, &remap).unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
             diagnostics[0].message,
@@ -2008,7 +2064,8 @@ mod tests {
         let mut filter = FxHashSet::default();
         filter.insert(PathBuf::from("/abs/src/lib.rs"));
 
-        let diagnostics = parse_clippy_jsonl(json.as_bytes(), Path::new("/abs"), &filter, &remap);
+        let diagnostics =
+            parse_clippy_jsonl(json.as_bytes(), Path::new("/abs"), &filter, &remap).unwrap();
         assert_eq!(diagnostics.len(), 1);
     }
 }
