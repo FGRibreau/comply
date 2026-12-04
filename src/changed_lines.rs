@@ -634,6 +634,7 @@ diff --git a/x.rs b/x.rs
         let identical = ["f", "g"].map(|name| {
             format!("function {name}(a) {{\n  const b = a + 1;\n  const c = b * 2;\n  const d = c - 3;\n  return d / 4;\n}}\n")
         });
+        let union = |name: &str| format!("function {name}(a: 'x'\n  | 'y'\n  | 'z') {{}}\n");
         // A worse edit leaves the anchor line as it is.
         // Depth rules gain an ancestor on a line above it.
         vec![
@@ -671,6 +672,16 @@ diff --git a/x.rs b/x.rs
                 .worse("alpha3 ", "alpha3 iota "),
             block("file-size-limit", "t.ts", "a();\n".repeat(3000) + "b();\n", 1, 3001)
                 .worse("b();\n", "b();\nb();\n"),
+            block("expression-complexity", "t.ts", "function f(a, b) {\n  return a.x()\n    && b.y()\n    && a.z()\n    && b.w()\n    && a.v();\n}\n".into(), 2, 6),
+            block("template-indent", "t.ts", "function f() {\n  const s = `\n      alpha\n      beta\n  `;\n  return s;\n}\n".into(), 2, 5)
+                .worse("      alpha\n      beta\n", "        alpha\n        beta\n"),
+            block("use-type-alias", "t.ts", ["f", "g", "h"].map(union).concat() + "f(1);\n", 1, 3)
+                .worse("'z') {}\nfunction g", "'z') {} \nfunction g")
+                .worse("f(1);\n", &(union("k") + "f(1);\n")),
+            block("workaround-reference", "t.ts", "/* Workaround for the parser:\n   it drops the last token. */\nconst a = 1;\n".into(), 1, 2),
+            block("no-one-iteration-loop", "t.ts", "function f() {\n  for (let i = 0; i < 10; i++) {\n    g(i);\n    return;\n  }\n}\n".into(), 2, 5),
+            block("newline-after-import", "t.ts", "import {\n  a,\n} from './a';\na();\n".into(), 1, 3),
+            block("no-duplicated-branches", "t.ts", "function f(a) {\n  if (a === 1) {\n    g();\n    h();\n  } else if (a === 2) {\n    g();\n    h();\n  }\n}\n".into(), 5, 8),
         ]
     }
 
@@ -728,6 +739,27 @@ diff --git a/x.rs b/x.rs
                 .worse("  return <div />;", "  a();\n  return <div />;"),
             block("react-prefer-use-reducer", "t.tsx", format!("function C() {{\n{}  return <div />;\n}}\nf();\n", lines(5, |i| format!("  const [s{i}] = useState(0);\n"))), 1, 8)
                 .worse("  return <div />;", "  const [s5] = useState(0);\n  return <div />;"),
+            block("require-hook", "t.test.ts", "import { test } from 'vitest';\nsetup(\n  1,\n  2);\ntest('x', () => {});\n".into(), 2, 4),
+            block("expression-complexity", "t.rs", "fn f(a: &A) -> bool {\n    a.x()\n        && a.y()\n        && a.z()\n        && a.w()\n        && a.v()\n}\n".into(), 2, 6),
+            block("rust-loop-collect-into-existing-vec", "t.rs", "fn f(src: Vec<u8>) {\n    let mut dst = Vec::new();\n    for x in src {\n        dst.push(x);\n    }\n}\n".into(), 3, 5),
+            block("no-abusive-eslint-disable", "t.rs", "/* eslint-disable-next-line\n */\nfn f() {}\n".into(), 1, 2),
+            block("workaround-reference", "t.rs", "/* Workaround for the parser:\n   it drops the last token. */\nfn f() {}\n".into(), 1, 2),
+            // comply-ignore: sql-singular-table-names — fixture of this rule.
+            block("sql-singular-table-names", "t.rs", "fn f() -> &'static str {\n    \"CREATE TABLE users (\n        id INT\n    )\"\n}\n".into(), 2, 4),
+            // comply-ignore: sql-constraint-naming-convention, sql-fk-naming-convention — fixture of these rules.
+            block("sql-fk-naming-convention", "t.rs", "fn f() -> &'static str {\n    \"CREATE TABLE b (\n        a_id INT,\n        CONSTRAINT fk_a FOREIGN KEY (a_id) REFERENCES a(id)\n    )\"\n}\n".into(), 2, 5),
+            block("god-object-field-count", "t.rs", format!("pub struct Big {{\n{}}}\nimpl Big {{\n    fn f(&self) {{}}\n}}\n", lines(16, |i| format!("    f{i}: u8,\n"))), 1, 18)
+                .worse("    f15: u8,\n", "    f15: u8,\n    f16: u8,\n"),
+            block("rust-string-push-str-format", "t.rs", "fn f(s: &mut String, a: u8) {\n    s.push_str(&format!(\n        \"{}\",\n        a\n    ));\n}\n".into(), 2, 5),
+            block("banned-comment-phrases", "t.rs", "/* This is a temporary fix\n   for the parser. */\nfn f() {}\n".into(), 1, 2),
+            // comply-ignore: sql-no-drop-column-without-expand — fixture of this rule.
+            block("sql-no-drop-column-without-expand", "t.rs", "fn f() -> &'static str {\n    \"ALTER TABLE t\n        DROP COLUMN c\"\n}\n".into(), 2, 3),
+            block("ui-no-display-none-exit", "t.css", ".panel {\n  transition: opacity 0.3s;\n}\n.panel--hidden {\n  display: none;\n  color: red;\n}\n".into(), 4, 7),
+            block("ui-tabular-nums-on-data", "t.css", ".price {\n  color: red;\n  font-size: 2em;\n}\n".into(), 1, 4),
+            block("ui-text-balance-headings", "t.css", "h1,\nh2 {\n  color: red;\n}\n".into(), 1, 4),
+            block("ui-antialiased-on-root", "t.css", "html {\n  color: red;\n  margin: 0;\n}\n".into(), 1, 4),
+            block("css-font-family-quotes", "t.css", "body {\n  font-family: Helvetica Neue,\n    Arial,\n    sans-serif;\n}\n".into(), 2, 4),
+            block("perf-font-face-display-swap", "t.css", "@font-face {\n  font-family: \"X\";\n  src: url(x.woff2);\n}\n".into(), 1, 4),
         ]
     }
 
@@ -799,6 +831,30 @@ diff --git a/x.rs b/x.rs
                 3,
             ),
             case(
+                "react-refresh-only-export-components",
+                files(&[
+                    ("package.json", react.into()),
+                    (
+                        "t.tsx",
+                        "import React from 'react';\nexport function App() {\n  return <div />;\n}\nexport function helper(a) {\n  return a;\n}\n".into(),
+                    ),
+                ]),
+                "t.tsx",
+                5,
+                7,
+            ),
+            case(
+                "avoid-importing-barrel-files",
+                files(&[
+                    ("index.ts", "export * from './x';\n".into()),
+                    ("x.ts", "export const x = 1;\n".into()),
+                    ("t.ts", "import {\n  x,\n} from './index';\nx();\n".into()),
+                ]),
+                "t.ts",
+                1,
+                3,
+            ),
+            case(
                 "no-clones",
                 files(&[
                     ("a.ts", format!("{clone}function tailA() {{\n{tail_a}}}\n")),
@@ -839,6 +895,67 @@ diff --git a/x.rs b/x.rs
         cases
     }
 
+    /// Backends of block rules whose findings carry no span.
+    /// Their anchor line alone keeps them.
+    fn spanless_cases() -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![
+            (
+                "ui-tabular-nums-on-data",
+                "t.tsx",
+                "export const P = () => <span className=\"price\">1</span>;\n",
+            ),
+            (
+                "no-abusive-eslint-disable",
+                "t.ts",
+                "// eslint-disable-next-line\nexport const a = 1;\n",
+            ),
+            (
+                "no-abusive-eslint-disable",
+                "t.vue",
+                "<script>\n// eslint-disable-next-line\nconst a = 1;\n</script>\n",
+            ),
+            (
+                "sql-singular-table-names",
+                "t.ts",
+                // comply-ignore: sql-singular-table-names — fixture of this rule.
+                "export const q = 'CREATE TABLE users (id INT)';\n",
+            ),
+            (
+                "sql-fk-naming-convention",
+                "t.ts",
+                // comply-ignore: sql-constraint-naming-convention, sql-fk-naming-convention — fixture of these rules.
+                "export const q = 'CREATE TABLE b (a_id INT, CONSTRAINT fk_a FOREIGN KEY (a_id) REFERENCES a(id))';\n",
+            ),
+            (
+                "banned-comment-phrases",
+                "t.ts",
+                "// This is a temporary fix.\nexport const a = 1;\n",
+            ),
+            (
+                "banned-comment-phrases",
+                "t.vue",
+                "<script>\n// This is a temporary fix.\nconst a = 1;\n</script>\n",
+            ),
+            (
+                "sql-no-drop-column-without-expand",
+                "t.ts",
+                // comply-ignore: sql-no-drop-column-without-expand — fixture of this rule.
+                "export const q = 'ALTER TABLE t DROP COLUMN c';\n",
+            ),
+            (
+                "sql-no-drop-column-without-expand",
+                "migrations/1.sql",
+                // comply-ignore: sql-no-drop-column-without-expand — fixture of this rule.
+                "ALTER TABLE t DROP COLUMN c;\n",
+            ),
+            (
+                "no-duplicated-branches",
+                "t.rs",
+                "fn f(a: u8) {\n    if a == 1 {\n        g();\n    } else if a == 2 {\n        g();\n    }\n}\n",
+            ),
+        ]
+    }
+
     /// Writes `files` in `root`, then lints them for `rule` alone.
     /// Goes through the production entry points.
     fn lint_files(
@@ -849,6 +966,7 @@ diff --git a/x.rs b/x.rs
         let mut files = Vec::new();
         for (name, source) in sources {
             let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, source).unwrap();
             if let Some(language) = crate::files::Language::from_path(&path) {
                 files.push(crate::files::SourceFile { path, language });
@@ -918,21 +1036,19 @@ diff --git a/x.rs b/x.rs
     fn a_span_keeps_a_finding_only_for_a_rule_with_a_family() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let rule = "god-object-field-count";
+        let rule = "css-no-empty-block";
         assert!(
             crate::diff_baseline::family(rule).is_none(),
             "pick a rule without a family"
         );
-        let fields: String = (0..16).map(|i| format!("    f{i}: u8,\n")).collect();
-        let methods = "impl Big {\n    fn f(&self) {}\n}\n";
-        let source = format!("pub struct Big {{\n{fields}}}\n{methods}");
-        let (mut kept, _) = lint_files(&root, rule, &[("big.rs".to_owned(), source)]);
+        let source = "a {\n\n\n}\n".to_owned();
+        let (mut kept, _) = lint_files(&root, rule, &[("t.css".to_owned(), source)]);
         assert_eq!(kept.len(), 1, "{kept:?}");
-        let target = root.join("big.rs");
+        let target = root.join("t.css");
         retain_in_diff(&mut kept, &changed_on(&target, 1), Path::new(""));
         assert_eq!(kept.len(), 1, "the anchor line keeps it");
-        // A field added mid-struct, on line 9 of 18.
-        retain_in_diff(&mut kept, &changed_on(&target, 9), Path::new(""));
+        // A line changed inside the block, on line 3 of 4.
+        retain_in_diff(&mut kept, &changed_on(&target, 3), Path::new(""));
         assert!(kept.is_empty(), "{kept:?}");
     }
 
@@ -949,17 +1065,38 @@ diff --git a/x.rs b/x.rs
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Each spanless backend reports, and without a span.
+    /// One that gains a span needs a block case.
+    #[test]
+    fn spanless_backends_report_without_a_span() {
+        let failures: Vec<String> = spanless_cases()
+            .into_iter()
+            .filter_map(|(rule, target, source)| {
+                let dir = tempfile::TempDir::new().unwrap();
+                let files = [(target.to_owned(), source.to_owned())];
+                let (found, _) = lint_files(dir.path(), rule, &files);
+                let is_spanless = !found.is_empty() && found.iter().all(|d| d.span.is_none());
+                (!is_spanless).then(|| format!("{rule} {target}: {found:?}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// Each in-process backend of a block rule has a case.
+    /// A spanless backend has its spanless case instead.
     #[test]
     fn block_cases_cover_every_backend_of_their_rule() {
         use crate::rules::backend::Backend;
         let cases = all_block_cases();
+        let spanless = spanless_cases();
         let mut missing = Vec::new();
         for rule in crate::rules::all_rule_defs_static() {
             let languages: Vec<_> = cases
                 .iter()
-                .filter(|case| case.rule == rule.meta.id)
-                .map(|case| crate::files::Language::from_path(Path::new(case.target)))
+                .map(|case| (case.rule, case.target))
+                .chain(spanless.iter().map(|(id, target, _)| (*id, *target)))
+                .filter(|(id, _)| *id == rule.meta.id)
+                .map(|(_, target)| crate::files::Language::from_path(Path::new(target)))
                 .collect();
             let covered: Vec<_> = rule
                 .backends
