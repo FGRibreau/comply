@@ -802,7 +802,6 @@ fn collect_bound_names(sig_node: Node, source: &[u8], out: &mut Vec<String>) {
             | "generator_function"
             | "generator_function_declaration" => node.child_by_field_name("name"),
             "arrow_function" | "catch_clause" => node.child_by_field_name("parameter"),
-            "let_declaration" | "for_expression" => node.child_by_field_name("pattern"),
             // `for (x of xs)` without `const` assigns an outer name.
             "for_in_statement" if node.child_by_field_name("kind").is_some() => {
                 node.child_by_field_name("left")
@@ -812,7 +811,43 @@ fn collect_bound_names(sig_node: Node, source: &[u8], out: &mut Vec<String>) {
         if let Some(binding) = binding {
             collect_pattern_names(binding, source, out);
         }
+        let rust_binding = match node.kind() {
+            "let_declaration" | "for_expression" | "let_condition" | "match_arm" => {
+                node.child_by_field_name("pattern")
+            }
+            _ => None,
+        };
+        if let Some(pattern) = rust_binding {
+            collect_rust_bindings(pattern, source, out);
+        }
         stack.extend(node.named_children(&mut node.walk()));
+    }
+}
+
+/// Names a Rust pattern binds, such as `text` in `Some(text)`.
+/// A capitalised name is a constant or a variant.
+/// Paths, struct names and match guards bind none.
+fn collect_rust_bindings(pattern: Node, source: &[u8], out: &mut Vec<String>) {
+    let mut stack = vec![pattern];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                let text = node.utf8_text(source).unwrap_or_default();
+                let is_binding = text.starts_with(|c: char| c.is_lowercase() || c == '_');
+                out.extend(is_binding.then(|| text.to_owned()));
+            }
+            // A path or a macro binds nothing.
+            "scoped_identifier" | "scoped_type_identifier" | "macro_invocation" => {}
+            _ => {
+                let skipped = [
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("condition"),
+                ];
+                let mut cursor = node.walk();
+                let parts = node.named_children(&mut cursor);
+                stack.extend(parts.filter(|part| !skipped.contains(&Some(*part))));
+            }
+        }
     }
 }
 
@@ -869,10 +904,10 @@ fn build_entry(
     })
 }
 
-/// Bare names and path roots under `node`.
+/// Bare names, type names and path roots under `node`.
 /// A segment after `::` or a macro name resolves elsewhere.
 fn collect_path_heads(node: Node, source: &[u8], out: &mut FxHashSet<String>) {
-    let is_head = node.kind() == "identifier"
+    let is_head = matches!(node.kind(), "identifier" | "type_identifier")
         && node.prev_sibling().is_none_or(|prev| prev.kind() != "::")
         && node
             .parent()
@@ -2492,6 +2527,43 @@ pub fn summarize(lines: &[String]) -> (usize, usize) {
         let diags = run_copies(SIBLINGS, module);
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert!(diags[0].message.contains("`summarize`"));
+    }
+
+    #[test]
+    fn rust_copies_binding_a_module_name_in_a_pattern_are_flagged() {
+        // `if let` binds `text`; the body never names the module.
+        let module = "\
+mod text;
+
+pub fn first_word(lines: &[String]) -> Option<&str> {
+    for line in lines {
+        if let Some(text) = line.split_whitespace().next() {
+            return Some(text);
+        }
+    }
+    None
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_building_their_own_struct_are_not_flagged() {
+        // Each copy builds the struct declared beside it.
+        let module = "\
+struct Limits {
+    max: u32,
+    min: u32,
+}
+
+pub fn defaults(max: u32) -> Limits {
+    let min = max / 2;
+    Limits { max, min }
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]
