@@ -32,6 +32,27 @@ impl Toolchain {
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
 
+    /// The path of its tool `name`, which must exist.
+    /// Absent, the error names the component to add.
+    pub(crate) fn tool(&self, name: &str) -> Result<PathBuf, ToolchainError> {
+        let tool = self.binary(name);
+        if tool.is_file() {
+            return Ok(tool);
+        }
+        let component = name.strip_prefix("cargo-").unwrap_or(name);
+        Err(ToolchainError::Missing {
+            what: format!(
+                "the {} toolchain has no {name}: comply runs it only from {}",
+                self.channel,
+                path_line(&tool)
+            ),
+            install_cmd: format!(
+                "rustup component add {component} --toolchain {}",
+                self.channel
+            ),
+        })
+    }
+
     /// The caller's `PATH`, behind this toolchain's directory.
     pub(crate) fn path_first(&self) -> Result<std::ffi::OsString, ToolchainError> {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
@@ -148,11 +169,23 @@ pub(crate) fn toolchain_file_text(path: &Path) -> std::io::Result<String> {
 }
 
 /// The channel the toolchain file at `path` names.
-/// rustup reads one line as a channel, more as TOML.
+/// rustup reads a one-line `rust-toolchain` as a channel.
+/// It reads anything else as TOML.
+/// It refuses an empty file.
 /// A path is refused, since rustup would run its binaries.
 fn channel_of(path: &Path, text: &str) -> Result<Option<String>, ToolchainError> {
-    let channel = if text.lines().count() == 1 {
-        Some(text.trim().to_owned()).filter(|channel| !channel.is_empty())
+    if text.trim().is_empty() {
+        let what = format!(
+            "{} is empty, so rustup would refuse it too",
+            path_line(path)
+        );
+        return Err(ToolchainError::Unusable { what });
+    }
+    let is_legacy = path
+        .file_name()
+        .is_some_and(|name| name == TOOLCHAIN_FILES[0]);
+    let channel = if is_legacy && text.lines().count() == 1 {
+        Some(text.trim().to_owned())
     } else {
         toml_channel(path, text)?
     };
@@ -220,20 +253,62 @@ fn ask_rustup_default() -> Result<String, ToolchainError> {
 mod tests {
     use super::*;
 
-    // rustup reads one line as a channel, more as TOML.
+    // rustup reads a one-line `rust-toolchain` as a channel.
+    // A `rust-toolchain.toml` is TOML, whatever its length.
     #[test]
     fn a_toolchain_file_names_its_channel_as_rustup_reads_it() {
         let cases = [
-            ("1.85.0\n", Some("1.85.0")),
-            ("  nightly-2026-01-01  ", Some("nightly-2026-01-01")),
-            ("[toolchain]\nchannel = \"stable\"\n", Some("stable")),
-            ("[toolchain]\ncomponents = [\"clippy\"]\n", None),
-            ("\n", None),
+            ("rust-toolchain", "1.85.0\n", Some("1.85.0")),
+            (
+                "rust-toolchain",
+                "  nightly-2026-01-01  ",
+                Some("nightly-2026-01-01"),
+            ),
+            (
+                "rust-toolchain",
+                "[toolchain]\nchannel = \"stable\"\n",
+                Some("stable"),
+            ),
+            (
+                "rust-toolchain",
+                "[toolchain]\ncomponents = [\"clippy\"]\n",
+                None,
+            ),
+            (
+                "rust-toolchain.toml",
+                "toolchain.channel = \"1.85.0\"\n",
+                Some("1.85.0"),
+            ),
         ];
-        for (text, channel) in cases {
-            let named = channel_of(Path::new("rust-toolchain"), text).unwrap();
-            assert_eq!(named.as_deref(), channel, "{text:?}");
+        for (name, text, channel) in cases {
+            let named = channel_of(Path::new(name), text).unwrap();
+            assert_eq!(named.as_deref(), channel, "{name}: {text:?}");
         }
+    }
+
+    // rustup refuses an empty toolchain file.
+    #[test]
+    fn an_empty_toolchain_file_is_refused() {
+        for name in TOOLCHAIN_FILES {
+            for text in ["", "\n", "  \n\n"] {
+                let why = channel_of(Path::new(name), text).unwrap_err().to_string();
+                assert!(why.contains("is empty"), "{name}: {text:?}: {why}");
+            }
+        }
+    }
+
+    // A missing tool once named the default toolchain's remedy.
+    #[test]
+    fn a_missing_tool_names_its_toolchain() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let toolchain = Toolchain {
+            channel: "comply-x".to_owned(),
+            bin: dir.path().to_path_buf(),
+        };
+        let why = toolchain.tool("cargo-clippy").unwrap_err().to_string();
+        let remedy = "rustup component add clippy --toolchain comply-x";
+        assert!(why.contains(remedy), "{why}");
+        assert!(!why.contains("PATH"), "{why}");
     }
 
     // Both forms of a path run binaries from anywhere.

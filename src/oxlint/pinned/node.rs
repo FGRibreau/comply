@@ -40,7 +40,7 @@ fn find() -> Result<PathBuf, ToolchainError> {
     let tried: Vec<String> = candidates.iter().map(|node| path_line(node)).collect();
     Err(ToolchainError::Missing {
         what: format!(
-            "comply runs oxlint with node, and found none at {}.\nIt never \
+            "comply runs oxlint and its type-aware checker with node, and found none at {}.\nIt never \
              takes node from PATH, which the caller or the project sets",
             tried.join(", ")
         ),

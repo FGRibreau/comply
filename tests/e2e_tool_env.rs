@@ -442,30 +442,80 @@ fn a_toolchain_file_above_the_repository_changes_nothing() {
     assert_len_zero_found("above", &comply_staged(&repo, &[]));
 }
 
-/// The toolchain `rustup default` names.
-fn rustup_default() -> String {
-    let output = std::process::Command::new("rustup")
-        .arg("default")
-        .output()
-        .expect("rustup must be on PATH");
-    let text = String::from_utf8(output.stdout).unwrap();
-    text.split_whitespace().next().unwrap().to_owned()
-}
+/// A channel no rustup installs.
+const ABSENT_CHANNEL: &str = "comply-no-such-channel";
 
-// The repository's toolchain file wins over the caller's choice.
+// The repository's toolchain file names the channel.
+// A one-line TOML file is TOML, as rustup reads it.
 #[test]
 fn the_repository_toolchain_file_pins_the_channel() {
-    let channel = rustup_default();
-    let legacy = format!("{channel}\n");
-    let toml = format!("[toolchain]\nchannel = \"{channel}\"\n");
-    for (name, text) in [("rust-toolchain", legacy), ("rust-toolchain.toml", toml)] {
+    let cases = [
+        ("rust-toolchain", format!("{ABSENT_CHANNEL}\n")),
+        (
+            "rust-toolchain.toml",
+            format!("[toolchain]\nchannel = \"{ABSENT_CHANNEL}\"\n"),
+        ),
+        (
+            "rust-toolchain.toml",
+            format!("toolchain.channel = \"{ABSENT_CHANNEL}\"\n"),
+        ),
+    ];
+    for (name, text) in cases {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
         staged_crate(&repo, &[(name, text.as_str())]);
-        let caller = OsStr::new("/nonexistent/toolchain");
-        let run = comply_staged(&repo, &[("RUSTUP_TOOLCHAIN", caller)]);
-        assert_len_zero_found(name, &run);
+        let (code, stdout, stderr) = comply_staged(&repo, &[]);
+        assert_eq!(code, Some(2), "{text}: {stdout}{stderr}");
+        let named = format!("the {ABSENT_CHANNEL} toolchain");
+        assert!(stderr.contains(&named), "{text}: {stderr}");
     }
+}
+
+// rustup refuses an empty toolchain file.
+// comply once ran the default toolchain instead.
+#[test]
+fn an_empty_toolchain_file_is_refused() {
+    for name in ["rust-toolchain", "rust-toolchain.toml"] {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        staged_crate(&repo, &[(name, "\n")]);
+        let (code, stdout, stderr) = comply_staged(&repo, &[]);
+        assert_eq!(code, Some(2), "{name}: {stdout}{stderr}");
+        assert!(stderr.contains("is empty"), "{name}: {stderr}");
+    }
+}
+
+/// The directory of the toolchain these tests run.
+fn toolchain_bin() -> std::path::PathBuf {
+    let rustup = common::cargo_home().join("bin").join("rustup");
+    let output = std::process::Command::new(rustup)
+        .args(["which", "cargo"])
+        .output()
+        .unwrap();
+    let cargo = String::from_utf8(output.stdout).unwrap();
+    Path::new(cargo.trim()).parent().unwrap().to_path_buf()
+}
+
+// A pinned toolchain without clippy got the default's remedy.
+// The remedy now names the pinned toolchain.
+#[cfg(unix)]
+#[test]
+fn a_pinned_toolchain_without_clippy_names_its_remedy() {
+    let dir = TempDir::new().unwrap();
+    let rustup_home = dir.path().join("rustup-home");
+    let bin = rustup_home.join("toolchains/comply-noclippy/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let real = toolchain_bin();
+    for tool in ["cargo", "rustc"] {
+        std::os::unix::fs::symlink(real.join(tool), bin.join(tool)).unwrap();
+    }
+    let repo = dir.path().join("repo");
+    staged_crate(&repo, &[("rust-toolchain", "comply-noclippy\n")]);
+    let home = [("RUSTUP_HOME", rustup_home.as_os_str())];
+    let (code, stdout, stderr) = comply_staged(&repo, &home);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    let remedy = "rustup component add clippy --toolchain comply-noclippy";
+    assert!(stderr.contains(remedy), "{stderr}");
 }
 
 // A toolchain named by path runs whatever binaries sit there.

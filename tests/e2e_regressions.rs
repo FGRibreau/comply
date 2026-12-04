@@ -2942,7 +2942,7 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains(
-            "comply runs oxlint with node, and found none",
+            "comply runs oxlint and its type-aware checker with node, and found none",
         ))
         .stderr(predicate::str::contains(
             "Install it with: volta install node",
@@ -4510,6 +4510,33 @@ fn fix_builds_the_tests_with_their_test_features() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let lib = fs::read_to_string(root.join("src/lib.rs")).unwrap();
     assert_eq!(lib.matches("v.is_empty()").count(), 2, "{lib}\n{stderr}");
+}
+
+// A clippy setup error once became a warning under `--fix`.
+// The lint then failed again on the same error.
+#[test]
+fn a_clippy_setup_error_stops_fix_with_its_reason() {
+    let manifest = seamed_manifest("test-features = [\"test-seam\"]");
+    let dir = rust_crate(&[
+        ("Cargo.toml", manifest.as_str()),
+        ("src/lib.rs", SEAMED_LIB),
+        (".gitignore", "target/\n"),
+    ]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    let output = common::comply()
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args(["--fix", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("`test-seam`"), "{stderr}");
+    for absent in ["re-linting", "clippy --fix failed"] {
+        assert!(!stderr.contains(absent), "{absent}: {stderr}");
+    }
 }
 
 /// Crate `a`, and `b` which depends on it.

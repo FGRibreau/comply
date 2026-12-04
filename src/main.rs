@@ -1591,14 +1591,9 @@ fn lint_rust(
     timings: &mut Timings,
     is_partial: bool,
 ) -> Result<Vec<Diagnostic>> {
-    // clippy and cargo-shear each back Rust rules; neither is
-    // optional, since a missing one would silently under-report. Refuse to run
-    // rather than report a false "clean".
-    require_linter(
-        clippy::is_available()?,
-        "cargo clippy is required to lint Rust but was not found",
-        "rustup component add clippy",
-    )?;
+    // clippy and cargo-shear each back Rust rules.
+    // A missing one is refused, never a false "clean".
+    // Each workspace's toolchain must hold clippy when it runs.
     require_linter(
         cargo_shear::is_available()?,
         "cargo shear is required to lint Rust but was not found",

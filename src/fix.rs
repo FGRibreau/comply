@@ -39,7 +39,7 @@ pub fn apply_fixes(
         .iter()
         .filter(|f| f.language == Language::Rust)
         .collect();
-    let is_clippy_fixing = !rs_files.is_empty() && crate::clippy::is_available()?;
+    let is_clippy_fixing = !rs_files.is_empty();
     // Refused before any fixer writes.
     if is_clippy_fixing {
         refuse_divergent_crates(&rs_files, divergence)?;
@@ -53,7 +53,7 @@ pub fn apply_fixes(
     }
 
     if is_clippy_fixing {
-        runs += run_clippy_fix(&rs_files, config)?;
+        runs = runs.saturating_add(run_clippy_fix(&rs_files, config)?);
     }
 
     Ok(runs)
@@ -180,7 +180,7 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
         // which is the normal case — don't treat it as an error.
         return Err(failed("oxlint --fix", &output).into());
     }
-    crate::oxlint::ensure_all_fixed(&output.stdout, &output.stderr, files.len())?;
+    crate::oxlint::ensure_fix_reached_all(&output.stdout, &output.stderr, files.len())?;
     // `config_file` keeps the temp file alive until here so oxlint
     // could read it; dropping it now removes the file from disk.
     drop(config_file);
@@ -203,10 +203,11 @@ fn refuse_divergent_crates(files: &[&SourceFile], divergence: Option<&Divergence
 
 /// Run `cargo clippy --fix --allow-dirty --allow-staged` once per
 /// distinct workspace touched by the input files, on the packages that
-/// own them. Returns the successful invocation count.
+/// own them. Returns the number of workspaces fixed.
+/// A failed fix fails `--fix`, as oxlint's does.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
     crate::clippy::refuse_hiding_cargo_configs()?;
-    let mut runs = 0;
+    let mut runs: usize = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<&Path> = Vec::new();
 
@@ -214,14 +215,8 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
         match workspace {
             Some(root) => {
                 let packages = crate::runner_helpers::cargo_package_args(&root, &files_in_ws);
-                if let Err(e) = invoke_clippy_fix(&root, &packages, config, &files_in_ws) {
-                    warn(&format!(
-                        "clippy --fix failed for {}: {e:#}",
-                        path_line(&root)
-                    ));
-                } else {
-                    runs += 1;
-                }
+                invoke_clippy_fix(&root, &packages, config, &files_in_ws)?;
+                runs = runs.saturating_add(1);
             }
             None => {
                 for f in files_in_ws {
@@ -256,6 +251,7 @@ fn invoke_clippy_fix(
     let clippy_conf = crate::clippy::config_writer::materialize(config, workspace, files)?;
     let bindings = crate::rules::collect_clippy_bindings();
     let lint_args = crate::clippy::lint_args(&bindings, config);
+    let (key, val) = crate::clippy::config_writer::env_var_for_dir(&clippy_conf.dir);
     // Test features reach test targets only, as in the lint.
     for run in crate::clippy::test_features(workspace)?.runs(packages) {
         let mut cmd = crate::clippy::build_command("cargo-clippy", &["clippy"], workspace)?;
@@ -269,8 +265,7 @@ fn invoke_clippy_fix(
             "--manifest-path",
         ]);
         cmd.arg(&manifest);
-        let (key, val) = crate::clippy::config_writer::env_var_for_dir(&clippy_conf.dir);
-        cmd.env(key, val);
+        cmd.env(&key, &val);
         crate::clippy::use_sqlx_query_cache(&mut cmd, workspace);
         cmd.arg("--").args(&lint_args);
 

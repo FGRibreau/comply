@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
@@ -35,15 +34,6 @@ const MANIFEST: &str = "Cargo.toml";
 /// How long one cargo pass may run.
 /// A cold build of a large workspace is slow.
 const CLIPPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// Whether `cargo clippy` runs, probed once per process.
-/// A toolchain comply refuses is an error naming why.
-pub fn is_available() -> Result<bool, crate::toolchain::ToolchainError> {
-    static AVAILABLE: OnceLock<Result<bool, crate::toolchain::ToolchainError>> = OnceLock::new();
-    AVAILABLE
-        .get_or_init(|| probe_cargo_tool("cargo-clippy", &["--version"]))
-        .clone()
-}
 
 /// Clippy findings on `files`, remapped to comply rules.
 /// A git scope lints only the packages owning `files`.
@@ -106,7 +96,6 @@ pub fn lint_files(
             Unanalyzed::Note(_) => vec!["--workspace".to_owned()],
         };
         let cargo_runs = test_features.runs(&packages);
-        // Another copy, or a source dated back, may fool cargo.
         let mut provenance = provenance::Provenance::open(&cargo_root, &build_dir)?;
         let manifest = root.join(MANIFEST);
         let mut run = |pass| {
@@ -394,7 +383,7 @@ pub(crate) fn cargo_command(
 ) -> Result<Command, crate::toolchain::ToolchainError> {
     let toolchain = rustup::pinned_toolchain(workspace)?;
     let mut cmd = if TOOLCHAIN_TOOLS.contains(&program) {
-        Command::new(toolchain.binary(program))
+        Command::new(toolchain.tool(program)?)
     } else {
         let install = format!("cargo install {program}");
         Command::new(rustup::installed_tool(program, &install)?)
@@ -437,7 +426,10 @@ pub(crate) fn probe_cargo_tool(
     program: &str,
     args: &[&str],
 ) -> Result<bool, crate::toolchain::ToolchainError> {
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd =
+        std::env::current_dir().map_err(|err| crate::toolchain::ToolchainError::Unusable {
+            what: format!("comply cannot read its working directory: {err}"),
+        })?;
     let mut cmd = cargo_command(program, args, &cwd)?;
     let probe = crate::runner_helpers::PROBE_TIMEOUT;
     let output = crate::runner_helpers::run_bounded(&mut cmd, probe, program);

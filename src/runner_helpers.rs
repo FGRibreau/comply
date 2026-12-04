@@ -60,7 +60,7 @@ pub(crate) fn run_capped(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )
-    .map_err(|error| launch_failure(tool, &error))?;
+    .map_err(|error| launch_failure(tool, Path::new(cmd.get_program()), &error))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // A tool that never reads must not block comply.
         std::thread::spawn(move || pipe.write_all(&bytes));
@@ -146,13 +146,19 @@ fn collect(
     Ok(kept)
 }
 
-/// Why comply could not start `tool`.
+/// Why comply could not start `tool`, run as `program`.
 /// Only a missing program gets the install hint.
-fn launch_failure(tool: &str, error: &std::io::Error) -> ToolchainError {
-    let what = if error.kind() == std::io::ErrorKind::NotFound {
-        format!("{tool} could not start: it is not installed, or not on PATH")
-    } else {
-        format!("{tool} could not start: {error}")
+/// A program path skips `PATH`, so the error names it.
+fn launch_failure(tool: &str, program: &Path, error: &std::io::Error) -> ToolchainError {
+    let what = match error.kind() {
+        std::io::ErrorKind::NotFound if program.is_absolute() => format!(
+            "{tool} could not start: {} does not exist",
+            crate::output::path_line(program)
+        ),
+        std::io::ErrorKind::NotFound => {
+            format!("{tool} could not start: it is not installed, or not on PATH")
+        }
+        _ => format!("{tool} could not start: {error}"),
     };
     ToolchainError::Unusable { what }
 }
@@ -327,6 +333,19 @@ mod tests {
         );
         assert!(message.contains("xyz could not start"), "{message}");
         assert!(message.contains("not on PATH"), "{message}");
+    }
+
+    // comply runs most tools by path, never from `PATH`.
+    #[test]
+    fn a_missing_program_path_is_named() {
+        let mut cmd = Command::new("/nonexistent/xyz");
+        let error = run_bounded(&mut cmd, Duration::from_secs(5), "xyz").unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("/nonexistent/xyz does not exist"),
+            "{message}"
+        );
+        assert!(!message.contains("PATH"), "{message}");
     }
 
     #[test]

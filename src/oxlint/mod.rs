@@ -406,7 +406,7 @@ pub(crate) const NO_IGNORE: &str = "--no-ignore";
 
 /// Refuses a `--fix` run that reached fewer than its `files`.
 /// `stdout` holds oxlint's `--format json` report.
-pub(crate) fn ensure_all_fixed(stdout: &[u8], stderr: &[u8], files: usize) -> Result<()> {
+pub(crate) fn ensure_fix_reached_all(stdout: &[u8], stderr: &[u8], files: usize) -> Result<()> {
     let parsed = parse_oxlint_output(stdout, stderr, &FxHashMap::default())?;
     let reached = match parsed {
         Parsed::Linted(_, reached) => reached,
@@ -805,9 +805,11 @@ mod tests {
     #[test]
     fn a_fix_run_that_left_files_out_is_refused() {
         let report = |count: &str| format!("{{\"diagnostics\": []{count}}}");
-        assert!(ensure_all_fixed(report(", \"number_of_files\": 2").as_bytes(), b"", 2).is_ok());
+        assert!(
+            ensure_fix_reached_all(report(", \"number_of_files\": 2").as_bytes(), b"", 2).is_ok()
+        );
         for (count, reached) in [(", \"number_of_files\": 1", "1"), ("", "an unknown number")] {
-            let refusal = ensure_all_fixed(report(count).as_bytes(), b"", 2).unwrap_err();
+            let refusal = ensure_fix_reached_all(report(count).as_bytes(), b"", 2).unwrap_err();
             let message = refusal.to_string();
             assert!(
                 message.contains(&format!("reached {reached} of the 2")),
