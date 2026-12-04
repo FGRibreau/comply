@@ -416,3 +416,41 @@ fn a_patch_file_keeps_the_rules_judging_values() {
             "[k8s-disallow-privilege-escalation]",
         ));
 }
+
+/// A Deployment whose block headers hide templates in comments.
+/// kubectl reads each body below its header.
+const HEADER_COMMENT_DEPLOYMENT: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: |- # {{ .Values.namespace }}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: web:1.0.0
+          ports:
+            - containerPort: !!int |- # {{ .Values.port }}
+                22
+          securityContext:
+            allowPrivilegeEscalation: !!bool |- # {{ .Values.escalation }}
+              true
+";
+
+// A comment in a block's header is no template.
+#[test]
+fn a_template_in_a_block_header_comment_is_no_template() {
+    let (_dir, path) = write_ts_file("web.yaml", HEADER_COMMENT_DEPLOYMENT);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains(
+            "[k8s-disallow-privilege-escalation]",
+        ))
+        .stdout(predicate::str::contains("[k8s-no-ssh-port]"))
+        .stdout(predicate::str::contains("[k8s-require-explicit-namespace]"));
+}

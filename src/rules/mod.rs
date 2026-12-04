@@ -72,6 +72,7 @@ pub mod vue_sfc_oxc;
 pub mod vue_shadow_scope;
 pub mod vue_template_helpers;
 pub mod walker;
+pub mod yaml_block_scalar;
 pub mod yaml_k8s_helpers;
 pub mod zod_helpers;
 
