@@ -1,6 +1,6 @@
 //! The lint policy files a run reads.
 //! Also what a staged commit changes in them.
-//! Links, `extends`, references and imports reach more policy files.
+//! Links, `extends`, references, imports and includes reach more.
 
 use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -72,6 +72,8 @@ pub(crate) enum Format {
     LintData,
     /// A config module, with the modules it imports.
     Script,
+    /// A cargo config, with the files it includes.
+    CargoConfig,
 }
 
 impl Format {
@@ -89,6 +91,8 @@ impl Format {
             Format::Script
         } else if config_files::is_lint_data(path) {
             Format::LintData
+        } else if config_files::is_cargo_config(path) {
+            Format::CargoConfig
         } else {
             Format::Opaque
         }
@@ -138,6 +142,8 @@ enum Naming {
     Module,
     /// A Cargo `package.workspace` directory.
     Workspace,
+    /// A file a cargo config includes, from its directory.
+    Include,
 }
 
 /// The specifiers the policy file `bytes` holds, with kinds.
@@ -170,7 +176,33 @@ fn specifiers(path: &Path, format: Format, bytes: &[u8]) -> Vec<(String, Naming,
                 (spec, Naming::Module, format)
             })
             .collect(),
+        Format::CargoConfig => text
+            .parse::<toml::Table>()
+            .map(|config| {
+                let names = cargo_includes(&config).into_iter();
+                names
+                    .map(|name| (name.to_owned(), Naming::Include, Format::CargoConfig))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
+}
+
+/// The files a cargo config includes, as it names them.
+/// Cargo refuses a name without `.toml`, so comply skips it.
+pub(crate) fn cargo_includes(config: &toml::Table) -> Vec<&str> {
+    let entries = config.get("include").and_then(toml::Value::as_array);
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            toml::Value::String(name) => Some(name.as_str()),
+            toml::Value::Table(table) => table.get("path").and_then(toml::Value::as_str),
+            // Cargo refuses any other shape.
+            _ => None,
+        })
+        .filter(|name| name.ends_with(".toml"))
+        .collect()
 }
 
 /// The `package.workspace` of a `Cargo.toml`.
@@ -293,11 +325,15 @@ const TSCONFIG_NAME: &str = "tsconfig.json";
 const COMPILER_OPTIONS: &str = "compilerOptions";
 
 /// Whether `spec` names a path, never a package.
-/// Workspaces and references always name paths.
+/// Workspaces, references and includes always name paths.
 fn names_path(spec: &str, naming: Naming) -> bool {
     let is_dotted =
         [".", ".."].contains(&spec) || spec.starts_with("./") || spec.starts_with("../");
-    is_dotted || matches!(naming, Naming::Workspace | Naming::Reference)
+    is_dotted
+        || matches!(
+            naming,
+            Naming::Workspace | Naming::Reference | Naming::Include
+        )
 }
 
 /// Where `spec`, named from `dir` as `naming` says, leads.
@@ -324,6 +360,7 @@ fn target_of(dir: &Path, spec: &str, naming: Naming) -> Target {
         Naming::Reference => vec![base.clone(), base.join(TSCONFIG_NAME)],
         Naming::Module => MODULE_SUFFIXES.iter().map(|suffix| with(suffix)).collect(),
         Naming::Workspace => vec![base.join("Cargo.toml")],
+        Naming::Include => vec![base.clone()],
     };
     Target::Inside(candidates)
 }
@@ -555,6 +592,8 @@ enum Resolved {
     Found(PathBuf, PathBuf),
     /// A path leaving the repository, outside any package.
     Leaving(String),
+    /// A cargo include missing on disk, which cargo skips.
+    Missing(PathBuf),
 }
 
 /// The policy files tools read on disk for some directories.
@@ -573,6 +612,8 @@ pub(crate) struct DiskClosure {
     links: FxHashSet<PathBuf>,
     /// Directories bearing a config's name, from the repository root.
     named_dirs: Vec<PathBuf>,
+    /// Cargo includes missing on disk, from the repository root.
+    missing: FxHashSet<PathBuf>,
 }
 
 /// The policy files on disk that tools read for `dirs`.
@@ -682,6 +723,7 @@ impl DiskClosure {
                         next.extend(is_new.then_some((target_named, target_real, target_format)));
                     }
                     Resolved::Leaving(spec) => leaving.push(spec),
+                    Resolved::Missing(path) => self.note_missing(&path),
                 }
             }
         }
@@ -713,6 +755,10 @@ impl DiskClosure {
                     .iter()
                     .find(|candidate| candidate.is_file() || normalize_lexical(candidate).is_file())
             }) else {
+                let is_include = naming == Naming::Include;
+                found.extend(
+                    is_include.then(|| Resolved::Missing(normalize_lexical(&dir.join(spec)))),
+                );
                 continue;
             };
             for read in [candidate.clone(), normalize_lexical(candidate)] {
@@ -765,6 +811,14 @@ impl DiskClosure {
         }
     }
 
+    /// Notes the include `path` inside the repository, missing on disk.
+    fn note_missing(&mut self, path: &Path) {
+        let inside = path
+            .strip_prefix(&self.top)
+            .or_else(|_| path.strip_prefix(&self.real_top));
+        self.missing.extend(inside.ok().map(Path::to_path_buf));
+    }
+
     /// Marks `home` as governed by `root` and its reach.
     fn govern(&mut self, root: &Path, home: &Path) {
         let mut pending = vec![root.to_path_buf()];
@@ -814,6 +868,12 @@ impl DiskClosure {
     /// Directories that bear a config's name, from the repository root.
     pub(crate) fn named_dirs(&self) -> &[PathBuf] {
         &self.named_dirs
+    }
+
+    /// Cargo includes missing on disk, from the repository root.
+    /// The judged revision may hold one cargo skips here.
+    pub(crate) fn missing(&self) -> impl Iterator<Item = &PathBuf> {
+        self.missing.iter()
     }
 
     /// Whether the member `inside` is a tsconfig.
@@ -1150,6 +1210,7 @@ fn candidate_groups(dir: &Path, spec: &str, naming: Naming) -> Vec<Vec<PathBuf>>
             .map(|suffix| with(&base, suffix))
             .collect(),
         Naming::Workspace => vec![base.join("Cargo.toml")],
+        Naming::Include => vec![base],
     };
     if is_relative {
         return vec![group(dir.join(spec))];
@@ -1475,6 +1536,9 @@ mod tests {
             (".eslintrc", Format::LintData),
             (".oxlintrc.json", Format::LintData),
             (".eslintrc.cjs", Format::Script),
+            (".cargo/CONFIG.toml", Format::CargoConfig),
+            ("sub/.cargo/config", Format::CargoConfig),
+            ("config.toml", Format::Opaque),
         ];
         for (path, format) in cases {
             assert_eq!(Format::of(Path::new(path)), format, "{path}");
@@ -1506,6 +1570,10 @@ mod tests {
             found.first().map(|(spec, _, _)| spec.as_str()),
             Some("../ws")
         );
+        let config = b"include = [\"a.toml\", { path = \"b.toml\", optional = true }, \"c.txt\"]\n";
+        let found = specifiers(Path::new(".cargo/config.toml"), Format::CargoConfig, config);
+        let specs: Vec<&str> = found.iter().map(|(spec, _, _)| spec.as_str()).collect();
+        assert_eq!(specs, ["a.toml", "b.toml"]);
     }
 
     // The last reach once overwrote the first one's format.
@@ -1567,6 +1635,11 @@ mod tests {
             target_of(dir, "@org/tsconfig", Naming::Extends),
             Target::Package
         ));
+        let Target::Inside(included) = target_of(Path::new(".cargo"), "env.toml", Naming::Include)
+        else {
+            panic!("inside");
+        };
+        assert_eq!(included, [PathBuf::from(".cargo/env.toml")]);
     }
 
     // Named directories once came in hash order.
@@ -1614,6 +1687,23 @@ mod tests {
         ];
         assert_eq!(closure.inside_paths(), expected.map(PathBuf::from));
         assert_eq!(closure.named_dirs(), [PathBuf::from("web/.env.example")]);
+    }
+
+    // Cargo reads included files, and skips a missing optional one.
+    #[test]
+    fn a_disk_closure_follows_cargo_includes() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path().canonicalize().expect("resolved");
+        std::fs::create_dir_all(top.join(".cargo")).expect("created");
+        let config = "include = [\"env.toml\", { path = \"gone.toml\", optional = true }]\n";
+        std::fs::write(top.join(".cargo/config.toml"), config).expect("written");
+        std::fs::write(top.join(".cargo/env.toml"), "[env]\n").expect("written");
+        let dirs = FxHashSet::from_iter([top.clone()]);
+        let closure = on_disk(&top, &dirs).expect("walks");
+        let expected = [".cargo/config.toml", ".cargo/env.toml"];
+        assert_eq!(closure.inside_paths(), expected.map(PathBuf::from));
+        let missing: Vec<&PathBuf> = closure.missing().collect();
+        assert_eq!(missing, [&PathBuf::from(".cargo/gone.toml")]);
     }
 
     // A package link into the repository counts by real path.

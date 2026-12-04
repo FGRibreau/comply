@@ -709,9 +709,15 @@ impl Divergence {
     }
 
     /// The policy files the closure reached, as absolute paths.
+    /// So does a missing cargo include the revision holds.
     fn members(&self) -> FxHashSet<PathBuf> {
         let inside = self.closure.inside_paths().into_iter();
-        inside.map(|path| self.top.join(path)).collect()
+        let missing = self
+            .closure
+            .missing()
+            .filter(|path| self.judged.contains_key(*path));
+        let all = inside.chain(missing.cloned());
+        all.map(|path| self.top.join(path)).collect()
     }
 
     /// Checks the files the run reads against the judged revision.

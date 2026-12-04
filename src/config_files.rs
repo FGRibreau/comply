@@ -182,6 +182,11 @@ pub(crate) fn is_declaration(path: &Path) -> bool {
         .any(|(pattern, _)| matches!(pattern, Suffix(_)) && pattern.matches(path))
 }
 
+/// Whether `path` is a cargo config, in a `.cargo` directory.
+pub(crate) fn is_cargo_config(path: &Path) -> bool {
+    CargoConfig("config").matches(path) || CargoConfig("config.toml").matches(path)
+}
+
 /// Whether `path` is an ESLint or oxlint data config.
 pub(crate) fn is_lint_data(path: &Path) -> bool {
     Prefix(".eslintrc").matches(path) || Prefix(".oxlintrc").matches(path)

@@ -565,22 +565,10 @@ fn position(text: &str, err: &toml::de::Error) -> String {
 
 /// The files the cargo config at `path` includes.
 /// Cargo reads them relative to that config's directory.
-/// It refuses a name without `.toml`, so comply skips it.
 fn included(path: &Path, config: &toml::Table) -> Vec<PathBuf> {
     let dir = path.parent().unwrap_or(path);
-    let entries = config.get("include").and_then(toml::Value::as_array);
-    entries
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| match entry {
-            toml::Value::String(name) => Some(name.as_str()),
-            toml::Value::Table(table) => table.get("path").and_then(toml::Value::as_str),
-            // Cargo refuses any other shape.
-            _ => None,
-        })
-        .filter(|name| name.ends_with(".toml"))
-        .map(|name| dir.join(name))
-        .collect()
+    let names = crate::staged_policy::cargo_includes(config).into_iter();
+    names.map(|name| dir.join(name)).collect()
 }
 
 /// The settings in a cargo config that hide findings.

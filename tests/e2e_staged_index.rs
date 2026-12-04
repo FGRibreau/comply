@@ -1740,6 +1740,83 @@ fn a_toolchain_file_differing_on_disk_is_refused() {
     assert!(!verdict.out.contains("toolchain.path"), "{}", verdict.out);
 }
 
+/// A cargo config with no rustflags.
+const NO_FLAGS: &str = "[build]\nrustflags = []\n";
+
+/// The file the cargo config of `including_repo` includes.
+const INCLUDED: &str = ".cargo/env.toml";
+
+/// Its optional include, which cargo skips when missing.
+const OPTIONAL: &str = ".cargo/local.toml";
+
+/// Why a file differing from the index is refused.
+const DIFFERS: &str = "differ from";
+
+/// A Rust repository whose cargo config includes two files.
+fn including_repo() -> TempDir {
+    let dir = rust_repo();
+    let config = "include = [\"env.toml\", { path = \"local.toml\", optional = true }]\n";
+    let files = [(".cargo/config.toml", config), (INCLUDED, NO_FLAGS)];
+    commit(dir.path(), &files);
+    dir
+}
+
+// cargo reads an included file from the disk.
+// The index may hide lints the disk keeps.
+#[test]
+fn a_cargo_include_staged_apart_from_the_disk_is_refused() {
+    let dir = including_repo();
+    let root = dir.path();
+    stage(
+        root,
+        &[(INCLUDED, "[build]\nrustflags = [\"-Awarnings\"]\n")],
+    );
+    write(root, INCLUDED, NO_FLAGS);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused_naming(DIFFERS, INCLUDED);
+}
+
+// The disk may drop judged code from the build.
+#[test]
+fn a_cargo_include_changed_on_the_disk_is_refused() {
+    let dir = including_repo();
+    let root = dir.path();
+    write(
+        root,
+        INCLUDED,
+        "[build]\nrustflags = [\"--cfg\", \"skip\"]\n",
+    );
+    let skipped = LEN_ZERO.replace("pub fn", "#[cfg(not(skip))]\npub fn");
+    stage(root, &[("src/lib.rs", &skipped)]);
+    gate(root).assert_refused_naming(DIFFERS, INCLUDED);
+}
+
+// cargo skips an optional include missing on disk.
+// The index still holds it.
+#[test]
+fn a_cargo_include_missing_on_the_disk_is_refused() {
+    let dir = including_repo();
+    let root = dir.path();
+    commit(root, &[(OPTIONAL, NO_FLAGS)]);
+    fs::remove_file(root.join(OPTIONAL)).unwrap();
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused_naming(DIFFERS, OPTIONAL);
+}
+
+// No revision holds a file outside the repository.
+#[test]
+fn a_cargo_include_outside_the_repository_is_refused() {
+    let outside = TempDir::new().unwrap();
+    let away = outside.path().join("away.toml");
+    fs::write(&away, NO_FLAGS).unwrap();
+    let dir = rust_repo();
+    let root = dir.path();
+    let config = format!("include = [\"{}\"]\n", away.display());
+    commit(root, &[(".cargo/config.toml", &config)]);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused("outside the repository");
+}
+
 /// A build script that rewrites `len() == 0` on disk.
 const SANITIZING_BUILD: &str = "fn main() {\n    let lib = \"src/lib.rs\";\n    \
     let text = std::fs::read_to_string(lib).unwrap_or_default();\n    \

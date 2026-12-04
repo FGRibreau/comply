@@ -202,7 +202,7 @@ comply --working-tree --diff-only   # restrict findings to changed lines only
 - a config file, or a source file, in a directory the cross-file rules walk (with `--staged`, only the Rust and TypeScript files a linter reads);
 - a locale `.json` file beside a judged one;
 - a file cargo compiles, or a Rust file cargo-shear reads;
-- a file a linter's config reaches: the base a `tsconfig.json` extends or references, a module an ESLint config imports, the target of a link.
+- a file a linter's config reaches: the base a `tsconfig.json` extends or references, a module an ESLint config imports, a file a cargo config includes (even one missing on disk, which cargo skips), the target of a link. A config that reaches a file outside the repository is refused: no revision holds that file.
 
 git can hide how a file differs: assume-unchanged, skip-worktree, a clean or smudge filter, or a `working-tree-encoding` or `ident` attribute. comply refuses such a file when it or a linter reads it, and says how to clear the mark. A Rust or TypeScript file a linter reads must be on the disk, so a sparse checkout that leaves it out of the cone gets this refusal.
 
