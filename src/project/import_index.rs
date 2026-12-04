@@ -1112,6 +1112,17 @@ impl ImportIndex {
         self.rust_mod_children.contains(self.canonical_key(path))
     }
 
+    /// The indexed files whose `mod` declarations include `path`.
+    #[must_use]
+    pub fn rust_includers(&self, path: &Path) -> Vec<&Path> {
+        let path = self.canonical_key(path);
+        self.mod_edges
+            .iter()
+            .filter(|(_, children)| children.iter().any(|child| child == path))
+            .map(|(parent, _)| parent.as_path())
+            .collect()
+    }
+
     /// True when a `mod <name>;` declaration matched no indexed file.
     #[must_use]
     pub fn has_unresolved_rust_mod(&self, name: &str) -> bool {

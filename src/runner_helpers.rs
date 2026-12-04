@@ -15,7 +15,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::files::SourceFile;
+use rustc_hash::FxHashSet;
+
+use crate::project::ImportIndex;
 
 /// True if running `<cmd> <args...>` succeeds. Used by every runner's
 /// `is_available()` to test for the presence of the underlying CLI tool.
@@ -67,14 +69,42 @@ pub fn find_cargo_workspace_root(path: &Path) -> Option<PathBuf> {
     nearest
 }
 
-/// Cargo's package selection for a clippy run over `files` in `workspace`:
-/// one `-p <name>` per package owning a file, so a scoped run builds only
-/// those crates. Falls back to `--workspace` when a file has no package.
+/// Each cargo workspace `file` builds in, with its package's file.
+/// A file with no `Cargo.toml` above builds in its includers.
+/// `index` finds them, up any chain of such files.
 #[must_use]
-pub fn cargo_package_args(workspace: &Path, files: &[&SourceFile]) -> Vec<String> {
-    let names: Option<std::collections::BTreeSet<String>> = files
+pub fn cargo_homes(file: &Path, index: &ImportIndex) -> Vec<(PathBuf, PathBuf)> {
+    if let Some(root) = find_cargo_workspace_root(file) {
+        return vec![(root, file.to_path_buf())];
+    }
+    let Ok(start) = file.canonicalize() else {
+        return Vec::new();
+    };
+    let mut homes = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut loose = vec![start];
+    while let Some(current) = loose.pop() {
+        for includer in index.rust_includers(&current) {
+            if !seen.insert(includer.to_path_buf()) {
+                continue;
+            }
+            match find_cargo_workspace_root(includer) {
+                Some(root) => homes.push((root, includer.to_path_buf())),
+                None => loose.push(includer.to_path_buf()),
+            }
+        }
+    }
+    homes
+}
+
+/// Cargo's package selection for a clippy run in `workspace`.
+/// Each anchor adds `-p <name>` for the package owning it.
+/// Falls back to `--workspace` when an anchor has no package.
+#[must_use]
+pub fn cargo_package_args(workspace: &Path, anchors: &[&Path]) -> Vec<String> {
+    let names: Option<std::collections::BTreeSet<String>> = anchors
         .iter()
-        .map(|f| owning_package(workspace, &f.path))
+        .map(|anchor| owning_package(workspace, anchor))
         .collect();
     match names {
         Some(names) if !names.is_empty() => names
@@ -105,6 +135,7 @@ fn owning_package(workspace: &Path, file: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::{Language, SourceFile};
 
     #[test]
     fn probe_unknown_binary_returns_false() {
@@ -181,15 +212,9 @@ mod tests {
     }
 
     fn package_args_for(tmp: &tempfile::TempDir, paths: &[&str]) -> Vec<String> {
-        let files: Vec<SourceFile> = paths
-            .iter()
-            .map(|p| SourceFile {
-                path: tmp.path().join(p),
-                language: crate::files::Language::Rust,
-            })
-            .collect();
-        let refs: Vec<&SourceFile> = files.iter().collect();
-        let root = find_cargo_workspace_root(&refs[0].path).unwrap();
+        let anchors: Vec<PathBuf> = paths.iter().map(|p| tmp.path().join(p)).collect();
+        let refs: Vec<&Path> = anchors.iter().map(PathBuf::as_path).collect();
+        let root = find_cargo_workspace_root(refs[0]).unwrap();
         cargo_package_args(&root, &refs)
     }
 
@@ -238,5 +263,97 @@ mod tests {
             package_args_for(&tmp, &["a/src/lib.rs", "scripts/loose.rs"]),
             ["--workspace"]
         );
+    }
+
+    /// The sorted cargo homes of `file`, with `files` indexed.
+    fn homes_of(
+        project: &tempfile::TempDir,
+        files: &[(&str, &str)],
+        file: &str,
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let sources: Vec<SourceFile> = files
+            .iter()
+            .filter(|(path, _)| path.ends_with(".rs"))
+            .map(|(path, _)| SourceFile {
+                path: project.path().join(path),
+                language: Language::Rust,
+            })
+            .collect();
+        let refs: Vec<&SourceFile> = sources.iter().collect();
+        let mut homes = cargo_homes(&project.path().join(file), &ImportIndex::build(&refs));
+        homes.sort();
+        homes
+    }
+
+    /// `path` under the canonical `project`, as the index keys it.
+    fn canonical(project: &tempfile::TempDir, path: &str) -> PathBuf {
+        project.path().canonicalize().unwrap().join(path)
+    }
+
+    const INCLUDES_SHARED_X: &str = "#[path = \"../../shared/x.rs\"]\nmod x;\n";
+
+    #[test]
+    fn cargo_homes_are_the_crates_including_a_loose_file() {
+        let files = [
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/lib.rs", INCLUDES_SHARED_X),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/main.rs", INCLUDES_SHARED_X),
+            ("shared/x.rs", ""),
+            ("shared/orphan.rs", ""),
+        ];
+        let project = fixture(&files);
+        assert_eq!(
+            homes_of(&project, &files, "shared/x.rs"),
+            [
+                (
+                    canonical(&project, "a"),
+                    canonical(&project, "a/src/lib.rs")
+                ),
+                (
+                    canonical(&project, "b"),
+                    canonical(&project, "b/src/main.rs")
+                ),
+            ]
+        );
+        assert!(homes_of(&project, &files, "shared/orphan.rs").is_empty());
+    }
+
+    #[test]
+    fn cargo_homes_climb_a_chain_of_loose_files() {
+        let files = [
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/lib.rs", INCLUDES_SHARED_X),
+            ("shared/x.rs", "#[path = \"y.rs\"]\nmod y;\n"),
+            ("shared/y.rs", ""),
+        ];
+        let project = fixture(&files);
+        assert_eq!(
+            homes_of(&project, &files, "shared/y.rs"),
+            [(
+                canonical(&project, "a"),
+                canonical(&project, "a/src/lib.rs")
+            )]
+        );
+    }
+
+    #[test]
+    fn package_args_select_the_member_including_a_loose_file() {
+        let files = [
+            ("ws/Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+            ("ws/a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            (
+                "ws/a/src/lib.rs",
+                "#[path = \"../../../shared/x.rs\"]\nmod x;\n",
+            ),
+            ("ws/b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("ws/b/src/lib.rs", ""),
+            ("shared/x.rs", ""),
+        ];
+        let project = fixture(&files);
+        let homes = homes_of(&project, &files, "shared/x.rs");
+        assert_eq!(homes.len(), 1, "{homes:?}");
+        let (root, anchor) = &homes[0];
+        assert_eq!(cargo_package_args(root, &[anchor.as_path()]), ["-p", "a"]);
     }
 }

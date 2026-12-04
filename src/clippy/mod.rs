@@ -16,9 +16,9 @@
 //!    Cargo emits one JSON object per line. We parse the stream,
 //!    keep only `compiler-message` rows, filter to spans inside the
 //!    requested files, and remap each lint code to its comply RuleMeta.
-//! 3. Files outside any workspace (loose `.rs` files passed on the CLI)
-//!    are skipped with a single warning — clippy can't run on them
-//!    without a Cargo manifest.
+//! 3. A file outside any workspace is linted under each crate including it.
+//!    The crates come from the import index's `mod` graph (`#[path]` too).
+//!    A file no crate includes is skipped with a single warning.
 //!
 //! Performance note: clippy compiles the workspace, so the first run on
 //! a large project takes seconds-to-minutes. Subsequent runs are
@@ -36,11 +36,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
+use crate::project::ImportIndex;
 use crate::rules::meta::RuleMeta;
 use schema::{CargoMessage, RustcDiagnostic};
 
@@ -57,7 +58,8 @@ pub fn is_available() -> bool {
 }
 
 /// Run clippy on every workspace touched by `files` and return the
-/// remapped diagnostics. Files outside any workspace are skipped.
+/// remapped diagnostics. A file outside any workspace is linted under the
+/// crates `index` finds including it; one no crate includes is skipped.
 ///
 /// `config` is the resolved per-project comply.toml. We use it to:
 ///   - add `-W clippy::xxx` for any lint flagged `enabled = true`
@@ -75,6 +77,7 @@ pub fn lint_files(
     files: &[&SourceFile],
     config: &Config,
     is_partial: bool,
+    index: &ImportIndex,
 ) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -84,38 +87,44 @@ pub fn lint_files(
     let lint_args = lint_args(&bindings, config);
     let clippy_conf_dir = config_writer::materialize(config)?;
 
-    let workspaces = group_by_workspace(files);
+    let workspaces = group_by_workspace(files, index);
     // Every root is checked before any clippy run starts.
     for root in workspaces.keys().flatten() {
         config_writer::reject_project_clippy_toml(root)?;
     }
     let mut diagnostics = Vec::new();
     let mut skipped = Vec::new();
+    // A file two crates include is reported once.
+    let mut seen = FxHashSet::default();
 
     for (workspace, files_in_ws) in workspaces {
         match workspace {
             Some(root) => {
                 let file_filter: FxHashSet<PathBuf> = files_in_ws
                     .iter()
-                    .map(|f| canonicalize_or_self(&f.path))
+                    .map(|(f, _)| canonicalize_or_self(&f.path))
                     .collect();
                 let packages = if is_partial {
-                    crate::runner_helpers::cargo_package_args(&root, &files_in_ws)
+                    let anchors: Vec<&Path> = files_in_ws
+                        .iter()
+                        .map(|(_, anchor)| anchor.as_path())
+                        .collect();
+                    crate::runner_helpers::cargo_package_args(&root, &anchors)
                 } else {
                     vec!["--workspace".to_owned()]
                 };
                 let output = invoke_clippy(&root, &packages, &lint_args, &clippy_conf_dir)?;
-                diagnostics.extend(parse_clippy_jsonl(
-                    &output.stdout,
-                    &root,
-                    &file_filter,
-                    &remap,
-                ));
+                let found = parse_clippy_jsonl(&output.stdout, &root, &file_filter, &remap);
+                diagnostics.extend(found.into_iter().filter(|d| {
+                    seen.insert((Arc::clone(&d.path), d.line, d.column, d.rule_id.clone()))
+                }));
             }
             None => {
-                for f in files_in_ws {
-                    skipped.push(f.path.display().to_string());
-                }
+                skipped.extend(
+                    files_in_ws
+                        .iter()
+                        .map(|(f, _)| f.path.display().to_string()),
+                );
             }
         }
     }
@@ -123,7 +132,7 @@ pub fn lint_files(
     if !skipped.is_empty() {
         eprintln!(
             "comply: clippy skipped {} loose file(s) — no Cargo.toml in any \
-             ancestor directory: {}",
+             ancestor directory, and no crate includes them: {}",
             skipped.len(),
             skipped.join(", ")
         );
@@ -204,15 +213,22 @@ fn build_lint_args(bindings: &[(&'static str, &'static RuleMeta, Severity)]) -> 
         .collect()
 }
 
-/// Group files by their workspace root. Files outside any Cargo workspace
-/// land under the `None` key so the caller can warn the user.
+/// Group files by workspace root, each with the file naming its package.
+/// A loose file goes under every crate `index` finds including it.
+/// One no crate includes lands under `None`, for the caller to warn.
 pub(crate) fn group_by_workspace<'a>(
     files: &[&'a SourceFile],
-) -> FxHashMap<Option<PathBuf>, Vec<&'a SourceFile>> {
-    let mut out: FxHashMap<Option<PathBuf>, Vec<&'a SourceFile>> = FxHashMap::default();
+    index: &ImportIndex,
+) -> FxHashMap<Option<PathBuf>, Vec<(&'a SourceFile, PathBuf)>> {
+    let mut out: FxHashMap<Option<PathBuf>, Vec<(&'a SourceFile, PathBuf)>> = FxHashMap::default();
     for f in files {
-        let root = crate::runner_helpers::find_cargo_workspace_root(&f.path);
-        out.entry(root).or_default().push(*f);
+        let homes = crate::runner_helpers::cargo_homes(&f.path, index);
+        if homes.is_empty() {
+            out.entry(None).or_default().push((*f, f.path.clone()));
+        }
+        for (root, anchor) in homes {
+            out.entry(Some(root)).or_default().push((*f, anchor));
+        }
     }
     out
 }

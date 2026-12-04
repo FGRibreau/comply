@@ -244,6 +244,29 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
     Ok(drop_complyignored(files, &base, &top))
 }
 
+/// Every file of the project a partial scan touches.
+/// Its root is the nearest `package.json` above the first file.
+/// Without one, it is the nearest `.git`.
+pub fn project_files(discovered: &[SourceFile]) -> Result<Vec<SourceFile>> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let start = discovered
+        .first()
+        .map(|f| {
+            let p = f.path.parent().unwrap_or(Path::new("."));
+            if p.as_os_str().is_empty() { &cwd } else { p }
+        })
+        .unwrap_or(&cwd);
+    let root = crate::project::walk_up_finding(start, "package.json")
+        .or_else(|| crate::project::walk_up_finding(start, ".git"))
+        .unwrap_or_else(|| start.to_path_buf());
+    let root = if root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        root
+    };
+    discover(&ScanMode::All(root))
+}
+
 fn working_directory() -> Result<PathBuf> {
     std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())

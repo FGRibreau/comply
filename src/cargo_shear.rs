@@ -10,7 +10,8 @@
 //! 1. `is_available()` probes `cargo shear --version`. Cached in a
 //!    `OnceLock`.
 //! 2. `lint_files()` finds the workspace root for any `.rs` file in the
-//!    input set (the nearest `Cargo.toml` ancestor) and runs:
+//!    input set (the nearest `Cargo.toml` ancestor, else the including
+//!    crates') and runs:
 //!
 //!        cargo shear --format=json <workspace>
 //!
@@ -26,12 +27,13 @@ use anyhow::{Context, Result};
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::SourceFile;
+use crate::project::ImportIndex;
 use crate::runner_helpers;
 
 /// Stable comply rule id surfaced in diagnostics for unused-dependency
@@ -44,21 +46,20 @@ pub fn is_available() -> bool {
     *AVAILABLE.get_or_init(|| runner_helpers::probe_binary("cargo", &["shear", "--version"]))
 }
 
-/// Run `cargo shear` on every workspace touched by `files` and return the
-/// remapped diagnostics. Files outside any workspace are skipped silently —
-/// shear can only operate on a real Cargo project root.
+/// Runs `cargo shear` on each workspace `files` touch.
+/// A loose file touches the crates `index` finds including it.
+/// One no crate includes is skipped silently.
 #[must_use = "diagnostics from cargo-shear must be reported"]
-pub fn lint_files(files: &[&SourceFile]) -> Result<Vec<Diagnostic>> {
+pub fn lint_files(files: &[&SourceFile], index: &ImportIndex) -> Result<Vec<Diagnostic>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
     let mut diagnostics = Vec::new();
-    let mut roots = FxHashSet::default();
-    for f in files {
-        if let Some(root) = runner_helpers::find_cargo_workspace_root(&f.path) {
-            roots.insert(root);
-        }
-    }
+    let roots: FxHashSet<PathBuf> = files
+        .iter()
+        .flat_map(|f| runner_helpers::cargo_homes(&f.path, index))
+        .map(|(root, _)| root)
+        .collect();
     for workspace in roots {
         diagnostics.extend(lint_workspace(&workspace)?);
     }

@@ -1,5 +1,6 @@
 //! `--fix` runs the oxlint and clippy fixers, then comply's own.
-//! Loose `.rs` files outside a Cargo workspace are skipped.
+//! Loose `.rs` files are fixed in the crates including them.
+//! One no crate includes is skipped.
 
 use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -8,9 +9,11 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::cli::ScanMode;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::files::{Language, SourceFile};
+use crate::project::ImportIndex;
 use crate::rules::{
     copy_apostrophe_style, french_nbsp_before_punctuation, no_raw_invisible_character,
 };
@@ -18,8 +21,9 @@ use crate::rules::{
 /// Run every available auto-fixer on the discovered files. Returns
 /// the number of fixer invocations that exited successfully — useful
 /// for the caller's "comply: ran N fixers" status line.
-pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> {
-    let mut runs = 0;
+/// A git scope `mode` reads includers from the whole project.
+pub fn apply_fixes(discovered: &[SourceFile], config: &Config, mode: &ScanMode) -> Result<usize> {
+    let mut runs: usize = 0;
     let ts_files: Vec<&SourceFile> = discovered
         .iter()
         .filter(|f| f.language.is_typescript_family())
@@ -37,10 +41,37 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> 
     }
 
     if !rs_files.is_empty() && clippy_available() {
-        runs += run_clippy_fix(&rs_files, config)?;
+        let index = includers_index(&rs_files, discovered, mode)?;
+        runs = runs.saturating_add(run_clippy_fix(&rs_files, config, &index)?);
     }
 
     Ok(runs)
+}
+
+/// The Rust `mod` graph placing loose files in their crates.
+/// Built only when a file has no `Cargo.toml` above it.
+fn includers_index(
+    rs_files: &[&SourceFile],
+    discovered: &[SourceFile],
+    mode: &ScanMode,
+) -> Result<ImportIndex> {
+    let is_loose =
+        |f: &&SourceFile| crate::runner_helpers::find_cargo_workspace_root(&f.path).is_none();
+    if !rs_files.iter().any(is_loose) {
+        return Ok(ImportIndex::default());
+    }
+    let walked;
+    let pool = if matches!(mode, ScanMode::All(_)) {
+        discovered
+    } else {
+        walked = crate::files::project_files(discovered)?;
+        walked.as_slice()
+    };
+    let rust: Vec<&SourceFile> = pool
+        .iter()
+        .filter(|f| f.language == Language::Rust)
+        .collect();
+    Ok(ImportIndex::build(&rust))
 }
 
 /// Rewrites copy typography findings on disk, then drops them.
@@ -188,15 +219,19 @@ fn run_oxlint_fix(files: &[&SourceFile], config: &Config) -> Result<()> {
 /// Run `cargo clippy --fix --allow-dirty --allow-staged` once per
 /// distinct workspace touched by the input files, on the packages that
 /// own them. Returns the successful invocation count.
-fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
+fn run_clippy_fix(files: &[&SourceFile], config: &Config, index: &ImportIndex) -> Result<usize> {
     let mut runs = 0;
-    let workspaces = crate::clippy::group_by_workspace(files);
+    let workspaces = crate::clippy::group_by_workspace(files, index);
     let mut skipped: Vec<String> = Vec::new();
 
     for (workspace, files_in_ws) in workspaces {
         match workspace {
             Some(root) => {
-                let packages = crate::runner_helpers::cargo_package_args(&root, &files_in_ws);
+                let anchors: Vec<&Path> = files_in_ws
+                    .iter()
+                    .map(|(_, anchor)| anchor.as_path())
+                    .collect();
+                let packages = crate::runner_helpers::cargo_package_args(&root, &anchors);
                 if let Err(e) = invoke_clippy_fix(&root, &packages, config) {
                     eprintln!("comply: clippy --fix failed for {}: {e:#}", root.display());
                 } else {
@@ -204,9 +239,11 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
                 }
             }
             None => {
-                for f in files_in_ws {
-                    skipped.push(f.path.display().to_string());
-                }
+                skipped.extend(
+                    files_in_ws
+                        .iter()
+                        .map(|(f, _)| f.path.display().to_string()),
+                );
             }
         }
     }
@@ -214,7 +251,7 @@ fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
     if !skipped.is_empty() {
         eprintln!(
             "comply: clippy --fix skipped {} loose file(s) — no Cargo.toml \
-             in any ancestor: {}",
+             in any ancestor, and no crate includes them: {}",
             skipped.len(),
             skipped.join(", ")
         );

@@ -709,7 +709,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     // architectural diagnostics no fixer can address.
     if cli.fix {
         let t_fix = Instant::now();
-        let runs = fix::apply_fixes(&discovered, &config)?;
+        let runs = fix::apply_fixes(&discovered, &config, &mode)?;
         timings.fix = t_fix.elapsed();
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
@@ -828,23 +828,7 @@ fn collect_all_diagnostics(
     // ProjectCtx when running a partial scan.
     let full_project_files: Vec<SourceFile>;
     let index_refs: Vec<&SourceFile> = if is_partial {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let start = discovered
-            .first()
-            .map(|f| {
-                let p = f.path.parent().unwrap_or(std::path::Path::new("."));
-                if p.as_os_str().is_empty() { &cwd } else { p }
-            })
-            .unwrap_or(&cwd);
-        let root = crate::project::walk_up_finding(start, "package.json")
-            .or_else(|| crate::project::walk_up_finding(start, ".git"))
-            .unwrap_or_else(|| start.to_path_buf());
-        let root = if root.as_os_str().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            root
-        };
-        full_project_files = files::discover(&cli::ScanMode::All(root))?;
+        full_project_files = files::project_files(discovered)?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
@@ -1077,16 +1061,18 @@ fn lint_rust(
     // can feed phase durations back into `Timings` after the join.
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
+    // Both place loose files in the crates including them.
+    let index = project.import_index();
     let clippy_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            clippy::lint_files(rs_files, config, is_partial),
+            clippy::lint_files(rs_files, config, is_partial, index),
             t.elapsed(),
         )
     };
     let shear_phase = || -> PhaseOut {
         let t = Instant::now();
-        (cargo_shear::lint_files(rs_files), t.elapsed())
+        (cargo_shear::lint_files(rs_files, index), t.elapsed())
     };
     let project2 = std::sync::Arc::clone(project);
     let engine_phase = || -> PhaseOut {

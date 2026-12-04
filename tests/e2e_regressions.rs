@@ -843,6 +843,119 @@ fn fix_reads_the_clippy_table_of_comply_toml_issue_8614() {
     assert!(fixed.contains("x >= 1 && x < 10"), "{fixed}");
 }
 
+const LOOSE_LEN_ZERO: &str = "pub fn none(v: &[u8]) -> bool {\n    v.len() == 0\n}\n";
+const LOOSE_CLEAN: &str = "pub fn none(v: &[u8]) -> bool {\n    v.is_empty()\n}\n";
+
+/// Crates `a` and `b`, two workspaces, both include `shared/x.rs`.
+/// No `Cargo.toml` sits above that file. All of it is committed.
+fn crates_sharing_a_loose_file(loose: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["a", "b"] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(name).join("src/lib.rs"),
+            "#[path = \"../../shared/x.rs\"]\npub mod x;\n",
+        )
+        .unwrap();
+    }
+    fs::create_dir(root.join("shared")).unwrap();
+    fs::write(root.join("shared/x.rs"), loose).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    dir
+}
+
+/// Stages the `clippy::len_zero` version of `shared/x.rs`.
+fn stage_loose_len_zero(root: &std::path::Path) {
+    fs::write(root.join("shared/x.rs"), LOOSE_LEN_ZERO).unwrap();
+    git(root, &["add", "shared/x.rs"]);
+}
+
+/// The `clippy::len_zero` lines comply prints for `args` in `root`.
+fn len_zero_findings(root: &std::path::Path, args: &[&str]) -> Vec<String> {
+    let output = common::comply()
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| l.contains("clippy::len_zero"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_loose_file_two_crates_include_is_linted_once() {
+    let dir = crates_sharing_a_loose_file(LOOSE_LEN_ZERO);
+    let findings = len_zero_findings(dir.path(), &["."]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("x.rs"), "{findings:?}");
+}
+
+#[test]
+fn a_staged_loose_file_is_linted_under_the_crates_including_it() {
+    let dir = crates_sharing_a_loose_file(LOOSE_CLEAN);
+    stage_loose_len_zero(dir.path());
+    let findings = len_zero_findings(dir.path(), &["--staged"]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("x.rs"), "{findings:?}");
+}
+
+#[test]
+fn fix_rewrites_a_loose_file_under_the_crates_including_it() {
+    for args in [&["--fix", "."][..], &["--staged", "--fix"]] {
+        let dir = crates_sharing_a_loose_file(LOOSE_CLEAN);
+        stage_loose_len_zero(dir.path());
+        common::comply()
+            .current_dir(dir.path())
+            .args(args)
+            .assert()
+            .stderr(predicate::str::contains("clippy --fix failed").not());
+        let fixed = fs::read_to_string(dir.path().join("shared/x.rs")).unwrap();
+        assert!(fixed.contains("is_empty()"), "{args:?}: {fixed}");
+    }
+}
+
+#[test]
+fn a_staged_loose_file_runs_cargo_shear_on_the_crates_including_it() {
+    let dir = crates_sharing_a_loose_file(LOOSE_CLEAN);
+    let root = dir.path();
+    fs::create_dir_all(root.join("unused/src")).unwrap();
+    fs::write(
+        root.join("unused/Cargo.toml"),
+        "[package]\nname = \"unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("unused/src/lib.rs"), "").unwrap();
+    let manifest = root.join("a/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{text}\n[dependencies]\nunused = {{ path = \"../unused\" }}\n"),
+    )
+    .unwrap();
+    stage_loose_len_zero(root);
+
+    common::comply()
+        .current_dir(root)
+        .arg("--staged")
+        .assert()
+        .stdout(predicate::str::contains("[rust-unused-dep]"))
+        .stdout(predicate::str::contains("`unused`"));
+}
+
 #[test]
 fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
     // rbaumier/comply#8679: one silent handler, exactly one report.
