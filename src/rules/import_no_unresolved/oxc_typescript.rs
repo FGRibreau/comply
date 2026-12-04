@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, OxcCheck};
+use crate::rules::path_utils::normalize_lexical;
 use rustc_hash::FxHashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -270,26 +271,6 @@ pub(super) fn has_generated_json_sibling(importer: &Path, specifier: &str) -> bo
         return false;
     };
     crate::index_view::is_file(&base_dir.join(specifier).with_extension("json"))
-}
-
-/// Resolve a path lexically — collapse `.`/`..` segments without touching the
-/// filesystem, since the tsconfig `outDir` is gitignored and absent in a clean
-/// checkout. `..` pops the last normal segment; a `..` with nothing left to pop
-/// is preserved.
-fn normalize_lexical(path: &Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// True when `specifier`, resolved relative to the importer, lands inside the

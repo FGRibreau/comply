@@ -1315,15 +1315,24 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
+            std::path::Component::ParentDir => pop_parent(&mut out),
             other => out.push(other.as_os_str()),
         }
     }
     out
+}
+
+/// Drops the last name of `out`.
+/// A climb above it stays.
+fn pop_parent(out: &mut PathBuf) {
+    match out.components().next_back() {
+        Some(std::path::Component::Normal(_)) => {
+            out.pop();
+        }
+        // A root has no parent: `/..` is `/`.
+        Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+        _ => out.push(".."),
+    }
 }
 
 /// True when `specifier`, resolved relative to `importer`, lands inside a
@@ -1831,6 +1840,24 @@ pub fn is_framework_entry_point(path: &Path, project: &ProjectCtx) -> bool {
 mod aux_path_tests {
     use super::*;
     use std::path::PathBuf;
+
+    // An escape by two levels once folded back inside.
+    #[test]
+    fn each_climb_above_the_start_is_kept() {
+        let cases = [
+            ("../../x", "../../x"),
+            ("web/../../../x.json", "../../x.json"),
+            ("a/./b/../c", "a/c"),
+            ("/a/../../x", "/x"),
+        ];
+        for (path, normal) in cases {
+            assert_eq!(
+                normalize_lexical(Path::new(path)),
+                PathBuf::from(normal),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn exact_config_basename_is_config_file() {

@@ -4,7 +4,8 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::index_view::exists;
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
-use std::path::{Component, Path, PathBuf};
+use crate::rules::path_utils::normalize_lexical;
+use std::path::Path;
 use std::sync::Arc;
 
 // `.mts`/`.cts` are probed because TypeScript ESM (`"module": "NodeNext"` /
@@ -42,27 +43,6 @@ const DECL_EXTS: &[&str] = &["d.ts", "d.mts", "d.cts"];
 
 fn is_relative_path(spec: &str) -> bool {
     spec.starts_with("./") || spec.starts_with("../")
-}
-
-/// Resolve a path lexically — collapse `.`/`..` segments by string surgery
-/// without touching the filesystem, since the target may not exist (the import
-/// could point above the scanned tree). `..` pops the last normal segment;
-/// a `..` with nothing left to pop is preserved so escaping the base stays
-/// observable to the caller.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// Whether the import resolves to a location comply can verify on disk: the

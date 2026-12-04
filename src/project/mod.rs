@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::files::SourceFile;
 use crate::frameworks::FrameworkDef;
+use crate::rules::path_utils::normalize_lexical;
 
 pub mod eslint_ignore;
 pub mod generated_shape_index;
@@ -1875,8 +1876,8 @@ fn quoted_string_literals(text: &str) -> impl Iterator<Item = &str> {
 /// `global-setup.ts` target; also handles a directory specifier resolving to its
 /// `index` file.
 fn specifier_resolves_to(config_dir: &Path, spec: &str, target: &Path) -> bool {
-    let resolved = lexical_normalize(&config_dir.join(spec));
-    let target = lexical_normalize(target);
+    let resolved = normalize_lexical(&config_dir.join(spec));
+    let target = normalize_lexical(target);
     let resolved_stem = strip_module_extension(&resolved);
     let target_stem = strip_module_extension(&target);
     resolved == target || resolved_stem == target_stem || resolved_stem.join("index") == target_stem
@@ -1891,26 +1892,6 @@ fn alias_suffix<'a>(key: &str, spec: &'a str) -> Option<&'a str> {
         Some(prefix) => spec.strip_prefix(prefix),
         None => (key == spec).then_some(""),
     }
-}
-
-/// `path` with `.` components dropped and `..` components collapsed against the
-/// preceding segment, without touching the filesystem. Lets a config specifier
-/// (`'./global-setup.ts'`) compare equal to the target's stored path
-/// (`<dir>/global-setup.ts`), whose components carry no `.`/`..`.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// The fixed directory prefix of a tsconfig `include` entry: everything before
@@ -4980,7 +4961,7 @@ impl ProjectCtx {
     ///
     /// [`is_script_entry_file`]: ProjectCtx::is_script_entry_file
     pub fn is_config_referenced_entry_file(&self, path: &Path) -> bool {
-        let target = lexical_normalize(path);
+        let target = normalize_lexical(path);
         self.project_root
             .iter()
             .chain(self.workspace_roots.iter())
@@ -4990,7 +4971,7 @@ impl ProjectCtx {
             .any(|(dir, pkg)| {
                 pkg.config_referenced_files
                     .iter()
-                    .any(|entry| lexical_normalize(&dir.join(entry)) == target)
+                    .any(|entry| normalize_lexical(&dir.join(entry)) == target)
             })
     }
 
@@ -5909,14 +5890,14 @@ impl ProjectCtx {
             return vec![config_dir];
         };
         if let Some(root_dir) = tsc.root_dir.as_ref() {
-            return vec![lexical_normalize(&config_dir.join(root_dir))];
+            return vec![normalize_lexical(&config_dir.join(root_dir))];
         }
         let Some(entries) = tsc.include.as_ref() else {
             return vec![config_dir];
         };
         let mut roots: Vec<PathBuf> = Vec::new();
         for entry in entries {
-            let candidate = lexical_normalize(&config_dir.join(include_fixed_prefix(entry)));
+            let candidate = normalize_lexical(&config_dir.join(include_fixed_prefix(entry)));
             // An `include` entry naming a single file (`src/index.ts`) points at
             // its directory; one naming a path the checkout does not hold — a
             // directory left behind in the config — names no root.
@@ -5974,7 +5955,7 @@ impl ProjectCtx {
         }
         let declared = manifest_dir.join(entry_rel);
         if crate::index_view::is_file(&declared) {
-            return lexical_normalize(&declared) == target;
+            return normalize_lexical(&declared) == target;
         }
         // Anchor the tsconfig lookup on the manifest, not on the artifact path:
         // the artifact's directory need not exist.
@@ -6004,7 +5985,7 @@ impl ProjectCtx {
         self.typescript_source_roots(&probe).iter().any(|root| {
             TS_SOURCE_EXTENSIONS.iter().any(|ext| {
                 let candidate = root.join(format!("{base_str}.{ext}"));
-                crate::index_view::is_file(&candidate) && lexical_normalize(&candidate) == target
+                crate::index_view::is_file(&candidate) && normalize_lexical(&candidate) == target
             })
         })
     }
@@ -6038,7 +6019,7 @@ impl ProjectCtx {
     /// [`declared_entry_produces`]: ProjectCtx::declared_entry_produces
     /// [`is_source_root_index`]: ProjectCtx::is_source_root_index
     pub fn is_declared_entry_source(&self, path: &Path) -> bool {
-        let target = lexical_normalize(path);
+        let target = normalize_lexical(path);
         if self.is_source_root_index(&target) {
             return true;
         }
@@ -12323,7 +12304,7 @@ model Envelope {
         // The empty prefix means the config directory itself: joining it must not
         // leave a trailing separator behind.
         assert_eq!(
-            lexical_normalize(&Path::new("/a/b").join(include_fixed_prefix("**/*"))),
+            normalize_lexical(&Path::new("/a/b").join(include_fixed_prefix("**/*"))),
             PathBuf::from("/a/b")
         );
     }
