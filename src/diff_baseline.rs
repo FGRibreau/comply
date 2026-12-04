@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::files::Language;
 use crate::project::ProjectCtx;
+use crate::project::import_index::ImportedSymbol;
 
 /// Longest wait for one `git` call.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -170,8 +171,8 @@ impl<'s> Base<'s> {
         Ok(new_or_grew(family, cand, &head_source, old, &base_source))
     }
 
-    /// True when the diff adds an importer of the module.
-    /// An import line inside the diff counts as added.
+    /// True when the module gained importers since the base.
+    /// Base fan-in: head, less added importers, plus removed ones.
     fn fan_in_grew(&mut self, cand: &Diagnostic) -> Result<bool> {
         let path: &Path = cand.path.as_ref();
         if self.source(path)?.is_none() {
@@ -181,22 +182,36 @@ impl<'s> Base<'s> {
         let module = index.canonical(&self.scope.root.join(path));
         let root = std::fs::canonicalize(self.scope.root)
             .unwrap_or_else(|_| self.scope.root.to_path_buf());
-        let changed = self.scope.changed;
-        let imports_module = |import: &crate::project::import_index::ImportedSymbol| {
-            import.source_path.as_deref() == Some(module.as_path())
+        let imports_module = |imports: &[ImportedSymbol]| {
+            imports
+                .iter()
+                .any(|import| import.source_path.as_deref() == Some(module.as_path()))
         };
-        Ok(index.get_importers(&module).into_iter().any(|importer| {
-            let lines = importer
-                .strip_prefix(&root)
-                .ok()
-                .and_then(|relative| changed.get(relative));
-            lines.is_some_and(|lines| {
-                index
-                    .get_imports(importer)
-                    .iter()
-                    .any(|import| imports_module(import) && lines.contains(&import.line))
-            })
-        }))
+        let (mut added, mut removed) = (0_usize, 0_usize);
+        for (now, before) in self.changed_files()? {
+            let is_importer = imports_module(index.get_imports(&root.join(&now)));
+            // Base text resolves at its old path, against head files.
+            let was_importer = match (before, self.source(&now)?) {
+                (Some(old), Some(text)) => {
+                    imports_module(&index.imports_of(&root.join(old), &text))
+                }
+                (None, _) | (Some(_), None) => false,
+            };
+            match (is_importer, was_importer) {
+                (true, false) => added = added.saturating_add(1),
+                (false, true) => removed = removed.saturating_add(1),
+                (true, true) | (false, false) => {}
+            }
+        }
+        let head = index.importer_count(&module);
+        let base = head.saturating_sub(added).saturating_add(removed);
+        Ok(head > base)
+    }
+
+    /// Each file the diff changes, with its base path.
+    /// A deleted file keeps its path. An added one has none.
+    fn changed_files(&mut self) -> Result<Vec<(PathBuf, Option<PathBuf>)>> {
+        Ok(self.renames()?.clone().into_iter().collect())
     }
 
     /// True unless the base held both copies of the block.
@@ -252,15 +267,20 @@ impl<'s> Base<'s> {
     /// The path the file at `path` had in the base.
     /// `None` when the diff adds it.
     fn base_path(&mut self, path: &Path) -> Result<Option<PathBuf>> {
+        Ok(match self.renames()?.get(path) {
+            Some(old) => old.clone(),
+            None => Some(path.to_path_buf()),
+        })
+    }
+
+    /// The diff's files: each head path to its base path.
+    /// Listed by `git` once.
+    fn renames(&mut self) -> Result<&FxHashMap<PathBuf, Option<PathBuf>>> {
         if self.renames.is_none() {
             let listing = self.git(&diff_args(self.scope.mode, &["--name-status", "-z"]))?;
             self.renames = Some(parse_renames(&listing));
         }
-        let renames = self.renames.as_ref();
-        Ok(match renames.and_then(|map| map.get(path)) {
-            Some(old) => old.clone(),
-            None => Some(path.to_path_buf()),
-        })
+        Ok(self.renames.get_or_insert_default())
     }
 
     /// The diff's hunks of the file at `path`, read once.

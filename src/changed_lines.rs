@@ -1148,6 +1148,123 @@ diff --git a/x.rs b/x.rs
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Why `--staged --diff-only` misjudges the hub after `edits`.
+    /// An edit without text deletes the file.
+    fn fan_in_failure(
+        base: &[(String, String)],
+        edits: &[(&str, Option<String>)],
+        should_stay: bool,
+    ) -> Option<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, source) in base {
+            std::fs::write(root.join(name), source).unwrap();
+        }
+        let author = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &[&author[..], &["commit", "-qm", "base"]].concat());
+        let mut head = base.to_vec();
+        for (name, source) in edits {
+            match source {
+                Some(text) => {
+                    std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+                    set_file(&mut head, name, text.clone());
+                }
+                None => {
+                    head.retain(|(file, _)| file != name);
+                    std::fs::remove_file(root.join(name)).unwrap();
+                }
+            }
+        }
+        let (mut found, project) = lint_files(&root, "god-module", &head);
+        git_in(&root, &["add", "-A"]);
+        let diff = git_in(
+            &root,
+            &["diff", "--cached", "-M", "--unified=0", "--no-color"],
+        );
+        let changed = parse_unified_diff(&diff);
+        for d in &mut found {
+            d.path = Arc::from(d.path.strip_prefix(&root).unwrap());
+        }
+        retain_in_diff(&mut found, &changed, &root);
+        let is_hub = |d: &Diagnostic| &*d.path == Path::new("hub.ts");
+        let Some(cand) = found.iter().find(|d| is_hub(d)) else {
+            return Some("no finding kept on the hub".to_owned());
+        };
+        if diag_in_diff(cand, &changed) {
+            return Some("the diff changes the anchor line".to_owned());
+        }
+        let config = crate::config::Config::default();
+        let scope = crate::diff_baseline::Scope {
+            mode: &ScanMode::Staged,
+            changed: &changed,
+            root: &root,
+            config: &config,
+            project: &project,
+        };
+        if let Err(error) = crate::diff_baseline::drop_old_debt(&mut found, &scope) {
+            return Some(error.to_string());
+        }
+        let kept = found.iter().any(is_hub);
+        (kept != should_stay).then(|| format!("kept {kept}, expected {should_stay}"))
+    }
+
+    /// Under `--diff-only`, a god module stays when its fan-in grew.
+    /// Base fan-in: head, less added importers, plus removed ones.
+    #[test]
+    fn a_god_module_stays_when_its_net_fan_in_grows() {
+        let importer = |name: &str| {
+            let exports = lines(8, |i| format!("export const {name}_{i} = {i};\n"));
+            format!("import {{ x }} from './hub';\nx();\n{exports}")
+        };
+        let mut base = vec![(
+            "hub.ts".to_string(),
+            "export function x() {\n  return 1;\n}\n".to_string(),
+        )];
+        base.extend((0..12).map(|i| (format!("u{i}.ts"), importer(&format!("u{i}")))));
+        base.push(("v.ts".to_string(), "export const v = 1;\n".to_string()));
+        let imports_hub = "import { x } from './hub';\nx();\nexport const v = 1;\n".to_string();
+        let gone = importer("u0").replacen("import { x } from './hub';\nx();\n", "", 1);
+        let one_more_name = importer("u0").replacen("{ x }", "{ x, y }", 1);
+        let moved = one_more_name.replacen("./hub", "../hub", 1);
+        // The hub's last line changes. Its finding is a candidate.
+        let hub = (
+            "hub.ts",
+            Some("export function x() {\n  return 1;\n} \n".to_string()),
+        );
+        let cases = [
+            (
+                "importers swapped",
+                vec![
+                    ("u0.ts", Some(gone.clone())),
+                    ("v.ts", Some(imports_hub.clone())),
+                ],
+                false,
+            ),
+            (
+                "a name added to an import",
+                vec![("u0.ts", Some(one_more_name))],
+                false,
+            ),
+            ("a new importer", vec![("v.ts", Some(imports_hub))], true),
+            ("an importer removed", vec![("u0.ts", Some(gone))], false),
+            (
+                "an importer moved to another directory",
+                vec![("u0.ts", None), ("sub/w0.ts", Some(moved))],
+                false,
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(label, mut edits, should_stay)| {
+                edits.push(hub.clone());
+                fan_in_failure(&base, &edits, should_stay).map(|why| format!("{label}: {why}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[test]
     fn normalise_path_strips_repo_root() {
         let got = normalise_path(Path::new("/repo/src/f.rs"), Path::new("/repo"));
