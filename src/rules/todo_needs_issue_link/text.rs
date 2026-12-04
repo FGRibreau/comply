@@ -37,7 +37,7 @@ struct Line<'a> {
 }
 
 /// Find a TODO/FIXME/HACK marker inside a comment on `line`.
-/// Returns `(marker, rest_of_line_after_marker)` if found.
+/// Returns the marker and the comment text after it.
 ///
 /// Markers in strings or code spans are skipped.
 fn find_marker_in_comment<'a>(
@@ -62,9 +62,20 @@ fn find_marker_in_comment<'a>(
             let is_in_code_span = !after[..pos].matches('`').count().is_multiple_of(2);
             let at = line.start.saturating_add(comment_start).saturating_add(pos);
             let is_marker = !is_in_code_span && mask.covers(at);
-            is_marker.then(|| (*marker, &after[pos..][marker.len()..]))
+            let rest = || within_comment(&after[pos..][marker.len()..], at.saturating_add(marker.len()), mask);
+            is_marker.then(|| (*marker, rest()))
         })
     })
+}
+
+/// `rest` cut where its comment ends.
+/// It starts at byte `at` of the file.
+fn within_comment<'a>(rest: &'a str, at: usize, mask: &CommentMask) -> &'a str {
+    let end = rest
+        .char_indices()
+        .find(|(offset, _)| !mask.covers(at.saturating_add(*offset)))
+        .map_or(rest.len(), |(offset, _)| offset);
+    &rest[..end]
 }
 
 /// Check whether `rest` (text after the marker) contains an issue reference.
@@ -487,6 +498,13 @@ mod tests {
     fn string_line_does_not_continue_block() {
         // A reference inside a string is no comment.
         let src = "const s = 1; /* TODO: fix */ const t = `\n// see #12\n`;\n";
+        assert_eq!(run_at("t.ts", src).len(), 1);
+    }
+
+    // Code after the comment holds no reference.
+    #[test]
+    fn a_reference_past_the_comment_end_does_not_link() {
+        let src = "/* TODO: dark mode */ const c = \"#333\";\n";
         assert_eq!(run_at("t.ts", src).len(), 1);
     }
 }
