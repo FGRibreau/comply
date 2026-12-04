@@ -2,18 +2,18 @@
 //! The archive must match its sha512 before extraction.
 //! Each extracted file must match its sha256, every run.
 
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256, Sha512};
 
 use super::Pinned;
 use crate::output::path_line;
-use crate::toolchain::ToolchainError;
+use crate::toolchain::{LockGap, ToolchainError, wait_for_lock};
 
 /// The only registry comply downloads from.
 const REGISTRY: &str = "https://registry.npmjs.org";
@@ -32,9 +32,6 @@ const MAX_DEPTH: usize = 16;
 
 /// How long a run waits for another run's download.
 const LOCK_WAIT: Duration = Duration::from_secs(DOWNLOAD_SECS.saturating_add(60));
-
-/// How often a waiting run retries the lock.
-const LOCK_POLL: Duration = Duration::from_millis(200);
 
 /// The caller's proxy and certificate settings, which curl keeps.
 const CURL_VARS: [&str; 9] = [
@@ -167,32 +164,36 @@ fn remove_stale(path: &Path) -> Result<(), ToolchainError> {
 }
 
 /// Holds `path` locked until the file drops.
-/// A system without locks skips this. The rename still settles races.
-fn lock(path: &Path, pinned: &Pinned) -> Result<File, ToolchainError> {
+/// Without locks, a parallel download may fail.
+/// The next run then downloads again.
+fn lock(path: &Path, pinned: &Pinned) -> Result<Option<File>, ToolchainError> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
         .map_err(|err| unreadable(path, &err))?;
-    let deadline = Instant::now().checked_add(LOCK_WAIT);
-    loop {
-        match file.try_lock() {
-            Ok(()) | Err(TryLockError::Error(_)) => return Ok(file),
-            Err(TryLockError::WouldBlock) => {}
+    match wait_for_lock(&file, File::try_lock, LOCK_WAIT) {
+        Ok(()) => Ok(Some(file)),
+        Err(LockGap::Busy) => Err(ToolchainError::Unusable {
+            what: format!(
+                "another comply run has held {} for {} seconds, downloading {} {}",
+                path_line(path),
+                LOCK_WAIT.as_secs(),
+                pinned.name,
+                pinned.version
+            ),
+        }),
+        Err(LockGap::Unsupported(err)) => {
+            crate::output::warn(&format!(
+                "{} cannot be locked ({err}). A parallel comply run may fail \
+                 to download {}; run it again",
+                path_line(path),
+                pinned.name
+            ));
+            Ok(None)
         }
-        if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
-            return Err(ToolchainError::Unusable {
-                what: format!(
-                    "another comply run has held {} for {} seconds, downloading {} {}",
-                    path_line(path),
-                    LOCK_WAIT.as_secs(),
-                    pinned.name,
-                    pinned.version
-                ),
-            });
-        }
-        std::thread::sleep(LOCK_POLL);
+        Err(LockGap::Failed(err)) => Err(unreadable(path, &err)),
     }
 }
 

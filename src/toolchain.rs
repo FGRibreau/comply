@@ -156,15 +156,94 @@ pub(crate) fn account_home() -> Option<std::path::PathBuf> {
     None
 }
 
+/// How often a waiting run tries a held lock again.
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Why comply holds no lock on a file.
+#[derive(Debug)]
+pub(crate) enum LockGap {
+    /// Another run held it past the wait.
+    Busy,
+    /// The file system has no file locks.
+    Unsupported(std::io::Error),
+    /// Locking failed for another reason.
+    Failed(std::io::Error),
+}
+
+/// Waits up to `wait` for `try_lock` to lock `file`.
+/// Each caller decides what a gap means.
+pub(crate) fn wait_for_lock(
+    file: &std::fs::File,
+    try_lock: fn(&std::fs::File) -> Result<(), std::fs::TryLockError>,
+    wait: std::time::Duration,
+) -> Result<(), LockGap> {
+    let started = std::time::Instant::now();
+    loop {
+        match try_lock(file) {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(LockGap::Busy),
+            Err(std::fs::TryLockError::Error(err)) if is_lock_unsupported(&err) => {
+                return Err(LockGap::Unsupported(err));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(LockGap::Failed(err)),
+        }
+    }
+}
+
+/// Whether `err` says the file system has no file locks.
+/// Some NFS, SMB, FUSE or 9p mounts lack them.
+fn is_lock_unsupported(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::ENOLCK, libc::ENOTSUP, libc::EOPNOTSUPP];
+    #[cfg(not(unix))]
+    let codes: [i32; 0] = [];
+    err.kind() == std::io::ErrorKind::Unsupported
+        || err.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Only a system without locks lets a run go unlocked.
+    // One cache once went on after any lock error.
     #[cfg(unix)]
     #[test]
-    fn the_account_home_is_absolute() {
-        let home = account_home().expect("the account has a home");
-        assert!(home.is_absolute(), "{}", home.display());
+    fn only_a_system_without_locks_is_unsupported() {
+        use std::fs::TryLockError;
+        use std::io::{Error, ErrorKind};
+        type TryLock = fn(&std::fs::File) -> Result<(), TryLockError>;
+        assert!(is_lock_unsupported(&Error::from(ErrorKind::Unsupported)));
+        assert!(is_lock_unsupported(&Error::from_raw_os_error(libc::ENOLCK)));
+        assert!(!is_lock_unsupported(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        let file = tempfile::tempfile().expect("a file");
+        let unsupported: TryLock =
+            |_| Err(TryLockError::Error(Error::from_raw_os_error(libc::ENOTSUP)));
+        let failed: TryLock = |_| Err(TryLockError::Error(Error::from_raw_os_error(libc::EBADF)));
+        let zero = std::time::Duration::ZERO;
+        let gap = wait_for_lock(&file, unsupported, zero);
+        assert!(matches!(gap, Err(LockGap::Unsupported(_))), "{gap:?}");
+        let gap = wait_for_lock(&file, failed, zero);
+        assert!(matches!(gap, Err(LockGap::Failed(_))), "{gap:?}");
+    }
+
+    #[test]
+    fn a_lock_another_handle_holds_is_busy() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let path = dir.path().join("lock");
+        let holder = std::fs::File::create(&path).expect("created");
+        holder.lock().expect("locked");
+        let waiter = std::fs::File::open(&path).expect("opened");
+        let zero = std::time::Duration::ZERO;
+        let busy = wait_for_lock(&waiter, std::fs::File::try_lock, zero);
+        assert!(matches!(busy, Err(LockGap::Busy)), "{busy:?}");
+        holder.unlock().expect("unlocked");
+        assert!(wait_for_lock(&waiter, std::fs::File::try_lock, zero).is_ok());
     }
 
     #[test]

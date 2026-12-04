@@ -4,9 +4,9 @@
 //! Only a run holding it alone purges.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::toolchain::ToolchainError;
+use crate::toolchain::{LockGap, ToolchainError, wait_for_lock};
 
 /// How long a run waits for another run's purge.
 const CACHE_LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -35,49 +35,26 @@ pub(super) fn lock_cache(
         .write(true)
         .open(&path)
         .map_err(|err| unusable(&err))?;
-    match lock.try_lock() {
+    match wait_for_lock(&lock, std::fs::File::try_lock, Duration::ZERO) {
         Ok(()) => {
             purge_unused(cache, dir);
             lock.unlock().map_err(|err| unusable(&err))?;
         }
-        Err(std::fs::TryLockError::Error(err)) if is_lock_unsupported(&err) => {
-            return Ok(run_unlocked(&path, &err));
-        }
-        Err(_) => {
-            // A busy cache skips the purge; the loop waits.
-        }
+        // A busy cache skips the purge.
+        Err(LockGap::Busy) => {}
+        Err(LockGap::Unsupported(err)) => return Ok(run_unlocked(&path, &err)),
+        Err(LockGap::Failed(err)) => return Err(unusable(&err)),
     }
-    let started = Instant::now();
-    loop {
-        match lock.try_lock_shared() {
-            Ok(()) => return Ok(Some(lock)),
-            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < CACHE_LOCK_WAIT => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(unusable(&format_args!(
-                    "another comply run held it past {} s. Wait for that run, \
-                     or point XDG_CACHE_HOME at a local disk",
-                    CACHE_LOCK_WAIT.as_secs()
-                )));
-            }
-            Err(std::fs::TryLockError::Error(err)) if is_lock_unsupported(&err) => {
-                return Ok(run_unlocked(&path, &err));
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(unusable(&err)),
-        }
+    match wait_for_lock(&lock, std::fs::File::try_lock_shared, CACHE_LOCK_WAIT) {
+        Ok(()) => Ok(Some(lock)),
+        Err(LockGap::Busy) => Err(unusable(&format_args!(
+            "another comply run held it past {} s. Wait for that run, \
+             or point XDG_CACHE_HOME at a local disk",
+            CACHE_LOCK_WAIT.as_secs()
+        ))),
+        Err(LockGap::Unsupported(err)) => Ok(run_unlocked(&path, &err)),
+        Err(LockGap::Failed(err)) => Err(unusable(&err)),
     }
-}
-
-/// Whether `err` says the file system has no file locks.
-/// Some NFS, SMB, FUSE or 9p mounts lack them.
-pub(super) fn is_lock_unsupported(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    let codes = [libc::ENOLCK, libc::ENOTSUP, libc::EOPNOTSUPP];
-    #[cfg(not(unix))]
-    let codes: [i32; 0] = [];
-    err.kind() == std::io::ErrorKind::Unsupported
-        || err.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 /// Warns once that the cache runs unlocked.
@@ -137,21 +114,5 @@ pub(crate) fn user_cache_dir() -> Result<PathBuf, ToolchainError> {
                    private cache for its tools, clippy.toml and unit records. Set HOME"
                 .to_owned(),
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A mount without locks runs unlocked; other failures refuse.
-    #[test]
-    fn only_a_file_system_without_locks_runs_unlocked() {
-        use std::io::{Error, ErrorKind};
-        assert!(is_lock_unsupported(&Error::from(ErrorKind::Unsupported)));
-        #[cfg(unix)]
-        assert!(is_lock_unsupported(&Error::from_raw_os_error(libc::ENOLCK)));
-        let denied = Error::from(ErrorKind::PermissionDenied);
-        assert!(!is_lock_unsupported(&denied));
     }
 }

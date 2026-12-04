@@ -7,15 +7,14 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::TryLockError;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::schema::CargoMessage;
 use crate::output::path_line;
-use crate::toolchain::ToolchainError;
+use crate::toolchain::{LockGap, ToolchainError, wait_for_lock};
 
 /// The record's file, in this root's directory of comply's cache.
 const RECORD: &str = "units.json";
@@ -165,10 +164,8 @@ impl Provenance {
     }
 
     /// Records the digests this root's pass left.
+    /// Without a lock, only [`Provenance::save`] skips them.
     fn note(&mut self, digests: BTreeMap<String, String>) {
-        if self.lock.is_none() {
-            return;
-        }
         for (file, digest) in digests {
             self.noted.insert(file.clone());
             self.units.insert(file, digest);
@@ -373,30 +370,22 @@ fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
         .write(true)
         .open(&path)
         .map_err(|err| unusable(&err))?;
-    let started = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::WouldBlock) if started.elapsed() < super::CLIPPY_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(unusable(&format_args!(
-                    "another comply run held it past {} s",
-                    super::CLIPPY_TIMEOUT.as_secs()
-                ))
-                .into());
-            }
-            Err(TryLockError::Error(err)) if super::cache::is_lock_unsupported(&err) => {
-                crate::output::warn(&format!(
-                    "{} cannot be locked ({err}). comply rebuilds this workspace's crates \
-                     on each run. Point CARGO_TARGET_DIR at a local disk",
-                    path_line(&path)
-                ));
-                return Ok(None);
-            }
-            Err(TryLockError::Error(err)) => return Err(unusable(&err).into()),
+    match wait_for_lock(&file, std::fs::File::try_lock, super::CLIPPY_TIMEOUT) {
+        Ok(()) => Ok(Some(file)),
+        Err(LockGap::Busy) => Err(unusable(&format_args!(
+            "another comply run held it past {} s",
+            super::CLIPPY_TIMEOUT.as_secs()
+        ))
+        .into()),
+        Err(LockGap::Unsupported(err)) => {
+            crate::output::warn(&format!(
+                "{} cannot be locked ({err}). comply rebuilds this workspace's crates \
+                 on each run. Point CARGO_TARGET_DIR at a local disk",
+                path_line(&path)
+            ));
+            Ok(None)
         }
+        Err(LockGap::Failed(err)) => Err(unusable(&err).into()),
     }
 }
 
@@ -603,6 +592,21 @@ mod tests {
         assert_eq!(fixture.unvouched(root), 1);
         // A unit cargo just built is never foreign.
         assert_eq!(fixture.foreign(root, &fixture.artifact(false)), 0);
+    }
+
+    // Without a lock, a run vouches for its own passes.
+    // It once rebuilt the same crates on every pass.
+    #[test]
+    fn an_unlocked_run_vouches_for_what_it_built() {
+        let fixture = Fixture::new();
+        let mut provenance = fixture.open(fixture.root.path());
+        provenance.lock = None;
+        let built = fixture.artifact(false);
+        let digests = provenance.digests(&built);
+        provenance.note(digests);
+        let replayed = fixture.artifact(true);
+        let digests = provenance.digests(&replayed);
+        assert!(provenance.unvouched(&replayed, &digests).is_empty());
     }
 
     // The judged agent can write the shared target.
