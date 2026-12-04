@@ -7223,7 +7223,7 @@ fn a_staged_relabel_of_the_deployment_keeps_the_dangling_policy_finding() {
 }
 
 // Helm renders an unquoted template; the field is set.
-// The empty copy shows each rule still fires.
+// The empty and null copies show each rule still fires.
 #[test]
 fn an_unquoted_template_value_sets_its_field() {
     let templated = "apiVersion: apps/v1
@@ -7253,23 +7253,211 @@ spec:
             limits:
               cpu: {{ .Values.cpu }}
               memory: {{ .Values.memory }}
+          securityContext:
+            allowPrivilegeEscalation: {{ .Values.escalate }}
+            runAsNonRoot: {{ .Values.nonRoot }}
+            readOnlyRootFilesystem: {{ .Values.readOnlyRoot }}
+          volumeMounts:
+            - name: host
+              mountPath: /host
+              readOnly: {{ .Values.mountReadOnly }}
+      volumes:
+        - name: host
+          hostPath:
+            path: /var/log
 ";
-    let empty = templated
-        .replace("{{ .Release.Namespace }}", "''")
-        .replace("{{ .Values.cpu }}", "''")
-        .replace("{{ .Values.memory }}", "''")
-        .replace("{{ .Values.maxUnavailable }}", "''");
+    let templates = [
+        "{{ .Release.Namespace }}",
+        "{{ .Values.cpu }}",
+        "{{ .Values.memory }}",
+        "{{ .Values.maxUnavailable }}",
+        "{{ .Values.escalate }}",
+        "{{ .Values.nonRoot }}",
+        "{{ .Values.readOnlyRoot }}",
+        "{{ .Values.mountReadOnly }}",
+    ];
+    let unset = |value: &str| {
+        templates
+            .iter()
+            .fold(templated.to_owned(), |text, template| {
+                text.replace(template, value)
+            })
+    };
+    let (empty, null) = (unset("''"), unset("~"));
     let files = [
         ("templated.yaml", templated),
         ("empty.yaml", empty.as_str()),
+        ("null.yaml", null.as_str()),
     ];
     let rules = [
         "k8s-require-explicit-namespace",
         "k8s-require-resource-limits",
         "k8s-require-resource-requests",
         "k8s-rolling-update-zero-unavailable",
+        "k8s-disallow-privilege-escalation",
+        "k8s-require-run-as-non-root",
+        "k8s-require-read-only-root",
+        "k8s-no-writable-host-mount",
     ];
     for rule in rules {
-        assert_eq!(flagged_files(&files, rule), ["empty.yaml"], "{rule}");
+        let flagged = flagged_files(&files, rule);
+        assert_eq!(flagged, ["empty.yaml", "null.yaml"], "{rule}");
+    }
+}
+
+// kubectl reads each of these as zero.
+#[test]
+fn a_zero_written_otherwise_is_zero_unavailable() {
+    let deployment = |zero: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  \
+             namespace: prod\nspec:\n  strategy:\n    rollingUpdate:\n      \
+             maxUnavailable: {zero}\n"
+        )
+    };
+    let written = ["0%", "00", "0x0", "+0", "1"];
+    let files: Vec<(String, String)> = written
+        .iter()
+        .enumerate()
+        .map(|(at, zero)| (format!("d{at}.yaml"), deployment(zero)))
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let flagged = flagged_files(&files, "k8s-rolling-update-zero-unavailable");
+    assert_eq!(flagged, ["d4.yaml"]);
+}
+
+// kubectl applies each item of a List alone.
+#[test]
+fn a_list_item_is_judged_in_flow_style_and_in_json() {
+    let flow = "apiVersion: v1\nkind: List\nmetadata:\n  namespace: prod\n\
+                items: [{apiVersion: v1, kind: ConfigMap, metadata: {name: c}}]\n";
+    let json = r#"{"apiVersion": "v1", "kind": "List", "items": [
+  {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "prod"}},
+  {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "b", "namespace": "prod"}}]}
+"#;
+    let files = [("flow.yaml", flow), ("list.json", json)];
+    let found = findings(&files, "k8s-require-explicit-namespace");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("flow.yaml:"), "{found:?}");
+}
+
+// JSON writes every mapping in flow style.
+#[test]
+fn json_manifests_read_their_selectors_and_data() {
+    let deployment = r#"{"apiVersion": "apps/v1", "kind": "Deployment",
+ "metadata": {"name": "web", "namespace": "prod"},
+ "spec": {"selector": {"matchLabels": {"app": "web"}},
+  "template": {"metadata": {"labels": {"app": "api"}},
+   "spec": {"containers": [{"name": "web", "image": "web:1"}]}}}}
+"#;
+    let secret = r#"{"apiVersion": "v1", "kind": "Secret",
+ "metadata": {"name": "s", "namespace": "prod"}, "data": {"password": "cGFzcw=="}}
+"#;
+    let config = r#"{"apiVersion": "v1", "kind": "ConfigMap",
+ "metadata": {"name": "c", "namespace": "prod"}, "data": {"DB_PASSWORD": "x"}}
+"#;
+    let files = [
+        ("deploy.json", deployment),
+        ("secret.json", secret),
+        ("cm.json", config),
+    ];
+    let expected = [
+        ("k8s-mismatching-selector", "deploy.json"),
+        ("k8s-no-plaintext-secret-in-git", "secret.json"),
+        ("k8s-no-secrets-in-configmap", "cm.json"),
+    ];
+    for (rule, file) in expected {
+        assert_eq!(flagged_files(&files, rule), [file], "{rule}");
+    }
+}
+
+/// A pod in `default` running as `account`.
+fn json_pod(account: &str) -> String {
+    format!(
+        "{{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"metadata\": {{\"name\": \"{account}\", \
+         \"namespace\": \"default\"}}, \"spec\": {{\"serviceAccountName\": \"{account}\", \
+         \"containers\": [{{\"name\": \"c\", \"image\": \"i:1\"}}]}}}}\n"
+    )
+}
+
+// The index holds JSON objects too.
+#[test]
+fn a_service_account_written_in_json_exists() {
+    let cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: default\n";
+    let sa = r#"{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "api", "namespace": "default"}}
+"#;
+    let (known, unknown) = (json_pod("api"), json_pod("missing"));
+    let files = [
+        ("cm.yaml", cm),
+        ("sa.json", sa),
+        ("pod.json", known.as_str()),
+        ("other.json", unknown.as_str()),
+    ];
+    let flagged = flagged_files(&files, "k8s-non-existent-service-account");
+    assert_eq!(flagged, ["other.json"]);
+}
+
+// Helm renders both spellings of a template alike.
+#[test]
+fn a_template_namespace_matches_quoted_or_not() {
+    let sa = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: api\n  \
+              namespace: \"{{ .Release.Namespace }}\"\n";
+    let deployment = |account: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {account}\n  \
+             namespace: {{{{ .Release.Namespace }}}}\nspec:\n  template:\n    spec:\n      \
+             serviceAccountName: {account}\n      containers:\n        - name: web\n          \
+             image: web:1\n"
+        )
+    };
+    let (known, unknown) = (deployment("api"), deployment("missing"));
+    let files = [
+        ("sa.yaml", sa),
+        ("deploy.yaml", known.as_str()),
+        ("other.yaml", unknown.as_str()),
+    ];
+    let flagged = flagged_files(&files, "k8s-non-existent-service-account");
+    assert_eq!(flagged, ["other.yaml"]);
+}
+
+// kubectl reads each of these items as a plain string.
+#[test]
+fn rbac_and_capability_items_read_as_kubectl_reads_them() {
+    let role = |verbs: &str| {
+        format!(
+            "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: r\n  \
+             namespace: prod\nrules:\n  - apiGroups: [\"\"]\n    resources: [pods, secrets]\n    \
+             verbs: {verbs}\n"
+        )
+    };
+    let pod = |drop: &str| {
+        format!(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: prod\nspec:\n  \
+             containers:\n    - name: c\n      image: i:1\n      securityContext:\n        \
+             capabilities:\n          drop: {drop}\n"
+        )
+    };
+    let texts = [
+        ("star.yaml", role(r#"["\x2a"]"#)),
+        ("create.yaml", role(r#"[!!str "create"]"#)),
+        ("read.yaml", role(r#"[&verb "get"]"#)),
+        ("drops.yaml", pod("[!!str ALL]")),
+        ("keeps.yaml", pod("[NET_RAW]")),
+    ];
+    let files: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(name, text)| (*name, text.as_str()))
+        .collect();
+    let expected = [
+        ("k8s-rbac-no-wildcard-verbs", "star.yaml"),
+        ("k8s-rbac-no-create-pods", "create.yaml"),
+        ("k8s-rbac-no-secret-access", "read.yaml"),
+        ("k8s-require-drop-all-caps", "keeps.yaml"),
+    ];
+    for (rule, file) in expected {
+        assert_eq!(flagged_files(&files, rule), [file], "{rule}");
     }
 }

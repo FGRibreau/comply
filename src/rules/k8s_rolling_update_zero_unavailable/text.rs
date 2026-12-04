@@ -21,7 +21,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         .and_then(|m| y::find_pair(m, source, "maxUnavailable"));
     match pair {
         Some(pair_node) => {
-            let is_zero = y::pair_scalar_value(pair_node, source).as_deref() == Some("0");
+            let text = y::pair_scalar_value(pair_node, source);
+            let is_zero = text.as_deref().is_some_and(is_zero_amount);
             // A template is judged once rendered.
             if !is_zero && !y::is_templated(pair_node, source) {
                 diagnostics.push(Diagnostic::at_node(
@@ -42,6 +43,15 @@ crate::ast_check! { |node, source, ctx, diagnostics|
                 Severity::Error,
             ));
         }
+    }
+}
+
+/// Whether `text` reads as a zero count or percent.
+/// A percent is decimal. A count reads as YAML 1.1 does.
+fn is_zero_amount(text: &str) -> bool {
+    match text.strip_suffix('%') {
+        Some(percent) => percent.parse::<i64>() == Ok(0),
+        None => y::yaml_int(text) == Some(0),
     }
 }
 

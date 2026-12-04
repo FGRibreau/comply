@@ -6,7 +6,7 @@
 //! parses every YAML file once and exposes name/label lookup tables.
 //!
 //! How it works:
-//! - `K8sIndex::build(files)` walks every `Language::Yaml` file with
+//! - `K8sIndex::build(files)` walks every YAML and JSON file with
 //!   tree-sitter-yaml. Multi-document YAML is supported — each
 //!   `document` child of the root `stream` is inspected independently.
 //! - For each k8s manifest (mapping with both `apiVersion` and `kind`):
@@ -23,7 +23,7 @@
 //!   need to test "does any workload's labels match all keys/values in
 //!   this selector?" call `has_pods_matching`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -62,14 +62,15 @@ pub struct K8sIndex {
 }
 
 impl K8sIndex {
-    /// Parse every `Language::Yaml` file in `files` and build the index.
-    /// Non-YAML files are ignored. Files that fail to parse contribute
-    /// nothing — they neither error nor populate entries.
+    /// Index every YAML and JSON file of `files`.
+    /// Other files are ignored.
+    /// A file that fails to parse adds nothing.
+    /// It raises no error.
     #[must_use]
     pub fn build(files: &[&SourceFile]) -> Self {
         let per_file: Vec<FileExtract> = files
             .par_iter()
-            .filter(|f| matches!(f.language, Language::Yaml))
+            .filter(|f| is_manifest_language(f.language))
             .map_init(Parser::new, |parser, file| extract_for(parser, file))
             .flatten()
             .collect();
@@ -82,8 +83,7 @@ impl K8sIndex {
     pub fn from_sources(sources: &[(PathBuf, Vec<u8>)]) -> Self {
         let per_file: Vec<FileExtract> = sources
             .par_iter()
-            .filter(|(path, _)| Language::from_path(path) == Some(Language::Yaml))
-            .map(|(_, bytes)| FileExtract::of(bytes))
+            .map(|(path, bytes)| FileExtract::of(path, bytes))
             .collect();
         Self::assemble(per_file)
     }
@@ -111,9 +111,8 @@ impl K8sIndex {
     }
 
     /// True if a resource of `kind` named `name` exists in `namespace`.
-    /// Namespace lookups use the literal string — callers normalise
-    /// missing namespaces to `"default"` themselves (or use
-    /// `default_namespace()`).
+    /// Namespaces compare as literal strings.
+    /// Callers read them through `namespace_of`.
     #[must_use]
     pub fn has_resource(&self, kind: &str, namespace: &str, name: &str) -> bool {
         self.resources
@@ -166,14 +165,6 @@ impl K8sIndex {
             .get(&(namespace.to_string(), name.to_string()))
     }
 
-    /// Default namespace string used when `metadata.namespace` is
-    /// missing. Exposed so rule code can apply the same fallback when
-    /// reading the consuming manifest.
-    #[must_use]
-    pub fn default_namespace() -> &'static str {
-        DEFAULT_NAMESPACE
-    }
-
     /// True when no Kubernetes resources were indexed. Useful for rules
     /// that want to short-circuit in single-file/test contexts.
     #[must_use]
@@ -192,7 +183,7 @@ struct ResourceEntry {
     service_selector: Option<FxHashMap<String, String>>,
 }
 
-/// What one YAML file adds to the index.
+/// What one YAML or JSON file adds to the index.
 /// Two files with equal facts add the same entries.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileExtract {
@@ -200,33 +191,63 @@ pub struct FileExtract {
 }
 
 impl FileExtract {
-    /// The facts of `source`, one YAML file's bytes.
+    /// The facts of `source`, which the file at `path` holds.
     /// Bytes that are not UTF-8 add nothing, as in `build`.
+    /// A file neither YAML nor JSON adds nothing.
     #[must_use]
-    pub fn of(source: &[u8]) -> Self {
-        std::str::from_utf8(source)
-            .ok()
-            .and_then(|text| extract_source(&mut Parser::new(), text))
+    pub fn of(path: &Path, source: &[u8]) -> Self {
+        let language = Language::from_path(path).filter(|language| is_manifest_language(*language));
+        let text = std::str::from_utf8(source).ok();
+        language
+            .zip(text)
+            .and_then(|(language, text)| extract_source(&mut Parser::new(), language, text))
             .unwrap_or_default()
     }
+}
+
+/// Whether files in `language` may hold manifests.
+#[must_use]
+pub fn is_manifest_language(language: Language) -> bool {
+    matches!(language, Language::Yaml | Language::Json)
+}
+
+/// The namespace of `manifest`, `default` when unset.
+/// A template reads as written.
+#[must_use]
+pub fn namespace_of(manifest: Node, source: &[u8]) -> String {
+    y::descend_mapping(manifest, source, &["metadata"])
+        .and_then(|metadata| y::find_pair(metadata, source, "namespace"))
+        .and_then(|pair| y::pair_text(pair, source))
+        .filter(|namespace| !namespace.is_empty())
+        .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned())
 }
 
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<FileExtract> {
     // A staged run reads the index, never the disk.
     let source = crate::index_view::read_to_string(&file.path).ok()?;
-    extract_source(parser, &source)
+    extract_source(parser, file.language, &source)
 }
 
-/// The facts of `source`; `None` when it holds no manifest.
-fn extract_source(parser: &mut Parser, source: &str) -> Option<FileExtract> {
-    // Every k8s manifest requires `apiVersion`; a YAML file without it
-    // (lockfile, CI config) can't contribute resources, so skip the
-    // tree-sitter parse entirely.
-    memchr::memmem::find(source.as_bytes(), b"apiVersion")?;
-    let lang: tree_sitter::Language = tree_sitter_yaml::LANGUAGE.into();
-    parser.set_language(&lang).ok()?;
-    let tree = parser.parse(source.as_bytes(), None)?;
-    Some(extract_from_tree(&tree, source.as_bytes()))
+/// The facts of `source`, a file in `language`.
+/// `None` when it holds no manifest.
+fn extract_source(parser: &mut Parser, language: Language, source: &str) -> Option<FileExtract> {
+    // A manifest names `apiVersion`, maybe through an escape.
+    let bytes = source.as_bytes();
+    let has_key = memchr::memmem::find(bytes, b"apiVersion").is_some();
+    if !has_key && memchr::memchr(b'\\', bytes).is_none() {
+        return None;
+    }
+    let tree = match language {
+        // kubectl reads JSON as the rules do.
+        Language::Json => y::read_json(source).tree?,
+        Language::Yaml => {
+            let grammar: tree_sitter::Language = tree_sitter_yaml::LANGUAGE.into();
+            parser.set_language(&grammar).ok()?;
+            parser.parse(bytes, None)?
+        }
+        _ => return None,
+    };
+    Some(extract_from_tree(&tree, bytes))
 }
 
 /// Walk the YAML stream → document children, extracting one
@@ -258,11 +279,8 @@ fn extract_resource(mapping: Node, source: &[u8]) -> Option<ResourceEntry> {
     let kind = y::manifest_kind(mapping, source)?;
     let metadata = y::descend_mapping(mapping, source, &["metadata"])?;
     let name_pair = y::find_pair(metadata, source, "name")?;
-    let name = y::pair_scalar_value(name_pair, source)?;
-    let namespace = y::find_pair(metadata, source, "namespace")
-        .and_then(|p| y::pair_scalar_value(p, source))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string());
+    let name = y::pair_text(name_pair, source)?;
+    let namespace = namespace_of(mapping, source);
 
     let pod_template_labels = POD_TEMPLATE_KINDS
         .contains(&kind.as_str())
@@ -286,26 +304,10 @@ fn extract_resource(mapping: Node, source: &[u8]) -> Option<ResourceEntry> {
     })
 }
 
-/// Extract every scalar `key: value` pair under a `block_mapping` into
-/// a plain string map. Pairs whose value isn't a scalar (nested
-/// mapping, sequence) are skipped — they aren't valid k8s label
-/// values anyway.
+/// Every scalar pair of `mapping`, as a string map.
+/// A nested value is skipped; no label holds one.
 fn extract_string_map(mapping: Node, source: &[u8]) -> FxHashMap<String, String> {
-    let mut out = FxHashMap::default();
-    let mut cursor = mapping.walk();
-    for child in mapping.named_children(&mut cursor) {
-        if child.kind() != "block_mapping_pair" {
-            continue;
-        }
-        let Some(key) = y::pair_key_text(child, source) else {
-            continue;
-        };
-        let Some(value) = y::pair_scalar_value(child, source) else {
-            continue;
-        };
-        out.insert(key, value);
-    }
-    out
+    y::scalar_pairs(mapping, source).into_iter().collect()
 }
 
 #[cfg(test)]
@@ -318,11 +320,12 @@ mod tests {
     #[test]
     fn facts_move_with_labels_not_with_images() {
         let manifest = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: w\nspec:\n  template:\n    metadata:\n      labels:\n        app: w\n    spec:\n      containers:\n        - image: a:1\n";
-        let facts = FileExtract::of(manifest.as_bytes());
+        let path = Path::new("w.yaml");
+        let facts = FileExtract::of(path, manifest.as_bytes());
         let retagged = manifest.replace("a:1", "a:2");
-        assert_eq!(facts, FileExtract::of(retagged.as_bytes()));
+        assert_eq!(facts, FileExtract::of(path, retagged.as_bytes()));
         let relabelled = manifest.replace("app: w", "app: v");
-        assert_ne!(facts, FileExtract::of(relabelled.as_bytes()));
+        assert_ne!(facts, FileExtract::of(path, relabelled.as_bytes()));
         let sources = [(PathBuf::from("w.yaml"), manifest.as_bytes().to_vec())];
         let index = K8sIndex::from_sources(&sources);
         assert!(index.has_resource("Deployment", "default", "w"));
@@ -443,6 +446,45 @@ mod tests {
         )]);
         assert!(index.has_resource("ServiceAccount", "default", "deployer"));
         assert!(!index.has_resource("ServiceAccount", "prod", "deployer"));
+    }
+
+    // kubectl applies a JSON manifest too.
+    #[test]
+    fn a_json_manifest_is_indexed_with_its_labels() {
+        let json = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+            "spec": {"template": {"metadata": {"labels": {"app": "web"}}}}}"#;
+        let sources = [(PathBuf::from("d.json"), json.as_bytes().to_vec())];
+        let index = K8sIndex::from_sources(&sources);
+        let labels = index
+            .pod_template_labels("default", "web")
+            .expect("indexed");
+        assert_eq!(labels.get("app").map(String::as_str), Some("web"));
+    }
+
+    // Helm renders a template, quoted or not, alike.
+    #[test]
+    fn a_templated_namespace_reads_alike_quoted_or_not() {
+        let template = "{{ .Release.Namespace }}";
+        for namespace in [template.to_owned(), format!("\"{template}\"")] {
+            let manifest = format!(
+                "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: api\n  namespace: {namespace}\n"
+            );
+            let sources = [(PathBuf::from("sa.yaml"), manifest.into_bytes())];
+            let index = K8sIndex::from_sources(&sources);
+            assert!(
+                index.has_resource("ServiceAccount", template, "api"),
+                "{namespace}"
+            );
+        }
+    }
+
+    // An escape can hide the key a prefilter looks for.
+    #[test]
+    fn an_escaped_api_version_key_is_indexed() {
+        let manifest = b"\"api\\x56ersion\": v1\nkind: ServiceAccount\nmetadata:\n  name: api\n";
+        let sources = [(PathBuf::from("sa.yaml"), manifest.to_vec())];
+        let index = K8sIndex::from_sources(&sources);
+        assert!(index.has_resource("ServiceAccount", "default", "api"));
     }
 
     #[test]

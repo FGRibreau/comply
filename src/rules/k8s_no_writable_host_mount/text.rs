@@ -45,7 +45,8 @@ fn volume_mount_is_readonly(pod_spec: tree_sitter::Node, source: &[u8], vol_name
             found_mount = true;
             let ro = y::find_pair(mount_map, source, "readOnly")
                 .map(|p| y::pair_bool_value(p, source));
-            if ro != Some(y::FieldValue::Read(true)) {
+            // A template is judged once rendered.
+            if !matches!(ro, Some(y::FieldValue::Read(true) | y::FieldValue::Templated)) {
                 return false;
             }
         }

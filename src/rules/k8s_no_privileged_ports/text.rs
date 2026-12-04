@@ -14,7 +14,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         let Some(ports) = y::descend_sequence(container, source, &["ports"]) else { continue; };
         for port_map in y::sequence_item_mappings(ports) {
             let cp_pair = y::find_pair(port_map, source, "containerPort");
-            let fault = cp_pair.and_then(|pair| Some((pair, y::int_fault(pair, source, "containerPort", is_privileged)?)));
+            let fault = y::pair_fault(cp_pair, |pair| y::int_fault(pair, source, "containerPort", is_privileged));
             let Some((cp_pair, message)) = fault else { continue; };
             diagnostics.push(Diagnostic::at_node(ctx.path, &cp_pair, super::META.id, message, Severity::Error));
         }

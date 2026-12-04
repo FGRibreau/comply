@@ -121,11 +121,15 @@ fn is_applied_as_is(mapping: tree_sitter::Node, source: &[u8]) -> bool {
 }
 
 /// Whether `mapping` sits under `items` of a top list.
+/// Block and flow styles nest alike.
 fn is_list_item(mapping: tree_sitter::Node, source: &[u8]) -> bool {
-    // Item, sequence, then the block and the pair holding it.
-    let pair = mapping.parent().and_then(|block| block.parent());
-    let pair = pair.and_then(|item| item.parent()).and_then(|sequence| sequence.parent());
-    let Some(pair) = pair.and_then(|block| block.parent()) else {
+    let holder = mapping.parent().filter(y::is_wrapper).and_then(|node| node.parent());
+    let block_item = holder.filter(|node| node.kind() == "block_sequence_item");
+    let sequence = block_item.map_or(holder, |found| found.parent());
+    let is_sequence = |node: &tree_sitter::Node| matches!(node.kind(), "block_sequence" | "flow_sequence");
+    let wrapper = sequence.filter(is_sequence).and_then(|node| node.parent());
+    let is_pair = |node: &tree_sitter::Node| matches!(node.kind(), "block_mapping_pair" | "flow_pair");
+    let Some(pair) = wrapper.filter(y::is_wrapper).and_then(|node| node.parent()).filter(is_pair) else {
         return false;
     };
     let Some(list) = pair.parent().filter(|list| y::is_document_top(*list)) else {
@@ -136,29 +140,21 @@ fn is_list_item(mapping: tree_sitter::Node, source: &[u8]) -> bool {
 }
 
 /// Whether `mapping` lists objects rather than being one.
-/// Only items in block style are judged one by one.
+/// Each item must hold a mapping, in either style.
 fn is_list(mapping: tree_sitter::Node, source: &[u8]) -> bool {
     let is_list_kind = y::manifest_kind(mapping, source).is_some_and(|kind| kind.ends_with("List"));
     let objects = y::descend_sequence(mapping, source, &["items"]);
-    is_list_kind && objects.is_some_and(has_block_mapping_items)
+    is_list_kind && objects.is_some_and(holds_mappings_only)
 }
 
-/// Whether `sequence` is a block sequence of block mappings only.
-fn has_block_mapping_items(sequence: tree_sitter::Node) -> bool {
+/// Whether every item of `sequence` holds a mapping.
+fn holds_mappings_only(sequence: tree_sitter::Node) -> bool {
     let mut cursor = sequence.walk();
-    let is_block = sequence.kind() == "block_sequence";
-    is_block
-        && sequence
-            .named_children(&mut cursor)
-            .filter(|item| item.kind() != "comment")
-            .all(is_block_mapping_item)
-}
-
-/// Whether `item` of a block sequence holds a block mapping.
-fn is_block_mapping_item(item: tree_sitter::Node) -> bool {
-    let mut cursor = item.walk();
-    let block = item.named_children(&mut cursor).find(|node| node.kind() == "block_node");
-    block.and_then(y::as_mapping).is_some()
+    let item_count = sequence
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .count();
+    y::sequence_item_mappings(sequence).len() == item_count
 }
 
 fn has_namespace(manifest: tree_sitter::Node, source: &[u8]) -> bool {

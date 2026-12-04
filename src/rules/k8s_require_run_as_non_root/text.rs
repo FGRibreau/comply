@@ -15,11 +15,11 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
-    if pod_level_run_as_non_root_true(pod_spec, source) {
+    if is_run_as_non_root(pod_spec, source) {
         return;
     }
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !container_run_as_non_root_true(container, source) {
+        if !is_run_as_non_root(container, source) {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,
@@ -31,24 +31,20 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     }
 }
 
-fn pod_level_run_as_non_root_true(pod_spec: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(sec) = y::descend_mapping(pod_spec, source, &["securityContext"]) else {
+/// Whether the `securityContext` of `holder` sets `runAsNonRoot`.
+/// The holder is a pod spec or a container.
+/// A template is judged once rendered.
+fn is_run_as_non_root(holder: tree_sitter::Node, source: &[u8]) -> bool {
+    let Some(sec) = y::descend_mapping(holder, source, &["securityContext"]) else {
         return false;
     };
     let Some(pair) = y::find_pair(sec, source, "runAsNonRoot") else {
         return false;
     };
-    y::pair_bool_value(pair, source) == y::FieldValue::Read(true)
-}
-
-fn container_run_as_non_root_true(container: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(sec) = y::descend_mapping(container, source, &["securityContext"]) else {
-        return false;
-    };
-    let Some(pair) = y::find_pair(sec, source, "runAsNonRoot") else {
-        return false;
-    };
-    y::pair_bool_value(pair, source) == y::FieldValue::Read(true)
+    matches!(
+        y::pair_bool_value(pair, source),
+        y::FieldValue::Read(true) | y::FieldValue::Templated
+    )
 }
 
 

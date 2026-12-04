@@ -1949,3 +1949,74 @@ fn a_judged_name_that_is_not_utf8_is_refused() {
     git(root, &["add", "-A"]);
     gate(root).assert_refused("not UTF-8");
 }
+
+/// The service account `api` in `prod`, in YAML.
+const SA_YAML: &str = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: api\n  \
+                       namespace: prod\n";
+
+/// A pod in `prod` running as `account`, in JSON.
+fn json_pod(account: &str) -> String {
+    format!(
+        "{{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"metadata\": {{\"name\": \"{account}\", \
+         \"namespace\": \"prod\"}}, \"spec\": {{\"serviceAccountName\": \"{account}\", \
+         \"containers\": [{{\"name\": \"c\", \"image\": \"i:1\"}}]}}}}\n"
+    )
+}
+
+// A staged JSON pod reads the objects of its tree.
+#[test]
+fn a_staged_json_pod_finds_its_committed_service_account() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, &[("k8s/sa.yaml", SA_YAML)]);
+    let (known, unknown) = (json_pod("api"), json_pod("missing"));
+    stage(
+        root,
+        &[("k8s/pod.json", &known), ("k8s/other.json", &unknown)],
+    );
+    let verdict = gate(root);
+    let rule = "[k8s-non-existent-service-account]";
+    let flagged: Vec<&str> = verdict
+        .out
+        .lines()
+        .filter(|line| line.contains(rule))
+        .collect();
+    assert_eq!(flagged.len(), 1, "{}", verdict.out);
+    assert!(flagged[0].contains("other.json"), "{}", verdict.out);
+}
+
+/// The service account `name` in `prod`, in JSON.
+fn json_account(name: &str) -> String {
+    format!(
+        "{{\"apiVersion\": \"v1\", \"kind\": \"ServiceAccount\", \
+         \"metadata\": {{\"name\": \"{name}\", \"namespace\": \"prod\"}}}}\n"
+    )
+}
+
+/// A repository whose pod runs as the JSON account `api`.
+fn pod_and_json_account() -> TempDir {
+    let dir = repo();
+    let pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: prod\nspec:\n  \
+               serviceAccountName: api\n  containers:\n    - name: c\n      image: i:1\n";
+    commit(
+        dir.path(),
+        &[("k8s/sa.json", &json_account("api")), ("k8s/pod.yaml", pod)],
+    );
+    dir
+}
+
+// Deleting a JSON object breaks the pod that names it.
+#[test]
+fn a_deleted_json_service_account_is_missed_by_its_pod() {
+    let dir = pod_and_json_account();
+    git(dir.path(), &["rm", "-q", "k8s/sa.json"]);
+    gate(dir.path()).assert_finding("k8s-non-existent-service-account");
+}
+
+// Renaming a JSON object breaks the pod too.
+#[test]
+fn a_renamed_json_service_account_is_missed_by_its_pod() {
+    let dir = pod_and_json_account();
+    stage(dir.path(), &[("k8s/sa.json", &json_account("web"))]);
+    gate(dir.path()).assert_finding("k8s-non-existent-service-account");
+}

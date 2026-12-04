@@ -2,25 +2,6 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::yaml_k8s_helpers as y;
-use tree_sitter::Node;
-
-fn collect_pairs(mapping: Node, source: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut cursor = mapping.walk();
-    for child in mapping.named_children(&mut cursor) {
-        if child.kind() != "block_mapping_pair" {
-            continue;
-        }
-        let Some(key) = y::pair_key_text(child, source) else {
-            continue;
-        };
-        let Some(val) = y::pair_scalar_value(child, source) else {
-            continue;
-        };
-        out.push((key, val));
-    }
-    out
-}
 
 crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) { return; }
@@ -35,8 +16,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         y::descend_mapping(node, source, &["spec", "template", "metadata", "labels"])
     else { return; };
 
-    let selector_pairs = collect_pairs(match_labels, source);
-    let template_pairs = collect_pairs(template_labels, source);
+    let selector_pairs = y::scalar_pairs(match_labels, source);
+    let template_pairs = y::scalar_pairs(template_labels, source);
 
     let mut mismatch = false;
     for (k, v) in &selector_pairs {

@@ -34,7 +34,11 @@ fn has_read_only_root_true(container: tree_sitter::Node, source: &[u8]) -> bool 
     let Some(pair) = y::find_pair(sec, source, "readOnlyRootFilesystem") else {
         return false;
     };
-    y::pair_bool_value(pair, source) == y::FieldValue::Read(true)
+    // A template is judged once rendered.
+    matches!(
+        y::pair_bool_value(pair, source),
+        y::FieldValue::Read(true) | y::FieldValue::Templated
+    )
 }
 
 

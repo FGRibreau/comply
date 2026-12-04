@@ -1,7 +1,7 @@
 //! k8s-dangling-hpa tree-sitter backend (YAML AST).
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::k8s_index::K8sIndex;
+use crate::project::k8s_index::namespace_of;
 use crate::rules::yaml_k8s_helpers as y;
 
 crate::ast_check! { |node, source, ctx, diagnostics|
@@ -21,10 +21,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let Some(target_name_pair) = y::find_pair(scale_target_ref, source, "name") else { return; };
     let Some(target_name) = y::pair_scalar_value(target_name_pair, source) else { return; };
 
-    let namespace = y::descend_mapping(node, source, &["metadata"])
-        .and_then(|meta| y::find_pair(meta, source, "namespace"))
-        .and_then(|pair| y::pair_scalar_value(pair, source))
-        .unwrap_or_else(|| K8sIndex::default_namespace().to_string());
+    let namespace = namespace_of(node, source);
 
     if !k8s_index.has_resource(&target_kind, &namespace, &target_name) {
         diagnostics.push(Diagnostic::at_node(

@@ -32,7 +32,11 @@ fn has_escalation_false(container: tree_sitter::Node, source: &[u8]) -> bool {
     let Some(pair) = y::find_pair(sc, source, "allowPrivilegeEscalation") else {
         return false;
     };
-    y::pair_bool_value(pair, source) == y::FieldValue::Read(false)
+    // A template is judged once rendered.
+    matches!(
+        y::pair_bool_value(pair, source),
+        y::FieldValue::Read(false) | y::FieldValue::Templated
+    )
 }
 
 

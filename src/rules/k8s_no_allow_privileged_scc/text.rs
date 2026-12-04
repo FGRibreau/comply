@@ -15,8 +15,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         return;
     }
     let Some(pair) = y::find_pair(node, source, "allowPrivilegedContainer") else { return; };
-    let allows = |is_set: bool| {
-        is_set.then(|| "SecurityContextConstraints must not set allowPrivilegedContainer: true.".to_owned())
+    let allows = |is_true: bool| {
+        is_true.then(|| "SecurityContextConstraints must not set allowPrivilegedContainer: true.".to_owned())
     };
     let Some(message) = y::bool_fault(pair, source, "allowPrivilegedContainer", allows) else { return; };
     diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));

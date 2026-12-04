@@ -15,7 +15,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
                 (port == 22 && is_tcp(port_map, source)).then(|| "Container exposes TCP port 22 (SSH); remove and use `kubectl exec` for debugging.".to_owned())
             };
             let cp_pair = y::find_pair(port_map, source, "containerPort");
-            let fault = cp_pair.and_then(|pair| Some((pair, y::int_fault(pair, source, "containerPort", is_ssh)?)));
+            let fault = y::pair_fault(cp_pair, |pair| y::int_fault(pair, source, "containerPort", is_ssh));
             let Some((cp_pair, message)) = fault else { continue; };
             diagnostics.push(Diagnostic::at_node(ctx.path, &cp_pair, super::META.id, message, Severity::Error));
         }

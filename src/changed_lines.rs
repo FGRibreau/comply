@@ -38,12 +38,12 @@ pub struct ChangedLines {
     markers: FxHashMap<PathBuf, BTreeSet<usize>>,
     /// Kinds of the documents the change touches.
     kinds: TouchedKinds,
-    /// YAML files the change deletes, from the root.
+    /// Manifest files the change deletes, from the root.
     deleted: Vec<PathBuf>,
 }
 
 /// Kinds of the manifests a change touches.
-/// The index reads YAML files only.
+/// The index reads YAML and JSON files.
 #[derive(Debug, Default)]
 struct TouchedKinds {
     /// Kinds named by a deleted file.
@@ -58,7 +58,9 @@ impl TouchedKinds {
     fn read(&mut self, path: Option<&Path>, body: &[u8]) {
         if let Some(path) = path {
             // The patch hides the kind of a document it edits.
-            self.is_unknown |= Language::from_path(path) == Some(Language::Yaml);
+            let language = Language::from_path(path);
+            self.is_unknown |=
+                language.is_some_and(crate::project::k8s_index::is_manifest_language);
             return;
         }
         let Some(value) = body.strip_prefix(b"kind:") else {
@@ -122,7 +124,7 @@ impl ChangedLines {
         is_added || is_removed
     }
 
-    /// YAML files the change deletes, from the root.
+    /// Manifest files the change deletes, from the root.
     #[must_use]
     pub fn deleted(&self) -> &[PathBuf] {
         &self.deleted
@@ -255,7 +257,7 @@ pub fn refuse_unread(mode: &ScanMode, scope: &[PathBuf], changed: &ChangedLines)
     crate::toolchain::refuse_unanalyzed(&gaps)
 }
 
-/// The YAML files the change deletes, from the repository root.
+/// The manifest files the change deletes, from the repository root.
 fn deleted_manifests(mode: &ScanMode) -> Result<Vec<PathBuf>> {
     let flags = ["--name-only", "-z", "--no-renames", "--diff-filter=D"];
     let Some(mut cmd) = git_diff(mode, &flags) else {
@@ -265,7 +267,10 @@ fn deleted_manifests(mode: &ScanMode) -> Result<Vec<PathBuf>> {
     Ok(listing
         .split(|&byte| byte == 0)
         .filter_map(crate::index_view::path_of)
-        .filter(|path| Language::from_path(path) == Some(Language::Yaml))
+        .filter(|path| {
+            let language = Language::from_path(path);
+            language.is_some_and(crate::project::k8s_index::is_manifest_language)
+        })
         .collect())
 }
 
@@ -1179,13 +1184,15 @@ diff --git a/x.rs b/x.rs
         );
     }
 
-    // A YAML file changes; its kinds are unknown.
+    // A YAML or JSON file changes; its kinds are unknown.
     #[test]
-    fn names_every_linked_rule_when_a_yaml_file_changes() {
-        let diff = "+++ b/deploy.yaml\n@@ -1 +1 @@\n-a: 1\n+a: 2\n";
-        let rules = parse_unified_diff(diff.as_bytes()).linked_rules();
-        for id in ["k8s-dangling-service", "k8s-dangling-network-policy"] {
-            assert!(rules.iter().any(|rule| rule == id), "{rules:?}");
+    fn names_every_linked_rule_when_a_manifest_file_changes() {
+        for name in ["deploy.yaml", "deploy.json"] {
+            let diff = format!("+++ b/{name}\n@@ -1 +1 @@\n-a: 1\n+a: 2\n");
+            let rules = parse_unified_diff(diff.as_bytes()).linked_rules();
+            for id in ["k8s-dangling-service", "k8s-dangling-network-policy"] {
+                assert!(rules.iter().any(|rule| rule == id), "{name}: {rules:?}");
+            }
         }
     }
 

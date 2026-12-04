@@ -1,7 +1,7 @@
 //! k8s-env-value-from-resolves tree-sitter backend (YAML AST).
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::project::k8s_index::K8sIndex;
+use crate::project::k8s_index::namespace_of;
 use crate::rules::yaml_k8s_helpers as y;
 
 const WORKLOAD_KINDS: &[&str] = &[
@@ -22,10 +22,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let k8s_index = ctx.project.k8s_index();
     if k8s_index.is_empty() { return; }
 
-    let namespace = y::descend_mapping(node, source, &["metadata"])
-        .and_then(|meta| y::find_pair(meta, source, "namespace"))
-        .and_then(|pair| y::pair_scalar_value(pair, source))
-        .unwrap_or_else(|| K8sIndex::default_namespace().to_string());
+    let namespace = namespace_of(node, source);
 
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
 

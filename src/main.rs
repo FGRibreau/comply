@@ -162,7 +162,7 @@ mod tests {
                 let unchanged = dir.path().join(format!("pkg-{package}/b.ts"));
                 std::fs::write(unchanged, "export const B = 1;\n").unwrap();
             }
-            let indexed = index_files(&files, dir.path(), None).unwrap();
+            let indexed = index_files(&files, places_root, dir.path(), None).unwrap();
             let unchanged = indexed
                 .iter()
                 .filter(|file| file.path.ends_with("b.ts"))
@@ -176,7 +176,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let over = PACKAGE_ROOTS.saturating_add(1);
         let files = changed_packages(&dir, over);
-        let Err(error) = index_files(&files, dir.path(), None) else {
+        let Err(error) = index_files(&files, places_root, dir.path(), None) else {
             panic!("{over} package roots were indexed");
         };
         let bound = format!("at most {PACKAGE_ROOTS}");
@@ -193,7 +193,7 @@ mod tests {
                 language: Language::Json,
             })
             .collect();
-        let indexed = index_files(&files, dir.path(), None).unwrap();
+        let indexed = index_files(&files, places_root, dir.path(), None).unwrap();
         assert_eq!(indexed.len(), files.len());
         assert!(
             indexed
@@ -213,7 +213,7 @@ mod tests {
             path: top,
             language: Language::Css,
         });
-        let indexed = index_files(&files, dir.path(), None).unwrap();
+        let indexed = index_files(&files, places_root, dir.path(), None).unwrap();
         let nested = indexed
             .iter()
             .filter(|file| file.path.ends_with("pkg-0/a.ts"))
@@ -229,7 +229,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("vendor/lib")).unwrap();
         let changed = write_ts(&dir, "vendor/lib/a.ts", "export const A = 1;\n");
         write_ts(&dir, "vendor/lib/b.ts", "export const B = 1;\n");
-        let indexed = index_files(&[changed], dir.path(), None).unwrap();
+        let indexed = index_files(&[changed], places_root, dir.path(), None).unwrap();
         let sibling = indexed
             .iter()
             .filter(|file| file.path.ends_with("lib/b.ts"));
@@ -251,11 +251,11 @@ mod tests {
     fn pruned_directories_past_the_bound_name_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let files = changed_hidden_dirs(&dir, PACKAGE_ROOTS);
-        assert!(index_files(&files, dir.path(), None).is_ok());
+        assert!(index_files(&files, places_root, dir.path(), None).is_ok());
         let dir = tempfile::TempDir::new().unwrap();
         let over = PACKAGE_ROOTS.saturating_add(1);
         let files = changed_hidden_dirs(&dir, over);
-        let Err(error) = index_files(&files, dir.path(), None) else {
+        let Err(error) = index_files(&files, places_root, dir.path(), None) else {
             panic!("{over} pruned directories were walked");
         };
         let bound = format!("at most {PACKAGE_ROOTS}");
@@ -1114,6 +1114,20 @@ struct PackageRoot<'a> {
     files: Vec<&'a SourceFile>,
 }
 
+/// Whether cross-file rules judge `file`, so its root is walked.
+/// A JSON file counts when it holds Kubernetes objects.
+fn places_root(file: &SourceFile) -> bool {
+    if file.language.is_judged_across_files() {
+        return true;
+    }
+    let is_json = file.language == Language::Json;
+    is_json
+        && crate::index_view::read(&file.path).is_ok_and(|bytes| {
+            let facts = crate::project::k8s_index::FileExtract::of(&file.path, &bytes);
+            facts != crate::project::k8s_index::FileExtract::default()
+        })
+}
+
 /// The package roots of `files`, keyed by canonical path.
 /// Past [`PACKAGE_ROOTS`] roots, the scan is refused.
 /// An uncovered root would pass unjudged.
@@ -1149,15 +1163,14 @@ fn package_roots<'a>(
 /// The files of each `changed` file's package root.
 /// Cross-file rules judge a change against its own package.
 /// Only a file they judge has its root walked.
+/// `places_root` says which files they judge.
 fn index_files(
     changed: &[SourceFile],
+    places_root: impl Fn(&SourceFile) -> bool,
     cwd: &std::path::Path,
     divergence: Option<&files::Divergence>,
 ) -> Result<Vec<SourceFile>> {
-    let judged: Vec<&SourceFile> = changed
-        .iter()
-        .filter(|file| file.language.is_judged_across_files())
-        .collect();
+    let judged: Vec<&SourceFile> = changed.iter().filter(|file| places_root(file)).collect();
     let mut seen: FxHashSet<std::path::PathBuf> = FxHashSet::default();
     let mut indexed = Vec::new();
     let mut pruned = std::collections::BTreeSet::new();
@@ -1231,7 +1244,7 @@ fn collect_all_diagnostics(
     let full_project_files: Vec<SourceFile>;
     let cwd = std::env::current_dir().unwrap_or_default();
     let index_refs: Vec<&SourceFile> = if is_partial {
-        full_project_files = index_files(discovered, &cwd, divergence)?;
+        full_project_files = index_files(discovered, places_root, &cwd, divergence)?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
@@ -1431,9 +1444,10 @@ fn judge_kept_manifests(
         .iter()
         .map(std::path::PathBuf::as_path)
         .collect();
+    // Each moved file holds or held objects. It places its root.
     // A deleted file places its root. It holds nothing.
     let mut manifests: Vec<(std::path::PathBuf, SourceFile)> =
-        index_files(&moved, diff.cwd, divergence)?
+        index_files(&moved, |_| true, diff.cwd, divergence)?
             .into_iter()
             .filter(|file| matches!(file.language, Language::Yaml | Language::Json))
             .map(|file| (rel(&file.path), file))
@@ -1441,12 +1455,8 @@ fn judge_kept_manifests(
             .collect();
     // Both indexes read their files in one order.
     manifests.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    let yaml: Vec<&SourceFile> = manifests
-        .iter()
-        .map(|(_, file)| file)
-        .filter(|file| file.language == Language::Yaml)
-        .collect();
-    let index = crate::project::k8s_index::K8sIndex::build(&yaml);
+    let manifest_refs: Vec<&SourceFile> = manifests.iter().map(|(_, file)| file).collect();
+    let index = crate::project::k8s_index::K8sIndex::build(&manifest_refs);
     let head = std::sync::Arc::new(crate::project::ProjectCtx::with_k8s_index(index));
     let indexed: FxHashSet<std::path::PathBuf> = manifests
         .iter()
@@ -1474,7 +1484,9 @@ fn judge_kept_manifests(
     }
     // The base side judges the flagged files again.
     let is_indexed = |path: &std::path::Path| {
-        indexed.contains(path) && Language::from_path(path) == Some(Language::Yaml)
+        let language = Language::from_path(path);
+        indexed.contains(path)
+            && language.is_some_and(crate::project::k8s_index::is_manifest_language)
     };
     let base = changed_lines::base_files(diff.mode, diff.top, is_indexed)?;
     let index = crate::project::k8s_index::K8sIndex::from_sources(&base);
@@ -1504,7 +1516,7 @@ fn judge_kept_manifests(
     Ok((made, notes))
 }
 
-/// The changed YAML files whose index facts move.
+/// The changed manifest files whose index facts move.
 /// A deleted file moves the facts it held.
 fn moved_manifests(diff: &Diff, discovered: &[&SourceFile]) -> Result<Vec<SourceFile>> {
     use crate::project::k8s_index::FileExtract;
@@ -1512,10 +1524,10 @@ fn moved_manifests(diff: &Diff, discovered: &[&SourceFile]) -> Result<Vec<Source
     let mut facts: FxHashMap<std::path::PathBuf, FileExtract> = FxHashMap::default();
     for file in discovered
         .iter()
-        .filter(|file| file.language == Language::Yaml)
+        .filter(|file| crate::project::k8s_index::is_manifest_language(file.language))
     {
         let bytes = crate::index_view::read(&file.path)?;
-        facts.insert(rel(&file.path), FileExtract::of(&bytes));
+        facts.insert(rel(&file.path), FileExtract::of(&file.path, &bytes));
     }
     for path in diff.changed.deleted() {
         facts.insert(path.clone(), FileExtract::default());
@@ -1526,15 +1538,16 @@ fn moved_manifests(diff: &Diff, discovered: &[&SourceFile]) -> Result<Vec<Source
     let base = changed_lines::base_files(diff.mode, diff.top, |path| facts.contains_key(path))?;
     let before: FxHashMap<std::path::PathBuf, FileExtract> = base
         .iter()
-        .map(|(path, bytes)| (path.clone(), FileExtract::of(bytes)))
+        .map(|(path, bytes)| (path.clone(), FileExtract::of(path, bytes)))
         .collect();
     let empty = FileExtract::default();
     Ok(facts
         .iter()
         .filter(|(path, now)| before.get(*path).unwrap_or(&empty) != *now)
-        .map(|(path, _)| SourceFile {
-            path: diff.top.join(path),
-            language: Language::Yaml,
+        .filter_map(|(path, _)| {
+            let language = Language::from_path(path)?;
+            let path = diff.top.join(path);
+            Some(SourceFile { path, language })
         })
         .collect())
 }

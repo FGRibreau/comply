@@ -26,13 +26,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
 }
 
 fn drop_includes_all(container: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(drop_pair) = find_drop_pair(container, source) else {
-        return false;
-    };
-    let Some(value) = y::pair_value_node(drop_pair) else {
-        return false;
-    };
-    sequence_contains(value, source, "ALL")
+    let drop_pair = find_drop_pair(container, source);
+    drop_pair.is_some_and(|pair| y::sequence_holds(pair, source, "ALL"))
 }
 
 fn find_drop_pair<'t>(
@@ -41,46 +36,6 @@ fn find_drop_pair<'t>(
 ) -> Option<tree_sitter::Node<'t>> {
     let caps = y::descend_mapping(container, source, &["securityContext", "capabilities"])?;
     y::find_pair(caps, source, "drop")
-}
-
-fn sequence_contains(value: tree_sitter::Node, source: &[u8], needle: &str) -> bool {
-    match value.kind() {
-        "block_node" | "flow_node" => {
-            let mut cursor = value.walk();
-            value
-                .named_children(&mut cursor)
-                .any(|c| sequence_contains(c, source, needle))
-        }
-        "block_sequence" => {
-            let mut cursor = value.walk();
-            for item in value.named_children(&mut cursor) {
-                if item.kind() != "block_sequence_item" {
-                    continue;
-                }
-                let mut icur = item.walk();
-                for ichild in item.named_children(&mut icur) {
-                    if scalar_equals(ichild, source, needle) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        "flow_sequence" => {
-            let mut cursor = value.walk();
-            value
-                .named_children(&mut cursor)
-                .any(|c| scalar_equals(c, source, needle))
-        }
-        _ => scalar_equals(value, source, needle),
-    }
-}
-
-fn scalar_equals(node: tree_sitter::Node, source: &[u8], needle: &str) -> bool {
-    node.utf8_text(source)
-        .ok()
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'') == needle)
-        .unwrap_or(false)
 }
 
 

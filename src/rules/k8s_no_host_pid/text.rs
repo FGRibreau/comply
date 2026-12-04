@@ -8,7 +8,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     let Some(pair) = y::find_pair(pod_spec, source, "hostPID") else { return; };
-    let shares = |is_set: bool| is_set.then(|| "Pod spec sets `hostPID: true`; remove to isolate the PID namespace.".to_owned());
+    let shares = |is_true: bool| is_true.then(|| "Pod spec sets `hostPID: true`; remove to isolate the PID namespace.".to_owned());
     let Some(message) = y::bool_fault(pair, source, "hostPID", shares) else { return; };
     diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
 }

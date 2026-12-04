@@ -263,7 +263,8 @@ pub fn top_mapping_of_document(document: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// Whether `node` is a `block_node` or a `flow_node`.
-fn is_wrapper(node: &Node) -> bool {
+#[must_use]
+pub fn is_wrapper(node: &Node) -> bool {
     matches!(node.kind(), "block_node" | "flow_node")
 }
 
@@ -283,6 +284,31 @@ pub fn find_pair<'t>(mapping: Node<'t>, source: &[u8], key: &str) -> Option<Node
     })
 }
 
+/// Pairs of `mapping`, in block or flow style.
+#[must_use]
+pub fn mapping_pairs(mapping: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = mapping.walk();
+    mapping
+        .named_children(&mut cursor)
+        .filter(|child| matches!(child.kind(), "block_mapping_pair" | "flow_pair"))
+        .collect()
+}
+
+/// Key and value of each scalar pair of `mapping`.
+/// A pair with an unreadable key or value is skipped.
+#[must_use]
+pub fn scalar_pairs(mapping: Node, source: &[u8]) -> Vec<(String, String)> {
+    mapping_pairs(mapping)
+        .into_iter()
+        .filter_map(|pair| {
+            Some((
+                pair_key_text(pair, source)?,
+                pair_scalar_value(pair, source)?,
+            ))
+        })
+        .collect()
+}
+
 /// Key text of a mapping pair, as `scalar_text` reads it.
 #[must_use]
 pub fn pair_key_text(pair: Node, source: &[u8]) -> Option<String> {
@@ -296,6 +322,17 @@ pub fn pair_scalar_value(pair: Node, source: &[u8]) -> Option<String> {
     scalar_text(pair_value_node(pair)?, source)
 }
 
+/// The scalar text of `pair`, or its template as written.
+/// Helm renders an unquoted template, which parses as a mapping.
+#[must_use]
+pub fn pair_text(pair: Node, source: &[u8]) -> Option<String> {
+    let template = || {
+        let written = pair_value_node(pair)?.utf8_text(source).ok()?;
+        is_templated(pair, source).then(|| written.trim().to_owned())
+    };
+    pair_scalar_value(pair, source).or_else(template)
+}
+
 /// Value node of a mapping pair, whatever its kind.
 #[must_use]
 pub fn pair_value_node<'t>(pair: Node<'t>) -> Option<Node<'t>> {
@@ -305,17 +342,25 @@ pub fn pair_value_node<'t>(pair: Node<'t>) -> Option<Node<'t>> {
 /// Text of scalar `node`, as a YAML loader reads it.
 /// Anchors and tags drop; escapes and line folds resolve.
 /// `None` for collections, aliases, binary data and bad escapes.
+/// A null, such as `~` or `!!null ''`, is `None` too.
 fn scalar_text(node: Node, source: &[u8]) -> Option<String> {
     if node.kind() != "flow_node" {
         return None;
     }
     let mut cursor = node.walk();
-    let is_binary = node.named_children(&mut cursor).any(|part| {
-        part.kind() == "tag" && is_binary_tag(part.utf8_text(source).unwrap_or_default())
-    });
+    let tags: Vec<&str> = node
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() == "tag")
+        .map(|tag| tag.utf8_text(source).unwrap_or_default())
+        .collect();
     let content = node
         .named_children(&mut cursor)
         .find(|part| !matches!(part.kind(), "anchor" | "tag" | "comment"))?;
+    let is_untagged_null = tags.is_empty() && is_plain_null(content);
+    if is_untagged_null || tags.iter().any(|tag| is_null_tag(tag)) {
+        return None;
+    }
+    let is_binary = tags.iter().any(|tag| is_binary_tag(tag));
     let raw = content.utf8_text(source).ok()?;
     let body = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
     let text = match content.kind() {
@@ -325,6 +370,18 @@ fn scalar_text(node: Node, source: &[u8]) -> Option<String> {
         _ => None,
     };
     text.filter(|_| !is_binary)
+}
+
+/// Whether `content` is a plain null, such as `~`.
+fn is_plain_null(content: Node) -> bool {
+    let mut cursor = content.walk();
+    let mut parts = content.named_children(&mut cursor);
+    content.kind() == "plain_scalar" && parts.any(|part| part.kind() == "null_scalar")
+}
+
+/// Whether `tag` names the YAML null type.
+fn is_null_tag(tag: &str) -> bool {
+    tag == "!!null" || tag.trim_end_matches('>').ends_with(":null")
 }
 
 /// Whether `tag` may name binary data, which a loader decodes.
@@ -459,6 +516,29 @@ pub fn sequence_item_mappings<'t>(sequence: Node<'t>) -> Vec<Node<'t>> {
         .collect()
 }
 
+/// Text of each scalar item of `node`, a sequence.
+/// A lone scalar reads as one item.
+/// An item that is no readable scalar is skipped.
+#[must_use]
+pub fn sequence_scalars(node: Node, source: &[u8]) -> Vec<String> {
+    let Some(sequence) = as_sequence(node) else {
+        return scalar_text(node, source).into_iter().collect();
+    };
+    let mut cursor = sequence.walk();
+    sequence
+        .named_children(&mut cursor)
+        .filter_map(item_node)
+        .filter_map(|item| scalar_text(item, source))
+        .collect()
+}
+
+/// Whether the value of `pair` lists `item`.
+#[must_use]
+pub fn sequence_holds(pair: Node, source: &[u8], item: &str) -> bool {
+    let scalars = pair_value_node(pair).map(|value| sequence_scalars(value, source));
+    scalars.is_some_and(|scalars| scalars.iter().any(|text| text == item))
+}
+
 /// Node an item of a block or flow sequence holds.
 fn item_node(item: Node) -> Option<Node> {
     if item.kind() != "block_sequence_item" {
@@ -491,12 +571,9 @@ pub fn descend_mapping<'t>(mapping: Node<'t>, source: &[u8], path: &[&str]) -> O
     Some(current)
 }
 
-/// Walk a path and return the terminal `block_sequence`, if any.
+/// The block or flow sequence at the end of `path`.
 #[must_use]
 pub fn descend_sequence<'t>(mapping: Node<'t>, source: &[u8], path: &[&str]) -> Option<Node<'t>> {
-    if path.is_empty() {
-        return None;
-    }
     let (last, prefix) = path.split_last()?;
     let parent = if prefix.is_empty() {
         mapping
@@ -581,6 +658,16 @@ fn pair_value<T>(pair: Node, source: &[u8], read: fn(&str) -> Option<T>) -> Fiel
     }
 }
 
+/// `pair` and the fault `fault_of` finds in it.
+#[must_use]
+pub fn pair_fault<'t>(
+    pair: Option<Node<'t>>,
+    fault_of: impl FnOnce(Node<'t>) -> Option<String>,
+) -> Option<(Node<'t>, String)> {
+    let pair = pair?;
+    fault_of(pair).map(|fault| (pair, fault))
+}
+
 /// The fault of `field`, the integer `pair` holds.
 /// `judge` names the fault of a readable value.
 /// A template passes; an unreadable value is a fault.
@@ -631,7 +718,7 @@ fn fault<T>(
 /// The YAML 1.2 spellings are among them.
 /// `None` for any other text.
 #[must_use]
-pub fn yaml_bool(text: &str) -> Option<bool> {
+fn yaml_bool(text: &str) -> Option<bool> {
     match text {
         "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" | "true" | "True" | "TRUE" => {
             Some(true)
@@ -737,6 +824,17 @@ mod tests {
         assert_eq!(value_of(yaml, "d").as_deref(), Some("it's"));
         assert_eq!(value_of(yaml, "e"), None);
         assert_eq!(value_of(yaml, "f"), None);
+    }
+
+    // A null reads as no value. A string tag keeps the text.
+    #[test]
+    fn a_null_reads_as_no_value() {
+        let yaml = "a: ~\nb: null\nc: NULL\nd: !!null ''\ne: !!str ~\nf: '~'\n";
+        for key in ["a", "b", "c", "d"] {
+            assert_eq!(value_of(yaml, key), None, "{key}");
+        }
+        assert_eq!(value_of(yaml, "e").as_deref(), Some("~"));
+        assert_eq!(value_of(yaml, "f").as_deref(), Some("~"));
     }
 
     // A loader folds a lone break to a space.
