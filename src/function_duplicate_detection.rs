@@ -12,7 +12,7 @@ use tree_sitter::{Node, Parser};
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
-use crate::parsing::parse_with_grammar;
+use crate::parsing::{is_comment_kind, parse_with_grammar};
 use crate::project::import_index::collect_pattern_names;
 
 pub const RULE_ID: &str = "no-duplicate-function";
@@ -22,10 +22,6 @@ fn is_target_language(lang: Language) -> bool {
         lang,
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Rust
     )
-}
-
-fn is_comment_kind(kind: &str) -> bool {
-    matches!(kind, "comment" | "line_comment" | "block_comment")
 }
 
 /// Whether two files sit under distinct known manifest directories.

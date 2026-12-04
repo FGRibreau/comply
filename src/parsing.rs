@@ -26,6 +26,11 @@ pub(crate) fn ts_language_for(language: Language) -> Option<tree_sitter::Languag
     })
 }
 
+/// True when `kind` names a comment node, in any grammar.
+pub(crate) fn is_comment_kind(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
 /// Configure the parser for the language and parse the source.
 ///
 /// Returns None when no tree-sitter grammar is bundled for the language.

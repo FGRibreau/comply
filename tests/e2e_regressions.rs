@@ -1127,6 +1127,24 @@ fn diff_only_drops_two_copies_edited_alike_from_their_first_line() {
     assert_eq!(staged_findings(dir.path(), "no-clones"), [""; 0]);
 }
 
+/// Two copies edited alike, each with its own comment inside.
+/// no-clones skips comments, so the base copy was as long.
+#[test]
+fn diff_only_drops_clones_edited_alike_around_a_differing_comment() {
+    let noted = |note: &str| {
+        let comment = format!("  // {note}\n  const value_20");
+        duplicated_module_8611().replacen("  const value_20", &comment, 1)
+    };
+    let (a, b) = (noted("first copy"), noted("second copy"));
+    let dir = stage_edits(&[
+        ("a.ts", a.clone(), edit_param_12(&a)),
+        ("b.ts", b.clone(), edit_param_12(&b)),
+    ]);
+    let all = findings_with(dir.path(), "no-clones", &["--staged", "--json"]);
+    assert_eq!(all.len(), 1, "no-clones must see the copy: {all:?}");
+    assert_eq!(staged_findings(dir.path(), "no-clones"), [""; 0]);
+}
+
 /// One side edited until it repeats the other.
 /// Each rule reports this new copy.
 #[test]

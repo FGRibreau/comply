@@ -14,6 +14,8 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
 use crate::parsing;
 
+pub(crate) mod tokens;
+
 pub const RULE_ID: &str = "no-clones";
 /// Polynomial multiplier for the sliding-window Rabin-Karp hash.
 const WINDOW_HASH_MULT: u64 = 6_364_136_223_846_793_005;
@@ -1263,7 +1265,8 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile) -> Option<FileTokens> {
     if is_lockfile(file) {
         return None;
     }
-    let grammar_tag = grammar_family(file.language)?;
+    // Skip a file without a grammar before reading it.
+    grammar_family(file.language)?;
     let source_str = std::fs::read_to_string(&file.path).ok()?;
     // Header markers (`@generated`, blanket `eslint-disable`, …) flag a file as
     // machine-emitted even when its name and directory carry no codegen signal.
@@ -1273,60 +1276,8 @@ fn tokenize_file(parser: &mut Parser, file: &SourceFile) -> Option<FileTokens> {
         return None;
     }
     let source = source_str.into_bytes();
-    let tree = parsing::parse_with_grammar(parser, file.language, &source)?;
-    let mut tokens = Vec::new();
-    let mut cursor = tree.walk();
-
-    loop {
-        let node = cursor.node();
-
-        if node.is_error() || node.is_missing() {
-            if !advance_to_next_sibling(&mut cursor) {
-                break;
-            }
-            continue;
-        }
-
-        if node.child_count() == 0 && !is_comment_kind(node.kind()) {
-            let kind_id = node.kind_id();
-            let start_byte = node.start_byte();
-            let end_byte = node.end_byte();
-            let line = node.start_position().row + 1;
-            let hash = token_hash(grammar_tag, kind_id, &source[start_byte..end_byte]);
-            tokens.push(Token {
-                kind_id,
-                start_byte,
-                end_byte,
-                line,
-                hash,
-            });
-        }
-
-        if cursor.goto_first_child() {
-            continue;
-        }
-
-        if !advance_to_next_sibling(&mut cursor) {
-            break;
-        }
-    }
-
+    let tokens = tokens::tokens_in(parser, file.language, &source)?;
     Some(FileTokens { source, tokens })
-}
-
-fn advance_to_next_sibling(cursor: &mut tree_sitter::TreeCursor) -> bool {
-    loop {
-        if cursor.goto_next_sibling() {
-            return true;
-        }
-        if !cursor.goto_parent() {
-            return false;
-        }
-    }
-}
-
-fn is_comment_kind(kind: &str) -> bool {
-    matches!(kind, "comment" | "line_comment" | "block_comment")
 }
 
 fn grammar_family(lang: Language) -> Option<u8> {

@@ -26,6 +26,7 @@ use tree_sitter::Parser;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
+use crate::parsing::is_comment_kind;
 
 pub(crate) mod groups;
 
@@ -182,10 +183,6 @@ fn is_locale_path(path: &Path) -> bool {
             )
         })
     })
-}
-
-fn is_comment_kind(kind: &str) -> bool {
-    matches!(kind, "comment" | "line_comment" | "block_comment")
 }
 
 /// Tooling directives that occupy a single `//` line (`// eslint-disable-next-line`,

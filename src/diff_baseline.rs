@@ -862,10 +862,23 @@ struct BaseCopy<'t> {
 }
 
 /// True when the base copies shared `lines` lines.
+/// Both are read as the detector's tokens, comments aside.
 /// Mine starts at byte `column`, as its head span does.
 fn clone_as_long(lines: usize, column: usize, mine: &BaseCopy<'_>, theirs: &BaseCopy<'_>) -> bool {
-    let copy = chars_from(mine.source, mine.line, column, lines);
-    shared_lines(&copy, theirs.source, theirs.line) >= lines
+    let tokens = |copy: &BaseCopy<'_>, column| {
+        let language = Language::from_path(copy.file)?;
+        crate::clone_detection::tokens::tokens_at(language, copy.source, copy.line, column)
+    };
+    let (Some(copy), Some(other)) = (tokens(mine, column), tokens(theirs, 0)) else {
+        return false;
+    };
+    let end = mine.line.saturating_add(lines);
+    let copy: Vec<(u64, usize)> = copy.into_iter().take_while(|&(_, at)| at < end).collect();
+    let starts = other
+        .iter()
+        .take_while(|&&(_, at)| at == theirs.line)
+        .count();
+    shared_lines(&copy, &other, starts) >= lines
 }
 
 /// True when the base comments opened alike on `words` words.
@@ -970,45 +983,15 @@ fn grew_in(cand: &Diagnostic, head: &[&Diagnostic], base: &[&Diagnostic]) -> boo
     }
 }
 
-/// Non-space characters of `count` lines from `line`.
-/// Each character comes with its line.
-/// The first line starts at byte `column`.
-fn chars_from(source: &str, line: usize, column: usize, count: usize) -> Vec<(char, usize)> {
-    source
-        .lines()
-        .zip(1_usize..)
-        .skip(line.saturating_sub(1))
-        .take(count)
-        .flat_map(|(text, at)| {
-            let text = if at == line {
-                text.get(column..).unwrap_or(text)
-            } else {
-                text
-            };
-            text.chars()
-                .filter(|c| !c.is_whitespace())
-                .map(move |c| (c, at))
-        })
-        .collect()
-}
-
-/// How many lines of `copy` the text at `their_line` repeats.
-/// Spaces aside, it may start anywhere on that line.
-fn shared_lines(copy: &[(char, usize)], theirs: &str, their_line: usize) -> usize {
-    let rest = theirs.lines().skip(their_line.saturating_sub(1));
-    let first = rest.clone().next().unwrap_or_default();
-    let starts = first.chars().filter(|c| !c.is_whitespace()).count();
-    let all: Vec<char> = rest
-        .flat_map(str::chars)
-        .filter(|c| !c.is_whitespace())
-        .take(copy.len().saturating_add(starts))
-        .collect();
+/// How many lines of `copy` the tokens `other` repeat.
+/// The repeat starts at one of their first `starts` tokens.
+fn shared_lines(copy: &[(u64, usize)], other: &[(u64, usize)], starts: usize) -> usize {
     let top = copy.first().map_or(0, |&(_, at)| at);
     (0..starts)
         .filter_map(|start| {
-            let pairs = copy.iter().zip(all.get(start..)?);
+            let pairs = copy.iter().zip(other.get(start..)?);
             let run = pairs
-                .take_while(|&(&(mine, _), &other)| mine == other)
+                .take_while(|&(&(mine, _), &(theirs, _))| mine == theirs)
                 .count();
             let &(_, last) = copy.get(run.checked_sub(1)?)?;
             Some(last.saturating_sub(top).saturating_add(1))
@@ -1157,17 +1140,24 @@ mod tests {
     }
 
     /// The copy starts mid-line, on other lines, laid out otherwise.
-    /// Shape of no-clones at comply 254d80469.
+    /// Only mine has a comment. Shape of no-clones at comply 254d80469.
     #[test]
-    fn a_base_copy_is_read_spaces_aside_from_its_line() {
-        let mine =
-            "let m = \"one\"\n    .into();\nmatch c {\n    '(' => {\n        d += 1;\n    }\n}\n";
-        let theirs = "x\nlet m = \"two\".into();\nmatch c {\n    '(' => { d += 1; }\n}\n";
-        let copy = chars_from(mine, 1, "let m = \"one".len(), 7);
-        assert_eq!(shared_lines(&copy, theirs, 2), 7);
+    fn a_base_copy_is_read_as_the_detector_reads_it() {
+        let copy = |source, line| BaseCopy {
+            file: Path::new("a.ts"),
+            source,
+            line,
+        };
+        let mine = "const m = \"one\"\n  .trim();\nswitch (c) {\n  // mine\n  case 1: {\n    d += 1;\n  }\n}\n";
+        let theirs = "x;\nconst m = \"two\".trim();\nswitch (c) {\n  case 1: { d += 1; }\n}\n";
         let grown = theirs.replace("d += 1;", "d += 2;");
-        assert_eq!(shared_lines(&copy, &grown, 2), 5);
-        assert_eq!(shared_lines(&copy, theirs, 1), 0);
+        let column = "const m = \"one".len();
+        let (mine, wrong) = (copy(mine, 1), copy(theirs, 1));
+        let (theirs, grown) = (copy(theirs, 2), copy(grown.as_str(), 2));
+        assert!(clone_as_long(8, column, &mine, &theirs));
+        assert!(clone_as_long(6, column, &mine, &grown));
+        assert!(!clone_as_long(7, column, &mine, &grown));
+        assert!(!clone_as_long(1, column, &mine, &wrong));
     }
 
     #[test]
