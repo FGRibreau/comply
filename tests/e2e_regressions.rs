@@ -4056,19 +4056,30 @@ fn a_build_script_rewriting_the_generated_clippy_config_is_refused() {
             ("src/lib.rs", ENV_VAR_AND_THREE_ARGS),
         ]);
         let cache = TempDir::new().unwrap();
-        let output = common::comply()
-            .current_dir(dir.path())
-            .env("CARGO_TARGET_DIR", dir.path().join("target"))
-            .env("XDG_CACHE_HOME", cache.path())
-            .arg(".")
-            .output()
-            .unwrap();
+        let run = || {
+            common::comply()
+                .current_dir(dir.path())
+                .env("CARGO_TARGET_DIR", dir.path().join("target"))
+                .env("XDG_CACHE_HOME", cache.path())
+                .arg(".")
+                .output()
+                .unwrap()
+        };
+        let output = run();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{name}: {stdout}{stderr}");
+        let named = format!("/{name} changed while clippy ran");
+        assert!(stderr.contains(&named), "{name}: {stderr}");
+        // The cached file once outlived its build script.
+        fs::remove_file(dir.path().join("build.rs")).unwrap();
+        let output = run();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stdout}{stderr}");
         assert!(
-            stderr.contains("changed while clippy ran"),
-            "{name}: {stderr}"
+            stdout.contains("too many arguments (3/2)"),
+            "{name}: {stdout}{stderr}"
         );
     }
 }

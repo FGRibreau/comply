@@ -75,18 +75,20 @@ impl ClippyConf {
     /// Clippy reads a new `.clippy.toml` first.
     pub fn ensure_unchanged(&self) -> Result<()> {
         let [first, generated] = CLIPPY_FILE_NAMES;
-        let is_shadowed = std::fs::symlink_metadata(self.dir.join(first)).is_ok();
+        let shadow = self.dir.join(first);
+        let is_shadowed = std::fs::symlink_metadata(&shadow).is_ok();
         let path = self.dir.join(generated);
         let is_intact = std::fs::read(&path).is_ok_and(|text| text == self.body.as_bytes());
         if is_intact && !is_shadowed {
             return Ok(());
         }
+        let changed = if is_shadowed { shadow } else { path };
         Err(ToolchainError::Unusable {
             what: format!(
-                "the clippy configuration in {} changed while clippy ran.\nCode the run \
+                "the clippy configuration {} changed while clippy ran.\nCode the run \
                  executed, such as a build script, may have written it. Check what wrote it, \
                  then run comply again",
-                self.dir.display()
+                crate::output::path_line(&changed)
             ),
         }
         .into())
@@ -336,6 +338,14 @@ fn materialize_in(
 /// Writes `body` as the clippy.toml of `dir`.
 /// Then marks `dir` used.
 fn write_cached(dir: &Path, body: &str) -> Result<()> {
+    // Clippy reads a `.clippy.toml` first.
+    // A build script may have left one.
+    let shadow = dir.join(CLIPPY_FILE_NAMES[0]);
+    if let Err(err) = std::fs::remove_file(&shadow)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("failed to remove {}", shadow.display()));
+    }
     let path = dir.join("clippy.toml");
     // A file whose text differs is written again.
     let is_current = std::fs::read(&path).is_ok_and(|text| text == body.as_bytes());
