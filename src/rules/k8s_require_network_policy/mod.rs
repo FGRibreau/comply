@@ -22,6 +22,6 @@ pub const META: RuleMeta = RuleMeta {
 pub fn register() -> RuleDef {
     RuleDef {
         meta: META,
-        backends: crate::rules::yaml_k8s_helpers::object_backends(FindingScope::Linked(&["NetworkPolicy"]), || text::Check),
+        backends: crate::rules::yaml_k8s_helpers::manifest_backends(FindingScope::Linked(&["NetworkPolicy"]), || text::Check),
     }
 }

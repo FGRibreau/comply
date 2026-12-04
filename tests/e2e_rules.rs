@@ -315,6 +315,32 @@ spec:
 /// How a real charts tree names such a patch.
 const PATCH_NAME: &str = "deployment-patch.yaml";
 
+/// A Deployment whole enough to apply alone.
+const WHOLE_DEPLOYMENT: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: prod}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: web:1.0.0
+";
+
+/// kustomize patches, one per field it reads them from.
+const KUSTOMIZATION: &str = "\
+resources:
+  - ../base
+patches:
+  - path: web.yaml
+patchesStrategicMerge:
+  - ./api.yaml
+";
+
 /// Rules requiring fields the patch leaves out.
 const WHOLE_OBJECT_RULES: [&str; 3] = [
     "[k8s-require-liveness-probe]",
@@ -322,26 +348,56 @@ const WHOLE_OBJECT_RULES: [&str; 3] = [
     "[k8s-require-read-only-root]",
 ];
 
+/// The output of a full scan of `files`.
+fn scan(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::TempDir::new().unwrap();
+    common::without_type_aware_rules(dir.path());
+    for (name, text) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let output = common::comply().arg(dir.path()).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Asserts each whole-object rule flags `file` alone.
+fn assert_judged_whole_alone(stdout: &str, file: &str) {
+    for rule in WHOLE_OBJECT_RULES {
+        let flagged: Vec<&str> = stdout.lines().filter(|line| line.contains(rule)).collect();
+        let is_file_alone = flagged.iter().all(|line| line.contains(file));
+        assert!(!flagged.is_empty() && is_file_alone, "{rule}: {stdout}");
+    }
+}
+
 // kubectl merges a patch into a live object.
 // So the fields it leaves out pass.
 #[test]
 fn a_patch_file_skips_the_rules_judging_whole_objects() {
-    let dir = tempfile::TempDir::new().unwrap();
-    common::without_type_aware_rules(dir.path());
-    for name in [PATCH_NAME, "patches/web.yaml", "deployment.yaml"] {
-        let path = dir.path().join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, DEPLOYMENT_PATCH).unwrap();
-    }
-    let output = common::comply().arg(dir.path()).output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for rule in WHOLE_OBJECT_RULES {
-        let flagged: Vec<&str> = stdout.lines().filter(|line| line.contains(rule)).collect();
-        let is_object_alone = flagged
-            .iter()
-            .all(|line| line.contains("/deployment.yaml:"));
-        assert!(!flagged.is_empty() && is_object_alone, "{rule}: {stdout}");
-    }
+    let names = [PATCH_NAME, "patches/web.yaml", "deployment.yaml"];
+    let files = names.map(|name| (name, DEPLOYMENT_PATCH));
+    assert_judged_whole_alone(&scan(&files), "/deployment.yaml:");
+}
+
+// A name alone never makes a whole object a patch.
+#[test]
+fn a_whole_object_named_as_a_patch_is_judged_whole() {
+    let stdout = scan(&[(PATCH_NAME, WHOLE_DEPLOYMENT)]);
+    assert_judged_whole_alone(&stdout, PATCH_NAME);
+}
+
+// kustomize names its patches, whatever their file names.
+#[test]
+fn a_kustomize_patch_skips_the_fields_it_leaves_out() {
+    let api = DEPLOYMENT_PATCH.replace("name: web", "name: api");
+    let other = DEPLOYMENT_PATCH.replace("name: web", "name: other");
+    let stdout = scan(&[
+        ("overlay/kustomization.yaml", KUSTOMIZATION),
+        ("overlay/web.yaml", DEPLOYMENT_PATCH),
+        ("overlay/api.yaml", &api),
+        ("overlay/other.yaml", &other),
+    ]);
+    assert_judged_whole_alone(&stdout, "/other.yaml:");
 }
 
 // A value a patch sets is judged as any value.
@@ -349,11 +405,14 @@ fn a_patch_file_skips_the_rules_judging_whole_objects() {
 fn a_patch_file_keeps_the_rules_judging_values() {
     let privileged = DEPLOYMENT_PATCH.replace(
         "resources: {requests: {cpu: 100m}}",
-        "securityContext: {privileged: true}",
+        "securityContext: {privileged: true, allowPrivilegeEscalation: true}",
     );
     let (_dir, path) = write_ts_file(PATCH_NAME, &privileged);
     common::comply()
         .arg(&path)
         .assert()
-        .stdout(predicate::str::contains("[k8s-no-privileged-container]"));
+        .stdout(predicate::str::contains("[k8s-no-privileged-container]"))
+        .stdout(predicate::str::contains(
+            "[k8s-disallow-privilege-escalation]",
+        ));
 }

@@ -24,6 +24,9 @@ crate::ast_check! { |node, source, ctx, diagnostics|
             let Some(message) = y::int_fault(pair, source, field, too_few) else { return; };
             diagnostics.push(Diagnostic::at_node(ctx.path, &pair, super::META.id, message, Severity::Error));
         }
+        None if y::is_patch(node, ctx) => {
+            // A patch keeps the live count.
+        }
         None => {
             // Deployment without explicit replicas defaults to 1 — flag on `kind:`.
             let kind_pair = y::find_pair(node, source, "kind").unwrap_or(node);

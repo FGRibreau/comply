@@ -9,7 +9,7 @@ use tree_sitter::{Node, Tree};
 use crate::diagnostic::Diagnostic;
 use crate::files::Language;
 use crate::rules::backend::{AstCheck, Backend, CheckCtx, FindingScope, TextCheck};
-use crate::rules::yaml_k8s_helpers::read_json;
+use crate::rules::yaml_k8s_helpers::{self as y, read_json};
 
 /// Backends judging a manifest written in YAML or in JSON.
 /// `scope` names the lines that can make a finding.
@@ -18,38 +18,8 @@ pub fn manifest_backends<C: AstCheck + 'static>(
     scope: FindingScope,
     check: impl Fn() -> C,
 ) -> Vec<(Language, Backend)> {
-    backends(scope, Reads::Values, check)
-}
-
-/// Backends judging whole objects, missing fields included.
-/// A patch file sets only what it changes.
-/// So they skip patch files.
-#[must_use]
-pub fn object_backends<C: AstCheck + 'static>(
-    scope: FindingScope,
-    check: impl Fn() -> C,
-) -> Vec<(Language, Backend)> {
-    backends(scope, Reads::Objects, check)
-}
-
-/// What a manifest check reads of an object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reads {
-    /// The values the object sets.
-    Values,
-    /// The whole object, its missing fields too.
-    Objects,
-}
-
-/// Backends for YAML and JSON, reading what `reads` names.
-fn backends<C: AstCheck + 'static>(
-    scope: FindingScope,
-    reads: Reads,
-    check: impl Fn() -> C,
-) -> Vec<(Language, Backend)> {
     let manifest = || Manifest {
         scope,
-        reads,
         check: check(),
     };
     vec![
@@ -64,15 +34,68 @@ fn backends<C: AstCheck + 'static>(
 /// A manifest check, with the scope of its findings.
 struct Manifest<C> {
     scope: FindingScope,
-    reads: Reads,
     check: C,
 }
 
-impl<C> Manifest<C> {
-    /// Whether the check skips the file `ctx` judges.
-    fn skips(&self, ctx: &CheckCtx) -> bool {
-        self.reads == Reads::Objects && is_patch_file(ctx.path)
-    }
+/// Whether the object `manifest` maps is a patch.
+/// A patch sets only what it changes.
+/// kustomize lists its patch files.
+/// Others are named so and lack a required field.
+#[must_use]
+pub fn is_patch(manifest: Node, ctx: &CheckCtx) -> bool {
+    let is_named = is_patch_file(ctx.path) && !is_whole(manifest, ctx.source.as_bytes());
+    is_named || ctx.project.k8s_index().is_kustomize_patch(ctx.path)
+}
+
+/// Whether a patch omits the field at `path` of `holder`.
+/// The live object then keeps its own value.
+/// `holder` sits in `manifest`: a pod spec, a container.
+#[must_use]
+pub fn is_omitted_by_patch(manifest: Node, holder: Node, path: &[&str], ctx: &CheckCtx) -> bool {
+    !has_field(holder, path, ctx.source.as_bytes()) && is_patch(manifest, ctx)
+}
+
+/// Whether `holder` holds a pair at the end of `path`.
+fn has_field(holder: Node, path: &[&str], source: &[u8]) -> bool {
+    let Some((key, parents)) = path.split_last() else {
+        return false;
+    };
+    let parent = y::descend_mapping(holder, source, parents);
+    parent.is_some_and(|parent| y::has_key(parent, source, key))
+}
+
+/// Whether `manifest` holds what the API requires to create it.
+/// Workloads need a selector, and an image per container.
+/// A Job needs a restart policy, a CronJob a schedule.
+fn is_whole(manifest: Node, source: &[u8]) -> bool {
+    let has = |path: &[&str]| has_field(manifest, path, source);
+    let kind = y::manifest_kind(manifest, source).unwrap_or_default();
+    let pod_spec = y::pod_spec_mapping(manifest, source, &kind);
+    let is_runnable = pod_spec.is_some_and(|spec| has_images(spec, source));
+    let is_restartable = pod_spec.is_some_and(|spec| y::has_key(spec, source, "restartPolicy"));
+    let has_kind_fields = match kind.as_str() {
+        "Deployment" | "ReplicaSet" | "StatefulSet" | "DaemonSet" => {
+            is_runnable && has(&["spec", "selector"])
+        }
+        "Pod" => is_runnable,
+        "Job" => is_runnable && is_restartable,
+        "CronJob" => is_runnable && is_restartable && has(&["spec", "schedule"]),
+        "HorizontalPodAutoscaler" => {
+            has(&["spec", "scaleTargetRef"]) && has(&["spec", "maxReplicas"])
+        }
+        "Ingress" => has(&["spec", "rules"]) || has(&["spec", "defaultBackend"]),
+        // Other kinds require a name only.
+        _ => true,
+    };
+    has(&["metadata", "name"]) && has_kind_fields
+}
+
+/// Whether `pod_spec` runs containers, each naming its image.
+fn has_images(pod_spec: Node, source: &[u8]) -> bool {
+    let has_container = !y::containers_of_pod_spec(pod_spec, source, false).is_empty();
+    let containers = y::containers_of_pod_spec(pod_spec, source, true);
+    let has_image = |container: &Node| y::has_key(*container, source, "image");
+    has_container && containers.iter().all(has_image)
 }
 
 /// Whether `path` is named as a patch file.
@@ -115,9 +138,7 @@ impl<C: AstCheck> AstCheck for Manifest<C> {
         state: Option<&mut dyn Any>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !self.skips(ctx) {
-            self.check.visit_node(node, ctx, state, diagnostics);
-        }
+        self.check.visit_node(node, ctx, state, diagnostics);
     }
 
     fn finish(
@@ -126,9 +147,7 @@ impl<C: AstCheck> AstCheck for Manifest<C> {
         state: Option<Box<dyn Any>>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        if !self.skips(ctx) {
-            self.check.finish(ctx, state, diagnostics);
-        }
+        self.check.finish(ctx, state, diagnostics);
     }
 
     fn finding_scope(&self) -> Option<FindingScope> {
@@ -136,9 +155,6 @@ impl<C: AstCheck> AstCheck for Manifest<C> {
     }
 
     fn check(&self, ctx: &CheckCtx, tree: &Tree) -> Vec<Diagnostic> {
-        if self.skips(ctx) {
-            return Vec::new();
-        }
         self.check.check(ctx, tree)
     }
 }

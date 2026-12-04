@@ -18,8 +18,11 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     if is_run_as_non_root(pod_spec, source) {
         return;
     }
+    let path = ["securityContext", "runAsNonRoot"];
+    let is_pod_omitted = y::is_omitted_by_patch(node, pod_spec, &path, ctx);
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !is_run_as_non_root(container, source) {
+        let is_omitted = is_pod_omitted && y::is_omitted_by_patch(node, container, &path, ctx);
+        if !is_run_as_non_root(container, source) && !is_omitted {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,

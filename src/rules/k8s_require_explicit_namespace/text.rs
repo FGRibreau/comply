@@ -89,7 +89,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     if is_list(node, source) || is_namespaceless(api_version.as_deref(), &kind) {
         return;
     }
-    if has_namespace(node, source) {
+    let is_omitted = y::is_omitted_by_patch(node, node, &["metadata", "namespace"], ctx);
+    if has_namespace(node, source) || is_omitted {
         return;
     }
     let anchor = kind_pair.unwrap_or(node);

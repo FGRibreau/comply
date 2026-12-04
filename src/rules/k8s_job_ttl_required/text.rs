@@ -11,7 +11,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         return;
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
-    if kind != "Job" {
+    if kind != "Job" || y::is_patch(node, ctx) {
         return;
     }
     let Some(spec) = y::descend_mapping(node, source, &["spec"]) else {

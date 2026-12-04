@@ -13,7 +13,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     if kind != "Ingress" {
         return;
     }
-    if has_populated_tls(node, source) {
+    let is_omitted = y::is_omitted_by_patch(node, node, &["spec", "tls"], ctx);
+    if has_populated_tls(node, source) || is_omitted {
         return;
     }
     let anchor = y::find_pair(node, source, "kind").unwrap_or(node);

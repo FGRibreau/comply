@@ -16,7 +16,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
         return;
     }
     let Some(spec) = y::descend_mapping(node, source, &["spec"]) else { return; };
-    if y::find_pair(spec, source, "restartPolicy").is_none() {
+    if y::find_pair(spec, source, "restartPolicy").is_none() && !y::is_patch(node, ctx) {
         let kind_pair = y::find_pair(node, source, "kind").unwrap_or(node);
         diagnostics.push(Diagnostic::at_node(
             ctx.path,

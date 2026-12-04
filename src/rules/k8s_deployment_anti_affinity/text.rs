@@ -25,7 +25,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let has_anti_affinity = template_spec
         .and_then(|ts| y::descend_mapping(ts, source, &["affinity", "podAntiAffinity"]))
         .is_some();
-    if !has_anti_affinity {
+    if !has_anti_affinity && !y::is_patch(node, ctx) {
         diagnostics.push(Diagnostic::at_node(
             ctx.path,
             &replicas_pair,

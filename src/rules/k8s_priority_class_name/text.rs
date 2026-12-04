@@ -8,7 +8,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     if !matches!(kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") { return; }
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
-    if y::has_key(pod_spec, source, "priorityClassName") { return; }
+    if y::has_key(pod_spec, source, "priorityClassName") || y::is_patch(node, ctx) { return; }
     diagnostics.push(Diagnostic::at_node(
         ctx.path,
         &node,

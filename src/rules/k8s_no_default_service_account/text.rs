@@ -29,6 +29,9 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     let sa_pair = y::find_pair(pod_spec, source, "serviceAccountName");
     match sa_pair {
+        None if y::is_patch(node, ctx) => {
+            // A patch keeps the live account.
+        }
         None => {
             let kind_pair = y::find_pair(node, source, "kind").unwrap_or(node);
             diagnostics.push(Diagnostic::at_node(

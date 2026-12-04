@@ -31,6 +31,7 @@ use rayon::prelude::*;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::files::{Language, SourceFile};
+use crate::rules::path_utils::normalize_lexical;
 use crate::rules::yaml_k8s_helpers as y;
 
 /// Default Kubernetes namespace used when `metadata.namespace` is omitted.
@@ -59,6 +60,8 @@ pub struct K8sIndex {
     /// `(namespace, service_name) → selector labels` from
     /// `spec.selector` of Service manifests.
     service_selectors: FxHashMap<(String, String), FxHashMap<String, String>>,
+    /// Files a kustomization reads as patches.
+    patch_files: FxHashSet<PathBuf>,
 }
 
 impl K8sIndex {
@@ -92,6 +95,7 @@ impl K8sIndex {
     fn assemble(per_file: Vec<FileExtract>) -> Self {
         let mut idx = K8sIndex::default();
         for extract in per_file {
+            idx.patch_files.extend(extract.patch_files);
             for resource in extract.resources {
                 idx.resources
                     .entry((resource.kind, resource.namespace.clone()))
@@ -177,6 +181,12 @@ impl K8sIndex {
         })
     }
 
+    /// Whether a kustomization reads `path` as a patch.
+    #[must_use]
+    pub fn is_kustomize_patch(&self, path: &Path) -> bool {
+        self.patch_files.contains(&normalize_lexical(path))
+    }
+
     /// True when no Kubernetes resources were indexed. Useful for rules
     /// that want to short-circuit in single-file/test contexts.
     #[must_use]
@@ -200,6 +210,8 @@ struct ResourceEntry {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileExtract {
     resources: Vec<ResourceEntry>,
+    /// Files this kustomization reads as patches.
+    patch_files: Vec<PathBuf>,
 }
 
 impl FileExtract {
@@ -212,7 +224,7 @@ impl FileExtract {
         let text = std::str::from_utf8(source).ok();
         language
             .zip(text)
-            .and_then(|(language, text)| extract_source(&mut Parser::new(), language, text))
+            .and_then(|(language, text)| extract_source(&mut Parser::new(), path, language, text))
             .unwrap_or_default()
     }
 }
@@ -245,16 +257,23 @@ fn namespaces_meet(one: &str, other: &str) -> bool {
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<FileExtract> {
     // A staged run reads the index, never the disk.
     let source = crate::index_view::read_to_string(&file.path).ok()?;
-    extract_source(parser, file.language, &source)
+    extract_source(parser, &file.path, file.language, &source)
 }
 
-/// The facts of `source`, a file in `language`.
+/// The facts of `source`, the file at `path` in `language`.
 /// `None` when it holds no manifest.
-fn extract_source(parser: &mut Parser, language: Language, source: &str) -> Option<FileExtract> {
+fn extract_source(
+    parser: &mut Parser,
+    path: &Path,
+    language: Language,
+    source: &str,
+) -> Option<FileExtract> {
     // A manifest names `apiVersion`, maybe through an escape.
+    // A kustomization may name none.
     let bytes = source.as_bytes();
-    let has_key = memchr::memmem::find(bytes, b"apiVersion").is_some();
-    if !has_key && memchr::memchr(b'\\', bytes).is_none() {
+    let is_kustomization = is_kustomization(path);
+    let is_candidate = is_kustomization || memchr::memmem::find(bytes, b"apiVersion").is_some();
+    if !is_candidate && memchr::memchr(b'\\', bytes).is_none() {
         return None;
     }
     let tree = match language {
@@ -267,7 +286,48 @@ fn extract_source(parser: &mut Parser, language: Language, source: &str) -> Opti
         }
         _ => return None,
     };
-    Some(extract_from_tree(&tree, bytes))
+    let mut extract = extract_from_tree(&tree, bytes);
+    if is_kustomization {
+        extract.patch_files = patch_files(&tree, bytes, path);
+    }
+    Some(extract)
+}
+
+/// Whether kustomize reads the file at `path`.
+fn is_kustomization(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    matches!(name, Some("kustomization.yaml" | "kustomization.yml"))
+}
+
+/// The files the kustomization at `path` reads as patches.
+/// Each resolves against its folder. An inline patch names none.
+fn patch_files(tree: &Tree, source: &[u8], path: &Path) -> Vec<PathBuf> {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut documents = root.named_children(&mut cursor);
+    let Some(top) = documents.find_map(y::top_mapping_of_document) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for key in ["patches", "patchesJson6902"] {
+        let entries = y::descend_sequence(top, source, &[key]).map(y::sequence_item_mappings);
+        let paths = entries.unwrap_or_default().into_iter();
+        let pairs = paths.filter_map(|entry| y::find_pair(entry, source, "path"));
+        names.extend(pairs.filter_map(|pair| y::pair_scalar_value(pair, source)));
+    }
+    let merged = y::find_pair(top, source, "patchesStrategicMerge").and_then(y::pair_value_node);
+    let scalars = merged.map(|value| y::sequence_scalars(value, source));
+    names.extend(
+        scalars
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| !name.contains('\n')),
+    );
+    let folder = path.parent().unwrap_or(Path::new(""));
+    names
+        .iter()
+        .map(|name| normalize_lexical(&folder.join(name)))
+        .collect()
 }
 
 /// Walk the YAML stream → document children, extracting one

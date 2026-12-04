@@ -15,6 +15,9 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     if kind == "Job" || kind == "CronJob" {
         return;
     }
+    if y::is_patch(node, ctx) {
+        return;
+    }
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     for container in y::containers_of_pod_spec(pod_spec, source, false) {
         if !y::has_key(container, source, "livenessProbe") {

@@ -34,6 +34,9 @@ crate::ast_check! { |node, source, ctx, diagnostics|
                 ));
             }
         }
+        None if y::is_patch(node, ctx) => {
+            // A patch keeps the live strategy.
+        }
         None => {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,

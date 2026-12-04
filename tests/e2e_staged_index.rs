@@ -1527,6 +1527,22 @@ fn removing_the_namespace_line_is_reported() {
     gate(root).assert_finding(NAMESPACE);
 }
 
+// The kustomization in the index names the patches.
+// A patch omits its namespace; another file may not.
+#[test]
+fn a_kustomize_patch_is_known_from_the_index() {
+    let dir = repo();
+    let root = dir.path();
+    let kustomization = "resources:\n  - ../base\npatches:\n  - path: d.yaml\n";
+    commit(root, &[("overlay/kustomization.yaml", kustomization)]);
+    let patch = DEPLOY_OK.replace("  namespace: prod\n", "");
+    stage(root, &[("overlay/d.yaml", &patch)]);
+    let verdict = gate(root);
+    assert!(!verdict.out.contains(NAMESPACE), "{}", verdict.out);
+    stage(root, &[("overlay/e.yaml", &patch)]);
+    gate(root).assert_finding(NAMESPACE);
+}
+
 // The index adds a line to the namespace-less object.
 // The disk splits it into a document of its own.
 // That divergence is refused; set aside, the index decides.

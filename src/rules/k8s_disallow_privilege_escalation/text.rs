@@ -13,7 +13,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !has_escalation_false(container, source) {
+        let path = ["securityContext", "allowPrivilegeEscalation"];
+        if !has_escalation_false(container, source) && !y::is_omitted_by_patch(node, container, &path, ctx) {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,

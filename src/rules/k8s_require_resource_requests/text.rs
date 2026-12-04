@@ -10,9 +10,11 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        if !has_request_scalar(container, source, "cpu")
-            || !has_request_scalar(container, source, "memory")
-        {
+        let is_lacking = |field: &str| {
+            let path = ["resources", "requests", field];
+            !has_request_scalar(container, source, field) && !y::is_omitted_by_patch(node, container, &path, ctx)
+        };
+        if is_lacking("cpu") || is_lacking("memory") {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,

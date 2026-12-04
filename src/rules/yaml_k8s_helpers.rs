@@ -24,8 +24,8 @@ use tree_sitter::{Node, Tree};
 
 use crate::files::Language;
 
-/// The backends of the manifest rules.
-pub use crate::rules::manifest_backends::{manifest_backends, object_backends};
+/// The backends of the manifest rules, and their patch tests.
+pub use crate::rules::manifest_backends::{is_omitted_by_patch, is_patch, manifest_backends};
 
 /// `apiVersion` and `kind` of a manifest.
 pub type Identity = (String, String);

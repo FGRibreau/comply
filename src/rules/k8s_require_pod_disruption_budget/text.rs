@@ -19,7 +19,8 @@ crate::ast_check! { on ["stream"] => |node, source, ctx, diagnostics|
         return;
     }
     for (manifest, kind) in &tree_docs {
-        if kind == "Deployment" || kind == "StatefulSet" {
+        let is_workload = kind == "Deployment" || kind == "StatefulSet";
+        if is_workload && !y::is_patch(*manifest, ctx) {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 manifest,
