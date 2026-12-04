@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config_files::{self, Role};
 use crate::index_view::{Base, Blobs, Entries, Loader};
+use crate::rules::path_utils::normalize_lexical;
 use crate::toolchain::ToolchainError;
 
 /// How many references deep comply follows a policy file.
@@ -76,8 +77,6 @@ pub(crate) enum Format {
 impl Format {
     /// The format of the policy file at `path`.
     fn of(path: &Path) -> Self {
-        let name = lowercase_name(path);
-        let is_lint_data = name.starts_with(".eslintrc") || name.starts_with(".oxlintrc");
         if config_files::is_ignore_file(path) {
             Format::Ignore
         } else if config_files::is_named(path, "cargo.toml") {
@@ -88,7 +87,7 @@ impl Format {
             Format::Tsconfig
         } else if is_script(path) {
             Format::Script
-        } else if is_lint_data {
+        } else if config_files::is_lint_data(path) {
             Format::LintData
         } else {
             Format::Opaque
@@ -97,7 +96,7 @@ impl Format {
 
     /// The format of a module a lint config loads.
     fn of_module(path: &Path) -> Self {
-        let name = lowercase_name(path);
+        let name = config_files::lowercase_name(path);
         let is_data = [".json", ".jsonc", ".yaml", ".yml"]
             .iter()
             .any(|ext| name.ends_with(ext));
@@ -119,11 +118,6 @@ impl Format {
     fn is_sectioned(self) -> bool {
         matches!(self, Format::Cargo | Format::Package | Format::Tsconfig)
     }
-}
-
-/// The file name of `path`, in lowercase.
-fn lowercase_name(path: &Path) -> String {
-    crate::index_view::name_of(path).to_ascii_lowercase()
 }
 
 /// Whether `path` is a JavaScript or TypeScript module.
@@ -287,7 +281,7 @@ enum Target {
     /// Paths it may name inside the repository, the likeliest first.
     Inside(Vec<PathBuf>),
     /// A path outside the repository.
-    Outside(String),
+    Outside,
     /// A package, resolved in `node_modules`.
     Package,
 }
@@ -311,14 +305,14 @@ fn names_path(spec: &str, naming: Naming) -> bool {
 fn target_of(dir: &Path, spec: &str, naming: Naming) -> Target {
     let is_relative = names_path(spec, naming);
     if Path::new(spec).is_absolute() {
-        return Target::Outside(spec.to_owned());
+        return Target::Outside;
     }
     if !is_relative {
         return Target::Package;
     }
-    let base = crate::index_view::lexical(&dir.join(spec));
+    let base = normalize_lexical(&dir.join(spec));
     if base.starts_with("..") {
-        return Target::Outside(spec.to_owned());
+        return Target::Outside;
     }
     let with = |suffix: &str| {
         let mut text = base.clone().into_os_string();
@@ -385,8 +379,6 @@ struct Closure {
     formats: FxHashMap<PathBuf, Format>,
     /// The homes each member governs, as absolute directories.
     homes: FxHashMap<PathBuf, FxHashSet<PathBuf>>,
-    /// Specifiers that leave the repository, with their homes.
-    outside: Vec<(String, FxHashSet<PathBuf>)>,
 }
 
 impl Closure {
@@ -395,7 +387,6 @@ impl Closure {
     fn walk(side: &mut TreeSide<'_>, roots: &[(PathBuf, PathBuf)]) -> Result<Self> {
         let mut formats: FxHashMap<PathBuf, Format> = FxHashMap::default();
         let mut edges: FxHashMap<PathBuf, Vec<PathBuf>> = FxHashMap::default();
-        let mut leaving: FxHashMap<PathBuf, Vec<String>> = FxHashMap::default();
         let mut frontier: Vec<PathBuf> = Vec::new();
         for (root, _) in roots {
             if formats.insert(root.clone(), Format::of(root)).is_none() {
@@ -418,10 +409,12 @@ impl Closure {
                 let Some(bytes) = read.get(&path) else {
                     continue;
                 };
-                let (reached, outside) = references(side, &path, format, bytes);
-                leaving.insert(path.clone(), outside);
+                let reached = references(side, &path, format, bytes);
+                // The first reach sets the format, as on disk.
                 for (target, target_format) in &reached {
-                    let is_new = formats.insert(target.clone(), *target_format).is_none();
+                    let slot = formats.entry(target.clone());
+                    let is_new = matches!(slot, std::collections::hash_map::Entry::Vacant(_));
+                    slot.or_insert(*target_format);
                     next.extend(is_new.then(|| target.clone()));
                 }
                 edges.insert(
@@ -435,30 +428,20 @@ impl Closure {
             frontier = next;
         }
         if !frontier.is_empty() {
-            let what = format!(
-                "policy files reference each other more than {REFERENCE_DEPTH} levels deep, \
-                 so comply cannot tell which ones set the policy"
-            );
-            return Err(ToolchainError::Unusable { what }.into());
+            return Err(too_deep());
         }
         let mut closure = Closure {
             formats,
             ..Closure::default()
         };
         for (root, home) in roots {
-            closure.govern(root, home, &edges, &leaving);
+            closure.govern(root, home, &edges);
         }
         Ok(closure)
     }
 
     /// Records that `root` and its reach govern `home`.
-    fn govern(
-        &mut self,
-        root: &Path,
-        home: &Path,
-        edges: &FxHashMap<PathBuf, Vec<PathBuf>>,
-        leaving: &FxHashMap<PathBuf, Vec<String>>,
-    ) {
+    fn govern(&mut self, root: &Path, home: &Path, edges: &FxHashMap<PathBuf, Vec<PathBuf>>) {
         let mut pending = vec![root.to_path_buf()];
         let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
         while let Some(path) = pending.pop() {
@@ -469,10 +452,6 @@ impl Closure {
                 .entry(path.clone())
                 .or_default()
                 .insert(home.to_path_buf());
-            for spec in leaving.get(&path).into_iter().flatten() {
-                let homes = FxHashSet::from_iter([home.to_path_buf()]);
-                self.outside.push((spec.clone(), homes));
-            }
             pending.extend(edges.get(&path).into_iter().flatten().cloned());
         }
     }
@@ -487,29 +466,33 @@ fn too_many() -> anyhow::Error {
     ToolchainError::Unusable { what }.into()
 }
 
+/// Policy files reference each other past `REFERENCE_DEPTH`.
+fn too_deep() -> anyhow::Error {
+    let what = format!(
+        "policy files reference each other more than {REFERENCE_DEPTH} levels deep, \
+         so comply cannot tell which ones set the policy"
+    );
+    ToolchainError::Unusable { what }.into()
+}
+
 /// What the file at `path` names in the tree `side`.
 /// Its `bytes` say so.
-/// Also the specifiers that leave the repository.
+/// The disk closure refuses what leaves the repository.
 fn references(
     side: &TreeSide<'_>,
     path: &Path,
     format: Format,
     bytes: &[u8],
-) -> (Vec<(PathBuf, Format)>, Vec<String>) {
+) -> Vec<(PathBuf, Format)> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     if side.is_link(path) {
-        return match link_target(&dir, bytes) {
-            Some(target) if side.holds(&target) => (vec![(target, format)], Vec::new()),
-            // A dangling link names no file.
-            Some(_) => (Vec::new(), Vec::new()),
-            None => (
-                Vec::new(),
-                vec![String::from_utf8_lossy(bytes).into_owned()],
-            ),
-        };
+        // A dangling or leaving link names no file here.
+        return link_target(&dir, bytes)
+            .filter(|target| side.holds(target))
+            .map(|target| vec![(target, format)])
+            .unwrap_or_default();
     }
     let mut reached = Vec::new();
-    let mut outside = Vec::new();
     for (spec, naming, target_format) in specifiers(path, format, bytes) {
         match target_of(&dir, &spec, naming) {
             Target::Inside(candidates) => {
@@ -518,12 +501,11 @@ fn references(
                     .find(|candidate| side.holds(candidate));
                 reached.extend(found.map(|target| (target, target_format)));
             }
-            Target::Outside(spec) => outside.push(spec),
-            // The disk closure resolves packages.
-            Target::Package => {}
+            // The disk closure resolves packages and refuses escapes.
+            Target::Outside | Target::Package => {}
         }
     }
-    (reached, outside)
+    reached
 }
 
 /// Where a link in `dir` whose text is `bytes` leads.
@@ -533,7 +515,7 @@ fn link_target(dir: &Path, bytes: &[u8]) -> Option<PathBuf> {
     if target.is_absolute() {
         return None;
     }
-    let inside = crate::index_view::lexical(&dir.join(target));
+    let inside = normalize_lexical(&dir.join(target));
     (!inside.starts_with("..")).then_some(inside)
 }
 
@@ -627,6 +609,8 @@ pub(crate) fn on_disk(top: &Path, dirs: &FxHashSet<PathBuf>) -> Result<DiskClosu
             }
         }
     }
+    closure.named_dirs.sort_unstable();
+    closure.named_dirs.dedup();
     closure.walk(&roots)?;
     Ok(closure)
 }
@@ -658,11 +642,7 @@ impl DiskClosure {
             frontier = next;
         }
         if !frontier.is_empty() {
-            let what = format!(
-                "policy files reference each other more than {REFERENCE_DEPTH} levels deep, \
-                 so comply cannot tell which ones set the policy"
-            );
-            return Err(ToolchainError::Unusable { what }.into());
+            return Err(too_deep());
         }
         let roots = self.roots.clone();
         for (root, home) in roots {
@@ -731,16 +711,16 @@ impl DiskClosure {
             let Some(candidate) = groups.iter().find_map(|group| {
                 group
                     .iter()
-                    .find(|candidate| candidate.is_file() || lexical_abs(candidate).is_file())
+                    .find(|candidate| candidate.is_file() || normalize_lexical(candidate).is_file())
             }) else {
                 continue;
             };
-            for read in [candidate.clone(), lexical_abs(candidate)] {
+            for read in [candidate.clone(), normalize_lexical(candidate)] {
                 let Ok(target) = read.canonicalize() else {
                     continue;
                 };
                 let resolved = if target.starts_with(&self.real_top) || self.is_packaged(&target) {
-                    Resolved::Found(lexical_abs(&read), target)
+                    Resolved::Found(normalize_lexical(&read), target)
                 } else {
                     Resolved::Leaving(spec.to_owned())
                 };
@@ -753,9 +733,7 @@ impl DiskClosure {
     /// Whether `real` sits in a package, under a `node_modules`.
     fn is_packaged(&self, real: &Path) -> bool {
         let inside = real.strip_prefix(&self.real_top).unwrap_or(real);
-        inside
-            .components()
-            .any(|part| part.as_os_str() == "node_modules")
+        crate::index_view::is_package_path(inside)
     }
 
     /// The path of `real` from the repository root, outside packages.
@@ -895,10 +873,13 @@ impl DiskClosure {
                 let is_extended = project != real;
                 let dropped = judged.iter().find(|file| {
                     let is_governed = file.ancestors().any(|dir| dir == home);
+                    // A pattern comply cannot read counts as a drop.
                     let is_dropped = || {
                         let file = file.canonicalize().unwrap_or_else(|_| (*file).clone());
                         let root = project.parent().unwrap_or(&project);
-                        self.holds(&cut, root, &file) && !self.holds(&with, root, &file)
+                        let was_held = self.holds(&cut, root, &file).unwrap_or(true);
+                        let is_held = self.holds(&with, root, &file).unwrap_or(false);
+                        was_held && !is_held
                     };
                     is_extended && is_governed && is_dropped()
                 });
@@ -989,7 +970,8 @@ impl DiskClosure {
     }
 
     /// Whether the project `chain`, rooted in `root`, holds `file`.
-    fn holds(&self, chain: &[PathBuf], root: &Path, file: &Path) -> bool {
+    /// `None` when a pattern cannot be read.
+    fn holds(&self, chain: &[PathBuf], root: &Path, file: &Path) -> Option<bool> {
         let scope = |key: &str| {
             chain.iter().find_map(|path| {
                 let patterns = self.members.get(path)?.tsconfig.as_ref()?.get(key)?;
@@ -1001,21 +983,22 @@ impl DiskClosure {
         let listed = files.as_ref().is_some_and(|(dir, names)| {
             names
                 .iter()
-                .any(|name| lexical_abs(&dir.join(name)) == file)
+                .any(|name| normalize_lexical(&dir.join(name)) == file)
         });
         if listed {
-            return true;
+            return Some(true);
         }
         let include = match (scope("include"), &files) {
             (Some(include), _) => include,
             (None, None) => (root.to_path_buf(), vec!["**/*".to_owned()]),
-            (None, Some(_)) => return false,
+            (None, Some(_)) => return Some(false),
         };
         let exclude = scope("exclude").unwrap_or_else(|| {
             let defaults = ["node_modules", "bower_components", "jspm_packages"];
             (root.to_path_buf(), defaults.map(str::to_owned).to_vec())
         });
-        matches_any(&include, file, false) && !matches_any(&exclude, file, true)
+        let is_included = matches_any(&include, file, false)?;
+        Some(is_included && !matches_any(&exclude, file, true)?)
     }
 }
 
@@ -1062,10 +1045,10 @@ fn is_rigor_key(key: &str) -> bool {
 /// Whether a tsconfig pattern of `scope` matches `file`.
 /// A last segment without dot or wildcard names a directory.
 /// An excluded directory drops what it holds.
-fn matches_any(scope: &(PathBuf, Vec<String>), file: &Path, is_exclude: bool) -> bool {
+fn matches_any(scope: &(PathBuf, Vec<String>), file: &Path, is_exclude: bool) -> Option<bool> {
     let (dir, patterns) = scope;
-    patterns.iter().any(|pattern| {
-        let joined = lexical_abs(&dir.join(pattern));
+    patterns.iter().try_fold(false, |is_found, pattern| {
+        let joined = normalize_lexical(&dir.join(pattern));
         let last = joined
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1076,26 +1059,32 @@ fn matches_any(scope: &(PathBuf, Vec<String>), file: &Path, is_exclude: bool) ->
         } else {
             joined
         };
-        let built = glob.to_str().and_then(|text| {
-            globset::GlobBuilder::new(text)
-                .literal_separator(true)
-                .build()
-                .ok()
-        });
-        let Some(glob) = built.map(|glob| glob.compile_matcher()) else {
-            return false;
-        };
-        if is_exclude {
+        let glob = globset::GlobBuilder::new(&ts_wildcards_only(glob.to_str()?))
+            .literal_separator(true)
+            .build()
+            .ok()?
+            .compile_matcher();
+        let is_match = if is_exclude {
             file.ancestors().any(|path| glob.is_match(path))
         } else {
             glob.is_match(file)
-        }
+        };
+        Some(is_found || is_match)
     })
 }
 
-/// `path` with its `.` and `..` resolved by name.
-fn lexical_abs(path: &Path) -> PathBuf {
-    crate::index_view::lexical(path)
+/// `pattern` with only TypeScript's wildcards left special.
+/// TypeScript reads `[slug]` and `{a,b}` as plain names.
+fn ts_wildcards_only(pattern: &str) -> String {
+    let mut escaped = String::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        if matches!(ch, '[' | ']' | '{' | '}') {
+            escaped.extend(['[', ch, ']']);
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
 }
 
 /// The member at `real`, parsed when its format names files.
@@ -1210,11 +1199,7 @@ fn policy_of(format: Format, blob: &[u8]) -> Option<serde_json::Value> {
         .get(COMPILER_OPTIONS)
         .and_then(|value| value.as_object());
     for (key, value) in options.into_iter().flatten() {
-        let is_named_rigor = TSCONFIG_RIGOR_KEYS.contains(&key.as_str());
-        let is_prefixed_rigor = TSCONFIG_RIGOR_PREFIXES
-            .iter()
-            .any(|prefix| key.starts_with(prefix));
-        if is_named_rigor || is_prefixed_rigor {
+        if is_rigor_key(key) {
             kept.insert(format!("compilerOptions.{key}"), value.clone());
         }
     }
@@ -1294,14 +1279,11 @@ fn ignores_differ(top: &Path, path: &Path, sides: [&Tree<'_>; 2]) -> bool {
 /// The matcher of the ignore file `path` on one side.
 /// An absent file ignores nothing.
 /// A line that fails to parse is skipped.
+/// Text that is not UTF-8 gives none.
 fn ignore_matcher(home: &Path, path: &Path, tree: &Tree<'_>) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(home);
     if tree.entries.contains_key(path) {
-        let text = String::from_utf8_lossy(tree.blob(path)?).into_owned();
-        for line in text.lines() {
-            // A walk skips such a line too.
-            builder.add_line(None, line).ok();
-        }
+        crate::index_view::add_ignore_text(&mut builder, None, tree.blob(path)?).ok()?;
     }
     builder.build().ok()
 }
@@ -1526,6 +1508,43 @@ mod tests {
         );
     }
 
+    // The last reach once overwrote the first one's format.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_keeps_the_format_it_was_first_reached_as() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path().canonicalize().expect("resolved");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&top)
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        let config = r#"{"extends": "./base.json"}"#;
+        std::fs::write(top.join("tsconfig.json"), config).expect("written");
+        std::fs::write(top.join("base.json"), "{}").expect("written");
+        std::os::unix::fs::symlink("base.json", top.join("l.json")).expect("linked");
+        git(&["add", "."]);
+        let entries = crate::index_view::entries(&top).expect("entries");
+        let mut loader = Loader::new(&top);
+        let mut blobs = Blobs::default();
+        let mut side = TreeSide {
+            entries: &entries,
+            loader: &mut loader,
+            blobs: &mut blobs,
+        };
+        let roots = [
+            (PathBuf::from("tsconfig.json"), top.clone()),
+            (PathBuf::from("l.json"), top.clone()),
+        ];
+        let closure = Closure::walk(&mut side, &roots).expect("walks");
+        let format = closure.formats.get(Path::new("base.json"));
+        assert!(matches!(format, Some(Format::Tsconfig)), "{format:?}");
+    }
+
     #[test]
     fn targets_resolve_inside_outside_or_to_a_package() {
         let dir = Path::new("web");
@@ -1536,18 +1555,35 @@ mod tests {
             candidates,
             [PathBuf::from("base"), PathBuf::from("base.json")]
         );
-        assert!(matches!(
-            target_of(dir, "../../x.json", Naming::Extends),
-            Target::Outside(_)
-        ));
+        for escape in ["../../x.json", "../../../x.json"] {
+            let target = target_of(dir, escape, Naming::Extends);
+            assert!(matches!(target, Target::Outside), "{escape}");
+        }
         assert!(matches!(
             target_of(dir, "/etc/x.json", Naming::Extends),
-            Target::Outside(_)
+            Target::Outside
         ));
         assert!(matches!(
             target_of(dir, "@org/tsconfig", Naming::Extends),
             Target::Package
         ));
+    }
+
+    // Named directories once came in hash order.
+    #[test]
+    fn named_dirs_come_sorted() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path().canonicalize().expect("resolved");
+        let names: Vec<PathBuf> = (0..8)
+            .map(|at| PathBuf::from(format!("d{at}/tsconfig.json")))
+            .collect();
+        for name in &names {
+            std::fs::create_dir_all(top.join(name)).expect("created");
+        }
+        let parents = names.iter().filter_map(|name| name.parent());
+        let dirs = parents.map(|parent| top.join(parent)).collect();
+        let closure = on_disk(&top, &dirs).expect("walks");
+        assert_eq!(closure.named_dirs(), names.as_slice());
     }
 
     // Two files, each the other's reference, still end the walk.
@@ -1617,9 +1653,11 @@ mod tests {
         let top = dir.path().canonicalize().expect("resolved");
         std::fs::create_dir_all(top.join(".nuxt")).expect("created");
         std::fs::create_dir_all(top.join("src")).expect("created");
+        std::fs::create_dir_all(top.join("src/[slug]")).expect("created");
         std::fs::write(top.join("src/a.ts"), "").expect("written");
-        let judged = [top.join("src/a.ts")];
-        let dirs = FxHashSet::from_iter([top.join("src"), top.clone()]);
+        std::fs::write(top.join("src/[slug]/page.ts"), "").expect("written");
+        let judged = [top.join("src/a.ts"), top.join("src/[slug]/page.ts")];
+        let dirs = FxHashSet::from_iter([top.join("src"), top.join("src/[slug]"), top.clone()]);
         let cases = [
             (
                 r#"{"compilerOptions": {"strict": true, "skipLibCheck": true}, "include": ["../src"]}"#,
@@ -1634,6 +1672,7 @@ mod tests {
                 Some("it loosens `noImplicitAny`"),
             ),
             (r#"{"exclude": ["../src"]}"#, Some("it drops")),
+            (r#"{"exclude": ["../src/[slug]"]}"#, Some("it drops")),
         ];
         std::fs::write(
             top.join("tsconfig.json"),

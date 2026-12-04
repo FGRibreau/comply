@@ -57,6 +57,10 @@ const LEN_ZERO: &str =
 /// A clean crate root.
 const CLEAN_LIB: &str = "//! Fixture.\n/// One.\npub const ONE: u8 = 1;\n";
 
+/// A member manifest pinning its own dependency version.
+const STRAY_MEMBER: &str = "[package]\nname = \"member\"\nversion = \"0.1.0\"\n\
+                            edition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n";
+
 /// A clean module, staged as the change under judgment.
 const TWO_TS: &str = "export const TWO = 2;\n";
 
@@ -186,6 +190,19 @@ impl Verdict {
     fn assert_passes(&self) {
         assert_eq!(self.code, Some(0), "{}", self.out);
     }
+
+    /// The gate judged files and found them clean.
+    /// A run judging nothing also exits 0.
+    fn assert_clear(&self) {
+        self.assert_passes();
+        assert!(self.out.contains("comply: all clear"), "{}", self.out);
+    }
+
+    /// The gate judged no file at all.
+    fn assert_judges_nothing(&self) {
+        self.assert_passes();
+        assert!(self.out.contains("no files to lint"), "{}", self.out);
+    }
 }
 
 /// Runs the gate in `root`, as the commit hook does.
@@ -270,7 +287,7 @@ fn a_committed_subdirectory_config_applies() {
     let root = dir.path();
     commit(root, &[("sub/comply.toml", DISABLE_TOML)]);
     stage(root, &[("sub/cm.yaml", BAD_CM)]);
-    gate(root).assert_passes();
+    gate(root).assert_clear();
 }
 
 #[test]
@@ -346,7 +363,7 @@ fn a_config_change_alone_passes_then_applies() {
     gate(root).assert_passes();
     git(root, &["commit", "-qm", "loosen"]);
     stage(root, &[("cm.yaml", BAD_CM)]);
-    gate(root).assert_passes();
+    gate(root).assert_clear();
 }
 
 // An ignore change counts when it ignores a tracked file.
@@ -435,6 +452,28 @@ fn a_workspace_root_off_the_ancestors_is_checked_on_disk() {
     write(root, "ws/Cargo.toml", &allowed);
     stage(root, &[("member/src/lib.rs", LEN_ZERO)]);
     gate(root).assert_refused_naming("differ from", "ws/Cargo.toml");
+}
+
+// A manifest past the read cap counts in both runs.
+// Its workspace once counted in a staged run only.
+#[test]
+fn a_workspace_past_the_read_cap_counts_alike_staged_or_not() {
+    let dir = repo();
+    let root = dir.path();
+    let padding = "# pad\n".repeat(200_000);
+    let workspace = format!("{padding}[workspace]\nmembers = [\"member\"]\n");
+    commit(root, &[("Cargo.toml", &workspace)]);
+    stage(root, &[("member/Cargo.toml", STRAY_MEMBER)]);
+    let rule = "rust-workspace-deps-centralized";
+    let staged = gate(root);
+    assert!(!staged.out.contains(rule), "{}", staged.out);
+    let scan = common::comply()
+        .current_dir(root)
+        .arg("member/Cargo.toml")
+        .output()
+        .unwrap();
+    let on_disk = verdict_of(&scan);
+    assert!(!on_disk.out.contains(rule), "{}", on_disk.out);
 }
 
 #[test]
@@ -672,6 +711,15 @@ fn a_generated_base_that_drops_a_judged_file_is_refused() {
     let dir = nuxt_repo("{\"exclude\": [\"../a.ts\"]}\n");
     let root = dir.path();
     stage(root, &[("a.ts", TWO_TS)]);
+    gate(root).assert_refused_naming(GENERATED_LOOSENS, ".nuxt/tsconfig.json");
+}
+
+// TypeScript reads `[slug]` as a plain name.
+#[test]
+fn a_generated_base_that_drops_a_bracketed_dir_is_refused() {
+    let dir = nuxt_repo("{\"exclude\": [\"../app/[slug]\"]}\n");
+    let root = dir.path();
+    stage(root, &[("app/[slug]/page.ts", TWO_TS)]);
     gate(root).assert_refused_naming(GENERATED_LOOSENS, ".nuxt/tsconfig.json");
 }
 
@@ -1209,7 +1257,32 @@ fn a_config_linked_to_a_tracked_file_applies() {
     git(root, &["add", "config/x.toml", "comply.toml"]);
     git(root, &["commit", "-qm", "link"]);
     stage(root, &[("cm.yaml", BAD_CM)]);
-    gate(root).assert_passes();
+    gate(root).assert_clear();
+}
+
+// An untracked ignore file beside a staged file is refused.
+// The refusal comes before any walk could hide the file.
+#[test]
+fn an_untracked_gitignore_beside_a_staged_file_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    stage(root, &[("sub/cm.yaml", BAD_CM)]);
+    write(root, "sub/.gitignore", "cm.yaml\n");
+    gate(root).assert_refused_naming(UNTRACKED_REMEDY, "sub/.gitignore");
+}
+
+// Two levels up once folded back into the repository.
+#[cfg(unix)]
+#[test]
+fn a_config_linked_two_levels_up_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "x.toml", DISABLE_TOML);
+    std::os::unix::fs::symlink("../../x.toml", root.join("comply.toml")).unwrap();
+    git(root, &["add", "x.toml", "comply.toml"]);
+    git(root, &["commit", "-qm", "link"]);
+    stage(root, &[("cm.yaml", BAD_CM)]);
+    gate(root).assert_refused("links outside the repository");
 }
 
 // ESLint ignores often live in a linked `.prettierignore`.
@@ -1223,7 +1296,7 @@ fn a_linked_eslintignore_keeps_its_lines() {
     git(root, &["add", ".prettierignore", ".eslintignore"]);
     git(root, &["commit", "-qm", "ignore"]);
     stage(root, &[("b.ts", NESTED_TERNARY)]);
-    gate(root).assert_passes();
+    gate(root).assert_judges_nothing();
 }
 
 // A link resolves through each hop, whatever the names.
@@ -1238,7 +1311,7 @@ fn a_config_linked_through_two_links_applies() {
     git(root, &["add", "config", "comply.toml"]);
     git(root, &["commit", "-qm", "links"]);
     stage(root, &[("cm.yaml", BAD_CM)]);
-    gate(root).assert_passes();
+    gate(root).assert_clear();
 }
 
 #[cfg(unix)]
@@ -1251,7 +1324,7 @@ fn a_clippy_toml_linked_to_another_name_applies() {
     git(root, &["add", "lints", "clippy.toml"]);
     git(root, &["commit", "-qm", "link"]);
     stage(root, &[("src/lib.rs", &CLEAN_LIB.replace("= 1", "= 2"))]);
-    gate(root).assert_passes();
+    gate(root).assert_clear();
 }
 
 // A staged link is judged by its target's text.

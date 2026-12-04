@@ -295,6 +295,22 @@ pub(crate) fn test_git() -> Command {
     cmd
 }
 
+/// The first git failure a root check met.
+/// The run then refuses: its searches may stop elsewhere.
+static ROOT_CHECK_FAILURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Refuses a run whose root check could not run git.
+pub(crate) fn refuse_root_check_failure() -> Result<()> {
+    let Some(why) = ROOT_CHECK_FAILURE.get() else {
+        return Ok(());
+    };
+    let what = format!(
+        "comply could not ask git where a repository starts: {}",
+        crate::output::one_line(why)
+    );
+    Err(crate::toolchain::ToolchainError::Unusable { what }.into())
+}
+
 /// Whether git opens `dir` as a working tree root.
 /// An empty or forged `.git` then cuts no search.
 fn is_repo_root(dir: &Path) -> bool {
@@ -302,17 +318,19 @@ fn is_repo_root(dir: &Path) -> bool {
     let Ok(canonical) = dir.canonicalize() else {
         return false;
     };
-    let mut roots = ROOTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let known = roots.get_or_insert_with(FxHashMap::default);
-    if let Some(&is_root) = known.get(&canonical) {
+    let roots = || {
+        ROOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let known = roots()
+        .as_ref()
+        .and_then(|known| known.get(&canonical).copied());
+    if let Some(is_root) = known {
         return is_root;
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(&canonical)
-        .args(["rev-parse", "--show-toplevel"]);
+    let mut cmd = crate::index_view::git_in(&canonical);
+    cmd.args(["rev-parse", "--show-toplevel"]);
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -321,12 +339,21 @@ fn is_repo_root(dir: &Path) -> bool {
     ] {
         cmd.env_remove(name);
     }
-    let top = run_git(&mut cmd, "git rev-parse --show-toplevel")
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end()));
+    let top = match run_git(&mut cmd, "git rev-parse --show-toplevel") {
+        Ok(output) => output
+            .status
+            .success()
+            .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end())),
+        Err(error) => {
+            ROOT_CHECK_FAILURE.get_or_init(|| format!("{error:#}"));
+            None
+        }
+    };
     let is_root = top.and_then(|top| top.canonicalize().ok()) == Some(canonical.clone());
-    known.insert(canonical, is_root);
+    let mut known = roots();
+    known
+        .get_or_insert_with(FxHashMap::default)
+        .insert(canonical, is_root);
     is_root
 }
 
@@ -465,7 +492,7 @@ pub fn discover(mode: &ScanMode) -> Result<(Vec<SourceFile>, Option<Divergence>)
         policy.refuse(&listed)?;
     }
     let files = drop_complyignored(files, &base, &top);
-    let files = drop_eslint_ignored(files, &base, &base);
+    let files = drop_eslint_ignored(files, &base);
     if let Some(divergence) = &divergence {
         divergence.refuse_nested()?;
         divergence.refuse_stale(&base, &files)?;
@@ -562,8 +589,6 @@ pub struct Divergence {
     /// Files whose changes git hides from its diff.
     /// Paths are absolute.
     hidden: FxHashSet<PathBuf>,
-    /// The index entries, until a staged run reads them.
-    entries: Entries,
     /// The entries of the judged revision.
     judged: Entries,
     /// The policy files tools read on disk.
@@ -639,7 +664,7 @@ impl Divergence {
         paths.extend(hidden.iter().cloned());
         let dirs = dirs_above(listed);
         let judged = match rev {
-            None => entries.clone(),
+            None => entries,
             Some(rev) => crate::index_view::tree(top, rev)?,
         };
         let index_digests = match rev {
@@ -655,7 +680,6 @@ impl Divergence {
             untracked,
             excluded: FxHashSet::default(),
             hidden,
-            entries,
             judged,
             closure: crate::staged_policy::on_disk(top, &dirs)?,
             unindexed: Vec::new(),
@@ -684,18 +708,17 @@ impl Divergence {
             .ok()
     }
 
+    /// The policy files the closure reached, as absolute paths.
+    fn members(&self) -> FxHashSet<PathBuf> {
+        let inside = self.closure.inside_paths().into_iter();
+        inside.map(|path| self.top.join(path)).collect()
+    }
+
     /// Checks the files the run reads against the judged revision.
     /// git hashes each tracked one as it would stage it.
     /// Untracked ones a tool reads wait for the config.
     fn check_disk(&mut self, listed: &[PathBuf], dirs: &FxHashSet<PathBuf>) -> Result<()> {
-        let locale_dirs: FxHashSet<&Path> = listed
-            .iter()
-            .filter(|path| is_read_beside(path))
-            .filter_map(|path| path.parent())
-            .collect();
-        let is_beside = |path: &Path| {
-            is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir))
-        };
+        let locale_dirs = locale_dirs(listed);
         let tracked = self.judged.keys().map(|path| self.top.join(path));
         let on_disk = dirs
             .iter()
@@ -704,14 +727,9 @@ impl Divergence {
             .filter(|path| path.symlink_metadata().is_ok_and(|meta| !meta.is_dir()));
         let decisive: Vec<PathBuf> = tracked
             .chain(on_disk)
-            .filter(|path| is_config_in(path, dirs) || is_beside(path))
+            .filter(|path| is_config_in(path, dirs) || is_beside_listed(&locale_dirs, path))
             .collect();
-        let members: FxHashSet<PathBuf> = self
-            .closure
-            .inside_paths()
-            .into_iter()
-            .map(|path| self.top.join(path))
-            .collect();
+        let members = self.members();
         let mut read: Vec<PathBuf> = listed
             .iter()
             .cloned()
@@ -781,11 +799,8 @@ impl Divergence {
             .into_iter()
             .filter_map(|(dir, oid)| {
                 let mut builder = GitignoreBuilder::new(self.top.join(&dir));
-                let text = String::from_utf8_lossy(blobs.get(&oid)?).into_owned();
-                for line in text.lines() {
-                    // git skips such a line too.
-                    builder.add_line(None, line).ok();
-                }
+                let bytes = blobs.get(&oid)?;
+                crate::index_view::add_ignore_text(&mut builder, None, bytes).ok()?;
                 Some((dir, builder.build().ok()?))
             })
             .collect();
@@ -901,7 +916,7 @@ impl Divergence {
     /// Makes the staged index what comply reads.
     /// Returns the policy the commit changes.
     fn read_index(&mut self, listed: &[PathBuf]) -> Result<crate::staged_policy::StagedPolicy> {
-        let entries = std::mem::take(&mut self.entries);
+        let entries = self.judged.clone();
         let (snapshot, policy) =
             crate::index_view::Snapshot::load(&self.top, entries, listed, &self.closure)?;
         crate::index_view::install(snapshot)?;
@@ -1005,21 +1020,10 @@ impl Divergence {
             return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
         }
         let dirs = dirs_above(listed);
-        let locale_dirs: FxHashSet<&Path> = listed
-            .iter()
-            .filter(|path| is_read_beside(path))
-            .filter_map(|path| path.parent())
-            .collect();
-        let members: FxHashSet<PathBuf> = self
-            .closure
-            .inside_paths()
-            .into_iter()
-            .map(|path| self.top.join(path))
-            .collect();
+        let locale_dirs = locale_dirs(listed);
+        let members = self.members();
         let is_read = |path: &Path| {
-            let is_beside =
-                is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir));
-            let is_comply_read = is_config_in(path, &dirs) || is_beside;
+            let is_comply_read = is_config_in(path, &dirs) || is_beside_listed(&locale_dirs, path);
             is_comply_read || members.contains(path)
         };
         let read: Vec<&Path> = self
@@ -1105,12 +1109,7 @@ impl Divergence {
     /// The repository's index keeps the rest, like the disk.
     fn left_staged(&self, found: &[&Path]) -> Result<FxHashSet<PathBuf>> {
         let is_temporary = self.index_digests.len() > 1;
-        let members: FxHashSet<PathBuf> = self
-            .closure
-            .inside_paths()
-            .into_iter()
-            .map(|path| self.top.join(path))
-            .collect();
+        let members = self.members();
         let own: Vec<PathBuf> = found
             .iter()
             .filter(|path| is_read_by_comply_only(path) && !members.contains(**path))
@@ -1212,9 +1211,14 @@ fn index_digests(top: &Path) -> Result<Vec<(PathBuf, Option<[u8; 32]>)>> {
         if !is_inherited {
             cmd.env_remove("GIT_INDEX_FILE");
         }
-        let stdout = crate::index_view::stdout_of(cmd, "git rev-parse --git-path index")?;
+        let label = "git rev-parse --git-path index";
+        let stdout = crate::index_view::stdout_of(cmd, label)?;
         let printed = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
-        let path = top.join(crate::index_view::path_of(printed).unwrap_or_default());
+        let Some(printed) = crate::index_view::path_of(printed) else {
+            let what = format!("{label} printed a path comply cannot read");
+            return Err(crate::toolchain::ToolchainError::Unusable { what }.into());
+        };
+        let path = top.join(printed);
         if found.iter().all(|(known, _)| *known != path) {
             let digest = digest_of(&path)?;
             found.push((path, digest));
@@ -1406,7 +1410,6 @@ pub fn refuse_foreign_configs(
     }
     let cwd = working_directory()?;
     let top = git_toplevel(&cwd)?;
-    let base = &cwd;
     let applied = applied.map(|dir| absolute(&cwd, &dir.join(crate::config::CONFIG_FILE_NAME)));
     let shown = |path: &Path| crate::output::path_line(path.strip_prefix(&top).unwrap_or(path));
     let applied_name = applied
@@ -1436,7 +1439,7 @@ pub fn refuse_foreign_configs(
     let gaps: Vec<(PathBuf, String)> = files
         .iter()
         .filter_map(|file| {
-            let path = absolute(base, &file.path);
+            let path = absolute(&cwd, &file.path);
             let dir = path.parent()?;
             let own = governing
                 .entry(dir.to_path_buf())
@@ -1487,6 +1490,17 @@ fn is_read_beside(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
+/// The directories whose files rules read beside `listed`.
+fn locale_dirs(listed: &[PathBuf]) -> FxHashSet<&Path> {
+    let beside = listed.iter().filter(|path| is_read_beside(path));
+    beside.filter_map(|path| path.parent()).collect()
+}
+
+/// Whether a rule reads `path` beside a file of `locale_dirs`.
+fn is_beside_listed(locale_dirs: &FxHashSet<&Path>, path: &Path) -> bool {
+    is_read_beside(path) && path.parent().is_some_and(|dir| locale_dirs.contains(dir))
+}
+
 /// `path` from `cwd`, its `.` and `..` resolved by name.
 pub(crate) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
@@ -1505,20 +1519,21 @@ pub(crate) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
 /// `path` named from `cwd`, as a scan names changed files.
 /// By name only: links stay as written.
 pub(crate) fn named_from(cwd: &Path, path: &Path) -> PathBuf {
-    let lexical = crate::index_view::lexical;
-    relative_to(&lexical(&cwd.join(path)), &lexical(cwd))
+    use crate::rules::path_utils::normalize_lexical;
+    relative_to(&normalize_lexical(&cwd.join(path)), &normalize_lexical(cwd))
 }
 
-/// Drop what ESLint ignores, as a walk of `scan_root` does.
+/// Drop what ESLint ignores, as a walk of `root` does.
+/// Paths are relative to `root`.
 /// Its ignores cover the TypeScript family only.
 /// Their globs often name what ESLint never lints.
-fn drop_eslint_ignored(files: Vec<SourceFile>, scan_root: &Path, base: &Path) -> Vec<SourceFile> {
-    let by_config = crate::project::eslint_ignore::load(scan_root);
-    let by_file = crate::project::eslint_ignore::load_ignore_files(scan_root);
+fn drop_eslint_ignored(files: Vec<SourceFile>, root: &Path) -> Vec<SourceFile> {
+    let by_config = crate::project::eslint_ignore::load(root);
+    let by_file = crate::project::eslint_ignore::load_ignore_files(root);
     files
         .into_iter()
         .filter(|file| {
-            let path = base.join(&file.path);
+            let path = root.join(&file.path);
             let is_ignored =
                 is_ignored_by(by_config.as_ref(), &path) || is_ignored_by(by_file.as_ref(), &path);
             !file.language.is_typescript_family() || !is_ignored
@@ -1732,8 +1747,8 @@ fn walk_directory(path: &Path) -> Result<(Vec<SourceFile>, FxHashSet<PathBuf>)> 
 /// Files a walk of `path` finds, and directories it enters.
 /// A staged run walks the index; others walk the disk.
 fn walked_paths(path: &Path) -> Result<(Vec<PathBuf>, FxHashSet<PathBuf>)> {
-    if let Some(indexed) = crate::index_view::staged_walk(path) {
-        return staged_paths(path, indexed);
+    if let Some((cwd, indexed)) = crate::index_view::staged_walk(path) {
+        return Ok(staged_paths(path, &cwd, indexed));
     }
     let mut found = Vec::new();
     let mut entered = FxHashSet::default();
@@ -1752,8 +1767,12 @@ fn walked_paths(path: &Path) -> Result<(Vec<PathBuf>, FxHashSet<PathBuf>)> {
 /// Of the `indexed` files under `root`, those a walk keeps.
 /// Also the directories that hold them.
 /// Ignore files come from the index; local excludes never apply.
-fn staged_paths(root: &Path, indexed: Vec<PathBuf>) -> Result<(Vec<PathBuf>, FxHashSet<PathBuf>)> {
-    let cwd = working_directory()?;
+/// Relative paths start from `cwd`.
+fn staged_paths(
+    root: &Path,
+    cwd: &Path,
+    indexed: Vec<PathBuf>,
+) -> (Vec<PathBuf>, FxHashSet<PathBuf>) {
     let mut matchers: FxHashMap<PathBuf, Option<Gitignore>> = FxHashMap::default();
     let mut found = Vec::new();
     let mut entered = FxHashSet::default();
@@ -1767,7 +1786,7 @@ fn staged_paths(root: &Path, indexed: Vec<PathBuf>) -> Result<(Vec<PathBuf>, FxH
             name.to_str()
                 .is_some_and(|name| EXCLUDED_DIRS.contains(&name))
         }) || is_hidden_non_config(&below);
-        if is_pruned || is_index_ignored(&absolute(&cwd, &file), &mut matchers) {
+        if is_pruned || is_index_ignored(&absolute(cwd, &file), &mut matchers) {
             continue;
         }
         let mut dir = file.parent();
@@ -1780,7 +1799,7 @@ fn staged_paths(root: &Path, indexed: Vec<PathBuf>) -> Result<(Vec<PathBuf>, FxH
         }
         found.push(file);
     }
-    Ok((found, entered))
+    (found, entered)
 }
 
 /// TypeScript declaration files (`.d.ts`, `.d.mts`, `.d.cts`, `.d.tsx`) under
@@ -1797,9 +1816,7 @@ fn staged_paths(root: &Path, indexed: Vec<PathBuf>) -> Result<(Vec<PathBuf>, FxH
 pub fn discover_declaration_files(path: &Path) -> Vec<PathBuf> {
     let by_config = crate::project::eslint_ignore::load(path);
     let found: Vec<PathBuf> = match crate::index_view::staged_walk(path) {
-        Some(indexed) => staged_paths(path, indexed)
-            .map(|(found, _)| found)
-            .unwrap_or_default(),
+        Some((cwd, indexed)) => staged_paths(path, &cwd, indexed).0,
         None => project_walker(path)
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -2035,7 +2052,7 @@ mod tests {
             .iter()
             .filter_map(|name| classify(Path::new(name)))
             .collect();
-        let kept = drop_eslint_ignored(files, &top, &top);
+        let kept = drop_eslint_ignored(files, &top);
         let names: Vec<&Path> = kept.iter().map(|file| file.path.as_path()).collect();
         assert_eq!(names, vec![Path::new("cm.yaml")]);
     }

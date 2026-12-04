@@ -6387,7 +6387,8 @@ fn a_decision_file_comply_never_reads_does_not_refuse_staged() {
 }
 
 // The crate's walk enters `examples/`.
-// A staged walk reads the index, never its untracked `.gitignore`.
+// No staged file sits beside its untracked `.gitignore`.
+// The run then passes.
 #[test]
 fn an_untracked_gitignore_the_staged_walk_skips_passes() {
     let dir = crate_with_a_staged_change();
@@ -6397,6 +6398,23 @@ fn an_untracked_gitignore_the_staged_walk_skips_passes() {
     let (code, stdout, stderr) = comply_in(root, &["--staged"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(!stderr.contains("differ from"), "{stderr}");
+}
+
+// The crate's walk enters `examples/`.
+// An untracked `.gitignore` beside a staged file is refused.
+#[test]
+fn an_untracked_gitignore_beside_a_staged_example_is_refused() {
+    let dir = crate_with_a_staged_change();
+    let root = dir.path();
+    fs::create_dir(root.join("examples")).unwrap();
+    fs::write(root.join("examples/q.sql"), SELECT_STAR).unwrap();
+    git(root, &["add", "examples/q.sql"]);
+    fs::write(root.join("examples/.gitignore"), "*.sql\n").unwrap();
+    let (code, stdout, stderr) = comply_in(root, &["--staged"]);
+    let out = format!("{stdout}{stderr}");
+    assert_eq!(code, Some(2), "{out}");
+    assert!(out.contains("git does not track them"), "{out}");
+    assert!(out.contains("\n  examples/.gitignore\n"), "{out}");
 }
 
 // `pkg/comply.toml` mutes the rule for `pkg/` only.
@@ -6464,6 +6482,29 @@ fn a_git_whose_child_holds_stdout_is_a_toolchain_gap() {
     assert!(stderr.contains("held its stdout open"), "{stderr}");
     assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
     assert!(!stderr.contains("is git installed"), "{stderr}");
+}
+
+// Without git, a forged `.git` once read as no root.
+// The config search then went on above it.
+// An absolute path makes the search climb.
+#[cfg(unix)]
+#[test]
+fn a_root_check_without_git_refuses_the_run() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let config_map = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n";
+    fs::write(root.join("cm.yaml"), config_map).unwrap();
+    let empty = TempDir::new().unwrap();
+    let output = common::comply()
+        .current_dir(root)
+        .env("PATH", empty.path())
+        .arg(root.join("cm.yaml"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("where a repository starts"), "{stderr}");
 }
 
 /// A lib clippy finds clean.

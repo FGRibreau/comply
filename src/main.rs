@@ -945,6 +945,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
 
     // A rule that read nothing would print a false verdict.
     crate::index_view::refuse_unreadable()?;
+    crate::files::refuse_root_check_failure()?;
     let has_violations = !after_suppressions.is_empty();
 
     // Total is taken before the output step.

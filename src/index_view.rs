@@ -6,11 +6,12 @@ use anyhow::{Context, Result};
 use ignore::gitignore::GitignoreBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 
 use crate::config_files::Role;
+use crate::rules::path_utils::normalize_lexical;
 use crate::staged_policy::{DiskClosure, StagedPolicy};
 use crate::toolchain::ToolchainError;
 
@@ -112,12 +113,14 @@ pub(crate) fn stdout_of(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
 fn malformed(label: &str, record: &[u8]) -> ToolchainError {
     let text = String::from_utf8_lossy(record);
     let what = format!(
-        "{label} printed a record comply cannot read: {}. \
-         Check that the `git` on PATH is git itself",
+        "{label} printed a record comply cannot read: {}. {GIT_ITSELF}",
         crate::output::one_line(&text)
     );
     ToolchainError::Unusable { what }
 }
+
+/// The remedy for git output comply cannot read.
+const GIT_ITSELF: &str = "Check that the `git` on PATH is git itself";
 
 /// How a git listing lays out a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,13 +308,12 @@ fn read_entries(
         .load(&oids)
         .map_err(|error| over_cap(name, caps, &error.root_cause().to_string()))?;
     kept.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    let label = "git cat-file --batch";
-    kept.into_iter()
-        .map(|(path, entry)| match blobs.get(&entry.oid) {
-            Some(bytes) => Ok((path, bytes.clone())),
-            None => Err(malformed(label, entry.oid.as_bytes()).into()),
-        })
-        .collect()
+    // The loader returned every wanted blob.
+    let read = kept.into_iter().filter_map(|(path, entry)| {
+        let bytes = blobs.get(&entry.oid)?;
+        Some((path, bytes.clone()))
+    });
+    Ok(read.collect())
 }
 
 /// A refused read of `name`, naming its caps and `cause`.
@@ -493,13 +495,14 @@ impl Loader {
         }
         let read = u64::try_from(output.stdout.len()).unwrap_or(u64::MAX);
         self.remaining = self.remaining.saturating_sub(read);
-        parse_batch(&output.stdout, label)
+        parse_batch(&output.stdout, label, oids)
     }
 }
 
 /// The blobs of a `git cat-file --batch` output.
-/// A missing object is refused: comply would judge nothing.
-fn parse_batch(stdout: &[u8], label: &str) -> Result<Blobs> {
+/// Each of `wanted` must come back.
+/// Else comply would judge less.
+fn parse_batch(stdout: &[u8], label: &str, wanted: &FxHashSet<String>) -> Result<Blobs> {
     let mut blobs = Blobs::default();
     let mut rest = stdout;
     while !rest.is_empty() {
@@ -509,6 +512,13 @@ fn parse_batch(stdout: &[u8], label: &str) -> Result<Blobs> {
             .ok_or_else(|| malformed(label, rest))?;
         let (header, tail) = rest.split_at(end);
         let fields: Vec<&[u8]> = header.split(|&byte| byte == b' ').collect();
+        if let [oid, b"missing"] = fields.as_slice() {
+            let oid = String::from_utf8_lossy(oid);
+            let what = format!(
+                "{label} found no blob {oid}: the object database lacks it. Run `git fsck`"
+            );
+            return Err(ToolchainError::Unusable { what }.into());
+        }
         let [oid, b"blob", size] = fields.as_slice() else {
             return Err(malformed(label, header).into());
         };
@@ -521,14 +531,11 @@ fn parse_batch(stdout: &[u8], label: &str) -> Result<Blobs> {
         blobs.insert(String::from_utf8_lossy(oid).into_owned(), blob.to_vec());
         rest = body.get(size.saturating_add(1)..).unwrap_or_default();
     }
+    if let Some(oid) = wanted.iter().find(|oid| !blobs.contains_key(*oid)) {
+        let what = format!("{label} gave no record for blob {oid}. {GIT_ITSELF}");
+        return Err(ToolchainError::Unusable { what }.into());
+    }
     Ok(blobs)
-}
-
-/// The file name of `path`, or an empty one.
-pub(crate) fn name_of(path: &Path) -> &str {
-    path.file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default()
 }
 
 /// The blobs a snapshot holds, and its loading budget.
@@ -551,6 +558,8 @@ pub(crate) struct Snapshot {
     entries: Entries,
     /// The loaded blobs; a walk or a read adds more.
     loaded: RwLock<Loaded>,
+    /// The directories of the entries, from the root.
+    dirs: OnceLock<FxHashSet<PathBuf>>,
 }
 
 impl Snapshot {
@@ -562,7 +571,9 @@ impl Snapshot {
         judged: &[PathBuf],
         disk: &DiskClosure,
     ) -> Result<(Self, StagedPolicy)> {
-        let cwd = std::env::current_dir().context("comply cannot read its working directory")?;
+        let cwd = std::env::current_dir()
+            .and_then(|cwd| cwd.canonicalize())
+            .context("comply cannot read its working directory")?;
         let mut loader = Loader::new(top);
         let mut blobs = Blobs::default();
         let policy = StagedPolicy::of(top, &entries, judged, disk, &mut loader, &mut blobs)?;
@@ -585,13 +596,14 @@ impl Snapshot {
             cwd,
             entries,
             loaded: RwLock::new(Loaded { blobs, loader }),
+            dirs: OnceLock::new(),
         };
         Ok((snapshot, policy))
     }
 
     /// `path` from the repository root, if it lies inside.
     fn relative(&self, path: &Path) -> Option<PathBuf> {
-        let absolute = lexical(&self.cwd.join(path));
+        let absolute = normalize_lexical(&self.cwd.join(path));
         if let Ok(inside) = absolute.strip_prefix(&self.top) {
             return Some(inside.to_path_buf());
         }
@@ -620,9 +632,12 @@ impl Snapshot {
             if !entry.is_link() {
                 return Ok(blob);
             }
-            let target = path_of(&blob).unwrap_or_default();
+            let Some(target) = path_of(&blob) else {
+                let why = format!("{} names a link target comply cannot read", shown());
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+            };
             let dir = inside.parent().map(Path::to_path_buf).unwrap_or_default();
-            inside = lexical(&dir.join(&target));
+            inside = normalize_lexical(&dir.join(&target));
             let is_escaping = target.is_absolute() || inside.starts_with("..");
             if is_escaping {
                 let why = format!("{} links outside the repository", shown());
@@ -708,23 +723,6 @@ fn poisoned() -> std::io::Error {
     std::io::Error::other("a thread panicked while comply loaded the index")
 }
 
-/// `path` with its `.` and `..` resolved by name.
-pub(crate) fn lexical(path: &Path) -> PathBuf {
-    let mut resolved = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !resolved.pop() {
-                    resolved.push("..");
-                }
-            }
-            other => resolved.push(other),
-        }
-    }
-    resolved
-}
-
 /// The snapshot of the staged run, once discovery loaded it.
 static STAGED: OnceLock<Snapshot> = OnceLock::new();
 
@@ -783,17 +781,32 @@ pub(crate) fn add_ignore_lines(builder: &mut GitignoreBuilder, path: &Path) -> b
     let Ok(text) = read_to_string(path) else {
         return false;
     };
+    add_ignore_text(builder, Some(path), text.as_bytes()).is_ok()
+}
+
+/// Adds the lines of ignore file `bytes` to `builder`.
+/// Only UTF-8 text counts, as a walk reads it.
+/// Like a walk, it skips lines that fail to parse.
+pub(crate) fn add_ignore_text(
+    builder: &mut GitignoreBuilder,
+    source: Option<&Path>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     for line in text.lines() {
         // The `ignore` crate skips such a line too.
-        builder.add_line(Some(path.to_path_buf()), line).ok();
+        builder.add_line(source.map(Path::to_path_buf), line).ok();
     }
-    true
+    Ok(())
 }
 
 /// Files a staged run walks under `root`, from the index.
+/// Also the working directory relative paths start from.
 /// `None` outside a staged run, or outside the repository.
-pub(crate) fn staged_walk(root: &Path) -> Option<Vec<PathBuf>> {
-    STAGED.get()?.files_under(root)
+pub(crate) fn staged_walk(root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let snapshot = STAGED.get()?;
+    Some((snapshot.cwd.clone(), snapshot.files_under(root)?))
 }
 
 /// Loads the index blobs of `paths`, for a staged run.
@@ -811,14 +824,11 @@ const UNREADABLE_FILES: usize = 64;
 /// Files a staged run found but could not read.
 static UNREADABLE: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// The directories of the staged index, from the root.
-static INDEXED_DIRS: OnceLock<FxHashSet<PathBuf>> = OnceLock::new();
-
 impl Snapshot {
     /// The blob at `path`, loaded on its first read.
     /// An installed package is read from disk.
     fn read_loaded(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        if is_installed(path) {
+        if self.is_installed(path) {
             return std::fs::read(path);
         }
         let wanted = [path.to_path_buf()];
@@ -829,10 +839,17 @@ impl Snapshot {
     /// Whether this run finds a file at `path`.
     /// An installed package lives on disk only.
     fn sees_file(&self, path: &Path) -> bool {
-        if is_installed(path) {
+        if self.is_installed(path) {
             return path.is_file();
         }
         self.holds(path)
+    }
+
+    /// Whether `path` lies in an installed package.
+    /// Only the part below the root counts.
+    fn is_installed(&self, path: &Path) -> bool {
+        let inside = self.relative(path);
+        is_package_path(inside.as_deref().unwrap_or(path))
     }
 
     /// Whether the index holds a directory at `path`.
@@ -841,7 +858,7 @@ impl Snapshot {
         let Some(inside) = self.relative(path) else {
             return false;
         };
-        let dirs = INDEXED_DIRS.get_or_init(|| {
+        let dirs = self.dirs.get_or_init(|| {
             let mut dirs = FxHashSet::default();
             for (at, entry) in &self.entries {
                 let dir = if entry.is_gitlink() {
@@ -880,39 +897,51 @@ fn text_at(path: &Path) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// The text at `path`, at most `cap` bytes from disk.
-/// The index bounds its blobs already.
+/// The text at `path`, cut to its first `cap` bytes.
+/// The index and the disk give the same prefix.
+/// A char the cap splits is left out.
 pub(crate) fn read_head(path: &Path, cap: u64) -> std::io::Result<String> {
+    let limit = usize::try_from(cap).unwrap_or(usize::MAX);
     if is_viewed(path) {
-        return read_to_string(path);
+        let mut text = read_to_string(path)?;
+        let fits = |end: &usize| text.is_char_boundary(*end);
+        let end = (0..=limit.min(text.len())).rev().find(fits).unwrap_or(0);
+        text.truncate(end);
+        return Ok(text);
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(cap)
-        .read_to_string(&mut text)?;
-    Ok(text)
+        .read_to_end(&mut bytes)?;
+    let complete = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+    };
+    bytes.truncate(complete);
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// Whether `path` lies in an installed package.
+/// Whether `below` names a path in an installed package.
 /// No index holds one, so the disk answers.
-fn is_installed(path: &Path) -> bool {
-    path.components()
+pub(crate) fn is_package_path(below: &Path) -> bool {
+    below
+        .components()
         .any(|part| part.as_os_str() == "node_modules")
 }
 
 /// Whether a staged run reads `path` from the index.
 /// Installed packages and outside paths stay on disk.
 pub(crate) fn is_viewed(path: &Path) -> bool {
-    let is_inside = STAGED
-        .get()
-        .is_some_and(|snapshot| snapshot.relative(path).is_some());
-    is_inside && !is_installed(path)
+    let inside = STAGED.get().and_then(|snapshot| snapshot.relative(path));
+    inside.is_some_and(|inside| !is_package_path(&inside))
 }
 
 /// Whether comply finds a directory at `path`.
 pub(crate) fn is_dir(path: &Path) -> bool {
     match STAGED.get() {
-        Some(snapshot) if !is_installed(path) => snapshot.holds_dir(path),
+        Some(snapshot) if !snapshot.is_installed(path) => snapshot.holds_dir(path),
         _ => path.is_dir(),
     }
 }
@@ -925,7 +954,7 @@ pub(crate) fn exists(path: &Path) -> bool {
 /// The paths right under `dir`, as comply sees them.
 /// Outside the repository, a staged run lists the disk.
 pub(crate) fn read_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let staged = STAGED.get().filter(|_| !is_installed(dir));
+    let staged = STAGED.get().filter(|snapshot| !snapshot.is_installed(dir));
     if let Some(found) = staged.and_then(|snapshot| snapshot.children(dir)) {
         return Ok(found);
     }
@@ -1001,16 +1030,44 @@ mod tests {
                 blobs,
                 loader: Loader::new(top),
             }),
+            dirs: OnceLock::new(),
         }
     }
 
     #[test]
     fn a_batch_output_splits_into_blobs() {
         let out = b"aa blob 3\nabc\nbb blob 0\n\n";
-        let blobs = parse_batch(out, "batch").expect("parses");
+        let wanted = FxHashSet::from_iter(["aa".to_owned(), "bb".to_owned()]);
+        let blobs = parse_batch(out, "batch", &wanted).expect("parses");
         assert_eq!(blobs.get("aa").map(Vec::as_slice), Some(&b"abc"[..]));
         assert_eq!(blobs.get("bb").map(Vec::as_slice), Some(&b""[..]));
-        assert!(parse_batch(b"cc missing\n", "batch").is_err());
+    }
+
+    // A char the cap split once failed the whole read.
+    #[test]
+    fn a_disk_head_drops_a_char_the_cap_splits() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let path = dir.path().join("Cargo.toml");
+        std::fs::write(&path, "a\u{e9}").expect("writes");
+        assert_eq!(read_head(&path, 2).expect("reads"), "a");
+        assert_eq!(read_head(&path, 3).expect("reads"), "a\u{e9}");
+    }
+
+    // A short batch once read as fewer blobs.
+    #[test]
+    fn a_batch_lacking_a_wanted_blob_is_refused() {
+        let wanted = FxHashSet::from_iter(["aa".to_owned(), "bb".to_owned()]);
+        assert!(parse_batch(b"aa blob 3\nabc\n", "batch", &wanted).is_err());
+    }
+
+    // A missing object once blamed the git binary.
+    #[test]
+    fn a_missing_object_names_the_object_database() {
+        let wanted = FxHashSet::from_iter(["0123".to_owned()]);
+        let refused = parse_batch(b"0123 missing\n", "batch", &wanted);
+        let text = format!("{:#}", refused.expect_err("refused"));
+        assert!(text.contains("lacks"), "{text}");
+        assert!(!text.contains("PATH"), "{text}");
     }
 
     #[test]
@@ -1036,6 +1093,8 @@ mod tests {
                 ("comply.toml", LINK_TYPE, b"config/x.toml"),
                 ("config/x.toml", REGULAR_TYPE, b"policy"),
                 ("out.toml", LINK_TYPE, b"../elsewhere.toml"),
+                ("far.toml", LINK_TYPE, b"../../elsewhere.toml"),
+                ("elsewhere.toml", REGULAR_TYPE, b"inside"),
                 ("sub", GITLINK_TYPE, b""),
                 ("loop", LINK_TYPE, b"loop"),
             ],
@@ -1047,9 +1106,53 @@ mod tests {
         assert_eq!(read, b"policy");
         let kind = |path: &str| view.read(&top.join(path)).map_err(|error| error.kind());
         assert_eq!(kind("out.toml"), Err(std::io::ErrorKind::InvalidData));
+        assert_eq!(kind("far.toml"), Err(std::io::ErrorKind::InvalidData));
         assert_eq!(kind("sub"), Err(std::io::ErrorKind::IsADirectory));
         assert_eq!(kind("loop"), Err(std::io::ErrorKind::InvalidData));
         assert_eq!(kind("none.toml"), Err(std::io::ErrorKind::NotFound));
+    }
+
+    // A second snapshot once got the first one's directories.
+    #[test]
+    fn each_snapshot_holds_its_own_directories() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path();
+        let first = snapshot(top, &[("a/x", REGULAR_TYPE, b"")]);
+        assert!(first.holds_dir(&top.join("a")));
+        let second = snapshot(top, &[("b/y", REGULAR_TYPE, b"")]);
+        assert!(second.holds_dir(&top.join("b")));
+        assert!(!second.holds_dir(&top.join("a")));
+    }
+
+    // The walk and the policy once decoded ignore files apart.
+    #[test]
+    fn only_utf8_ignore_text_counts() {
+        let mut builder = GitignoreBuilder::new("/repo");
+        assert!(add_ignore_text(&mut builder, None, b"*.log\n\xff\n").is_err());
+        assert!(add_ignore_text(&mut builder, None, b"*.log\n[\n").is_ok());
+        let matcher = builder.build().expect("builds");
+        let decision = matcher.matched(Path::new("/repo/a.log"), false);
+        assert!(decision.is_ignore());
+    }
+
+    // A repository under `node_modules` once read only the disk.
+    #[test]
+    fn a_repository_under_node_modules_reads_its_index() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path().join("node_modules/app");
+        std::fs::create_dir_all(top.join("node_modules/pkg")).expect("created");
+        std::fs::write(top.join("a.toml"), "disk").expect("written");
+        std::fs::write(top.join("node_modules/pkg/b.toml"), "disk").expect("written");
+        let files: [(&str, u32, &[u8]); 2] = [
+            ("a.toml", REGULAR_TYPE, b"index"),
+            ("c.toml", REGULAR_TYPE, b"index"),
+        ];
+        let view = snapshot(&top, &files);
+        let read = view.read_loaded(&top.join("a.toml")).expect("read");
+        assert_eq!(read, b"index");
+        assert!(view.sees_file(&top.join("c.toml")));
+        let package = top.join("node_modules/pkg/b.toml");
+        assert_eq!(view.read_loaded(&package).expect("read"), b"disk");
     }
 
     #[test]

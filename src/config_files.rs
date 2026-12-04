@@ -58,7 +58,7 @@ impl Pattern {
 }
 
 /// The file name of `path`, in lowercase.
-fn lowercase_name(path: &Path) -> String {
+pub(crate) fn lowercase_name(path: &Path) -> String {
     path.file_name()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default()
@@ -174,15 +174,17 @@ pub(crate) fn is_ignore_file(path: &Path) -> bool {
     Name(".gitignore").matches(path) || Name(".ignore").matches(path)
 }
 
-/// Suffixes of declaration files: read for types, never linted.
-const DECLARATION_SUFFIXES: [&str; 4] = [".d.ts", ".d.mts", ".d.cts", ".d.tsx"];
-
 /// Whether `path` is a declaration file, whatever its case.
+/// Read for types, never linted: the table's suffix rows.
 pub(crate) fn is_declaration(path: &Path) -> bool {
-    let name = lowercase_name(path);
-    DECLARATION_SUFFIXES
+    TABLE
         .iter()
-        .any(|suffix| name.ends_with(suffix))
+        .any(|(pattern, _)| matches!(pattern, Suffix(_)) && pattern.matches(path))
+}
+
+/// Whether `path` is an ESLint or oxlint data config.
+pub(crate) fn is_lint_data(path: &Path) -> bool {
+    Prefix(".eslintrc").matches(path) || Prefix(".oxlintrc").matches(path)
 }
 
 /// Whether `path` names a manifest of `name`, whatever its case.
@@ -240,6 +242,9 @@ mod tests {
         ];
         for (path, role, expected) in cases {
             assert_eq!(has_role(Path::new(path), role), expected, "{path} {role:?}");
+        }
+        for (path, expected) in [("a.D.MTS", true), ("b.d.tsx", true), ("c.ts", false)] {
+            assert_eq!(is_declaration(Path::new(path)), expected, "{path}");
         }
     }
 }
