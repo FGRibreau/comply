@@ -1273,20 +1273,19 @@ pub fn is_typescript_language_file(path: &Path) -> bool {
 /// Collapses `.` and `..` in `path` without the filesystem.
 /// A `..` pops a normal segment, else it is kept.
 /// So a path leaving its base stays visible.
+/// Only `/..` is dropped, since it is `/`.
 pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                let is_climbing = matches!(
-                    out.components().next_back(),
-                    None | Some(std::path::Component::ParentDir)
-                );
-                if is_climbing || !out.pop() {
-                    out.push("..");
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(std::path::Component::RootDir) => {}
+                _ => out.push(".."),
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -3067,6 +3066,18 @@ mod aux_path_tests {
             ("./a/./b/..", "a"),
             ("/a/../b", "/b"),
         ] {
+            assert_eq!(
+                normalize_lexical(Path::new(path)),
+                Path::new(normalized),
+                "{path}"
+            );
+        }
+    }
+
+    /// An absolute root keeps no `..` above it.
+    #[test]
+    fn normalize_lexical_stops_at_the_root() {
+        for (path, normalized) in [("/../x", "/x"), ("/a/../../x", "/x")] {
             assert_eq!(
                 normalize_lexical(Path::new(path)),
                 Path::new(normalized),

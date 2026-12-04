@@ -953,3 +953,37 @@ fn imports_above_a_relative_root_miss_the_ignored_directories() {
     assert_eq!(lines("import-no-unresolved"), [1, 2, 3, 5]);
     assert_eq!(lines("file-extension-in-import"), [5]);
 }
+
+/// A mock above a relative root stays above it.
+/// It never passes for an import of the subject.
+#[test]
+fn mocks_above_the_root_are_flagged_in_every_path_form() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::write(root.join("package.json"), r#"{"name":"fx","private":true}"#).unwrap();
+    fs::create_dir_all(root.join("shared")).unwrap();
+    fs::create_dir_all(root.join("src/__tests__")).unwrap();
+    fs::write(root.join("shared/db.ts"), "export const db = 1;\n").unwrap();
+    fs::write(
+        root.join("src/a.ts"),
+        "import { db } from '../shared/db';\nexport const run = () => db;\n",
+    )
+    .unwrap();
+    // Line 2 mocks the import of `src/a.ts`. Line 3 leaves the root.
+    fs::write(
+        root.join("src/__tests__/a.test.ts"),
+        "import { vi } from 'vitest';\n\
+         vi.mock('../../shared/db');\n\
+         vi.mock('../../../shared/db');\n",
+    )
+    .unwrap();
+    let absolute = root.to_str().unwrap().to_owned();
+    let mut wrong = Vec::new();
+    for arg in [".", "src", absolute.as_str()] {
+        let found = findings_by_name(&root, "testing-no-mocking-internal-modules", arg);
+        if found != [("a.test.ts".to_string(), 3)] {
+            wrong.push(format!("{arg}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

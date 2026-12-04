@@ -6,6 +6,7 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
+use crate::rules::path_utils::normalize_lexical;
 use oxc_ast::ast::{Argument, Expression};
 use oxc_span::GetSpan;
 use std::path::{Path, PathBuf};
@@ -29,17 +30,7 @@ fn unquote(raw: &str) -> &str {
 /// extension, so two specifiers that name the same module from different
 /// directories compare equal. No filesystem access — purely textual.
 fn resolve_module_key(base_dir: &Path, specifier: &str) -> PathBuf {
-    let mut resolved = base_dir.to_path_buf();
-    for part in specifier.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                resolved.pop();
-            }
-            other => resolved.push(other),
-        }
-    }
-    strip_module_extension(&resolved)
+    strip_module_extension(&normalize_lexical(&base_dir.join(specifier)))
 }
 
 /// Drop a trailing module extension (`foo.ts` → `foo`) so a mock of `../astro`
