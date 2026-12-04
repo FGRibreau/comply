@@ -370,6 +370,26 @@ fn assert_judged_whole_alone(stdout: &str, file: &str) {
     }
 }
 
+/// A Deployment whose pod sets `runAsNonRoot: true`.
+/// Its container and its init container hold `own` too.
+fn non_root_pod(own: &str) -> String {
+    format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  \
+         template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      \
+         containers:\n        - name: app\n          image: app:1\n{own}      \
+         initContainers:\n        - name: init\n          image: init:1\n{own}"
+    )
+}
+
+// A container's own runAsNonRoot wins over the pod's.
+#[test]
+fn a_container_running_as_root_under_a_non_root_pod_is_reported() {
+    let own = "          securityContext:\n            runAsNonRoot: false\n";
+    let flagged = |stdout: String| stdout.matches("[k8s-require-run-as-non-root]").count();
+    assert_eq!(flagged(scan(&[("web.yaml", &non_root_pod(own))])), 2);
+    assert_eq!(flagged(scan(&[("web.yaml", &non_root_pod(""))])), 0);
+}
+
 // kubectl merges a patch into a live object.
 // So the fields it leaves out pass.
 #[test]

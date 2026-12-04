@@ -1,13 +1,11 @@
 //! k8s-require-run-as-non-root tree-sitter backend (YAML AST).
 //!
-//! Accepts either a pod-level `securityContext.runAsNonRoot: true` (which
-//! applies to every container in the pod) or a per-container value. Init
-//! containers are also audited — they inherit the pod-level value but can
-//! override it, so we check them individually when the pod-level default
-//! is missing.
+//! Each container, init containers included, must run as non-root.
+//! A container's own `runAsNonRoot` wins over the pod's.
+//! The pod's value applies to silent containers.
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::yaml_k8s_helpers as y;
+use crate::rules::yaml_k8s_helpers::{self as y, FieldValue};
 
 crate::ast_check! { |node, source, ctx, diagnostics|
     if !y::is_k8s_manifest_mapping(node, source) {
@@ -15,14 +13,16 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     }
     let Some(kind) = y::manifest_kind(node, source) else { return; };
     let Some(pod_spec) = y::pod_spec_mapping(node, source, &kind) else { return; };
-    if is_run_as_non_root(pod_spec, source) {
-        return;
-    }
     let path = ["securityContext", "runAsNonRoot"];
+    let is_pod_safe = run_as_non_root(pod_spec, source).is_some_and(is_non_root);
     let is_pod_omitted = y::is_omitted_by_patch(node, pod_spec, &path, ctx);
+    let is_omitted = |container| is_pod_omitted && y::is_omitted_by_patch(node, container, &path, ctx);
     for container in y::containers_of_pod_spec(pod_spec, source, true) {
-        let is_omitted = is_pod_omitted && y::is_omitted_by_patch(node, container, &path, ctx);
-        if !is_run_as_non_root(container, source) && !is_omitted {
+        let is_safe = match run_as_non_root(container, source) {
+            Some(own) => is_non_root(own),
+            None => is_pod_safe || is_omitted(container),
+        };
+        if !is_safe {
             diagnostics.push(Diagnostic::at_node(
                 ctx.path,
                 &container,
@@ -34,20 +34,22 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     }
 }
 
-/// Whether the `securityContext` of `holder` sets `runAsNonRoot`.
+/// The `runAsNonRoot` the `securityContext` of `holder` sets.
 /// The holder is a pod spec or a container.
+fn run_as_non_root(holder: tree_sitter::Node, source: &[u8]) -> Option<FieldValue<bool>> {
+    let sec = y::descend_mapping(holder, source, &["securityContext"])?;
+    let pair = y::find_pair(sec, source, "runAsNonRoot")?;
+    Some(y::pair_bool_value(pair, source))
+}
+
+/// Whether `value` keeps the process off root.
 /// A template is judged once rendered.
-fn is_run_as_non_root(holder: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(sec) = y::descend_mapping(holder, source, &["securityContext"]) else {
-        return false;
-    };
-    let Some(pair) = y::find_pair(sec, source, "runAsNonRoot") else {
-        return false;
-    };
-    matches!(
-        y::pair_bool_value(pair, source),
-        y::FieldValue::Read(true) | y::FieldValue::Templated
-    )
+fn is_non_root(value: FieldValue<bool>) -> bool {
+    match value {
+        FieldValue::Read(is_set) => is_set,
+        FieldValue::Templated => true,
+        FieldValue::Unreadable => false,
+    }
 }
 
 
