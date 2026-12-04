@@ -27,7 +27,6 @@ impl AstCheck for Check {
         if !super::declares_pg_enum(text) {
             return;
         }
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

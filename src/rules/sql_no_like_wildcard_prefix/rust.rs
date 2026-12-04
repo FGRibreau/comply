@@ -27,7 +27,6 @@ impl AstCheck for Check {
         if !super::has_filter_leading_wildcard_like(text) {
             return;
         }
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

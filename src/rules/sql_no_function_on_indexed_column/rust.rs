@@ -30,7 +30,6 @@ impl AstCheck for Check {
         let Some(func) = super::find_bad_func_in_where(text) else {
             return;
         };
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

@@ -31,7 +31,6 @@ crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source
     if !contains_ecb(text) {
         return;
     }
-    // Test-only code never ships.
     if is_test_only(node, ctx) {
         return;
     }

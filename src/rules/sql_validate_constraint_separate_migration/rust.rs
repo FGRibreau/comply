@@ -27,7 +27,6 @@ impl AstCheck for Check {
         let Ok(text) = node.utf8_text(ctx.source.as_bytes()) else {
             return;
         };
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

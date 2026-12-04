@@ -43,7 +43,6 @@ crate::ast_check! { on ["string_literal", "raw_string_literal"] => |node, source
         return;
     }
 
-    // Test-only code never ships.
     if is_test_only(node, ctx) {
         return;
     }

@@ -30,7 +30,6 @@ impl AstCheck for Check {
         if !super::sql_disables_autovacuum(text) {
             return;
         }
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

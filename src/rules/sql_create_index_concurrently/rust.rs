@@ -20,7 +20,6 @@ impl AstCheck for Check {
             let Ok(text) = node.utf8_text(source_bytes) else {
                 continue;
             };
-            // Test-only SQL is a fixture.
             if !super::is_blocking_create_index(text) || is_test_only(node, ctx) {
                 continue;
             }

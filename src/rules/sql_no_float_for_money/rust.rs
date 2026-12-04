@@ -30,7 +30,6 @@ impl AstCheck for Check {
         if !is_sql_string(text) && !is_sql_ddl(text) {
             return;
         }
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

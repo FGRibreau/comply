@@ -56,7 +56,6 @@ impl AstCheck for Check {
         if !super::contains_ddl(text) || super::declares_lock_timeout(text) {
             return;
         }
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }

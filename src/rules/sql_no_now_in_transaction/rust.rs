@@ -34,7 +34,6 @@ impl AstCheck for Check {
         if !super::sql_uses_now_in_tx(text) {
             return;
         }
-        // Test-only SQL is a fixture.
         if is_test_only(node, ctx) {
             return;
         }
