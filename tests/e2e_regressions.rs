@@ -5381,6 +5381,40 @@ fn a_cargo_config_comply_cannot_parse_is_refused() {
     assert!(stderr.contains(".cargo/config.toml"), "{stderr}");
 }
 
+// A cargo config comply cannot read is refused by name.
+// The refusal never quotes it. It may hold a secret.
+#[test]
+fn an_unreadable_cargo_config_is_refused_without_its_text() {
+    let big = "# pad\n".repeat(200_000);
+    let secret = [
+        (".cargo/config.toml", "include = [\"secret.toml\"]\n"),
+        (".cargo/secret.toml", "token hunter2\n"),
+    ];
+    let refused = |config: &[(&str, &str)], name: &str, reason: &str| {
+        let mut files = config.to_vec();
+        files.push(("src/lib.rs", LEN_ZERO));
+        let (code, findings, stderr) = clippy_findings(&files);
+        assert_eq!(code, Some(2), "{reason}: {stderr}");
+        assert!(findings.is_empty(), "{reason}: {findings:?}");
+        assert!(stderr.contains(name), "{reason}: {stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("hunter2"), "{stderr}");
+        assert!(!stderr.contains("crashed unexpectedly"), "{stderr}");
+    };
+    refused(&secret, "secret.toml", "it does not parse at line 1");
+    let config = ".cargo/config.toml";
+    refused(
+        &[(config, big.as_str())],
+        config,
+        "it holds more than 1 MiB",
+    );
+    refused(
+        &[(".cargo/config.toml/keep", "")],
+        config,
+        "cannot tell whether it hides",
+    );
+}
+
 // Cargo reads the files a config includes, relative to it.
 // An included file may include more.
 #[test]

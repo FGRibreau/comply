@@ -15,7 +15,7 @@ mod target_dir;
 use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -515,29 +515,57 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
     .into())
 }
 
+/// Most bytes comply reads of one cargo config.
+const CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
+
 /// The cargo config at `path`, if there is one.
 /// A config comply cannot read or parse is refused.
+/// The refusal never quotes it. An included file may hold secrets.
 fn cargo_config(path: &Path) -> Result<Option<toml::Table>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context(format!("failed to read {}", path_line(path))),
+    let refused = |why: String| crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "comply could not read {}, so it cannot tell whether it hides findings: {why}",
+            path_line(path)
+        ),
     };
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| {
+        file.take(CARGO_CONFIG_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+    });
+    let is_missing = matches!(&read, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+    if is_missing {
+        return Ok(None);
+    }
+    read.map_err(|err| refused(err.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CARGO_CONFIG_BYTES {
+        let why = format!(
+            "it holds more than {} MiB",
+            CARGO_CONFIG_BYTES / (1024 * 1024)
+        );
+        return Err(refused(why).into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| refused("it is not UTF-8".to_owned()))?;
     // Cargo may parse what comply cannot.
-    let config =
-        text.parse::<toml::Table>()
-            .map_err(|err| crate::toolchain::ToolchainError::Unusable {
-                what: format!(
-                    "comply could not parse {}, so it cannot tell whether it hides findings: {}",
-                    path_line(path),
-                    crate::output::one_line(&err.to_string())
-                ),
-            })?;
+    let config = text
+        .parse::<toml::Table>()
+        .map_err(|err| refused(format!("it does not parse at {}", position(&text, &err))))?;
     Ok(Some(config))
+}
+
+/// Where `err` sits in `text`: line and column.
+fn position(text: &str, err: &toml::de::Error) -> String {
+    let at = err.span().map_or(0, |span| span.start);
+    let before = text.get(..at).unwrap_or_default();
+    let line = before.matches('\n').count().saturating_add(1);
+    let last = before.rsplit('\n').next().unwrap_or_default();
+    let column = last.chars().count().saturating_add(1);
+    format!("line {line}, column {column}")
 }
 
 /// The files the cargo config at `path` includes.
 /// Cargo reads them relative to that config's directory.
+/// It refuses a name without `.toml`, so comply skips it.
 fn included(path: &Path, config: &toml::Table) -> Vec<PathBuf> {
     let dir = path.parent().unwrap_or(path);
     let entries = config.get("include").and_then(toml::Value::as_array);
@@ -550,6 +578,7 @@ fn included(path: &Path, config: &toml::Table) -> Vec<PathBuf> {
             // Cargo refuses any other shape.
             _ => None,
         })
+        .filter(|name| name.ends_with(".toml"))
         .map(|name| dir.join(name))
         .collect()
 }
