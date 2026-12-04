@@ -60,6 +60,8 @@ use crate::files::{Language, SourceFile};
 use crate::rules::no_implicit_deps::is_bare_specifier;
 use crate::rules::walker::walk_tree;
 
+mod resolver;
+
 /// Kind of an exported symbol. Tracks syntactic shape, not type — `Function`
 /// means it was declared with `function`, `Class` with `class`, etc. `Value`
 /// covers `const`/`let`/`var` bindings.
@@ -383,12 +385,6 @@ pub struct ImportIndex {
     mod_edges: FxHashMap<PathBuf, Vec<PathBuf>>,
     /// Rust-only: every file some `mod foo;` resolves to.
     rust_mod_children: FxHashSet<PathBuf>,
-    /// Rust-only: names of `mod foo;` declarations that resolved to no file
-    /// (inline-module nesting, `cfg_attr` paths): `rust-orphan-module` leaves a
-    /// file so named alone rather than guess.
-    rust_unresolved_mod_names: FxHashSet<String>,
-    /// Rust-only: directories whose modules an `include!` or a macro may declare.
-    rust_opaque_mod_dirs: FxHashSet<PathBuf>,
     /// Augmented (canonical) file → member names contributed to it by every
     /// `declare module '<specifier>' { … }` block in the project that resolves
     /// to it. TypeScript merges these members into the module's exports, so a
@@ -411,6 +407,9 @@ pub struct ImportIndex {
     /// classification is an O(1) set lookup rather than a per-file graph walk.
     /// Empty when no indexed file carries the directive.
     client_reachable: FxHashSet<PathBuf>,
+    /// Resolves a text's imports, such as a base revision.
+    /// Holds the Rust module graph, for `mod` lookups.
+    resolver: resolver::ImportResolver,
 }
 
 impl ImportIndex {
@@ -454,23 +453,22 @@ impl ImportIndex {
         // Rust resolution is more involved than TS: specifiers are not file
         // paths but module paths (`crate::a::b::Sym`) that need a module graph
         // built from `mod foo;` declarations. Build it once here.
-        let mut rust_graph = RustModuleGraph::build(&per_file, &known_paths);
+        let rust_graph = RustModuleGraph::build(&per_file, &known_paths);
         // Module-inclusion edges (`mod foo;`) for reachability — captured before
         // `rust_graph` is moved into the parallel resolve closure below.
         let mod_edges = rust_graph.mod_edges();
         let rust_mod_children: FxHashSet<PathBuf> = mod_edges.values().flatten().cloned().collect();
-        let rust_unresolved_mod_names = std::mem::take(&mut rust_graph.unresolved_mod_names);
-        let rust_opaque_mod_dirs = std::mem::take(&mut rust_graph.opaque_mod_dirs);
 
         // Load module resolver (tsconfig paths + node_modules) for TS resolution.
         // Discovers all tsconfigs reachable from the indexed files so each
         // sub-project gets its own path aliases.
         let path_resolver = OxcPathResolver::discover(&known_paths);
+        let import_resolver = resolver::ImportResolver::new(known_paths, path_resolver, rust_graph);
 
         // First pass: resolve each import's specifier to a concrete file. This
         // is disk-bound — relative-specifier resolution stat-probes `./foo.ts`,
         // `./foo/index.ts`, … — and fully independent per file, so run it across
-        // the rayon pool. The resolvers it reads (`rust_graph`, `known_paths`,
+        // the rayon pool. Its resolvers (`import_resolver` and its
         // `path_resolver`) are immutable and `Sync`. Map insertion below stays
         // sequential: it's pure in-memory work and would only contend on locks.
         type Resolved = (
@@ -483,53 +481,7 @@ impl ImportIndex {
             .into_par_iter()
             .map(|(path, mut extract)| {
                 let is_rust = matches!(path.extension().and_then(|e| e.to_str()), Some("rs"));
-                for imp in &mut extract.imports {
-                    if is_rust {
-                        if let Some(resolved) = rust_graph.resolve(&path, &imp.specifier) {
-                            imp.source_path = Some(resolved);
-                        }
-                    } else if let Some(resolved) =
-                        resolve_specifier(&path, &imp.specifier, &known_paths, &path_resolver)
-                    {
-                        imp.source_path = Some(resolved);
-                    }
-                }
-                // Expand each `import.meta.glob(pattern)` into namespace-import
-                // edges. Vite pulls in every project module matching the pattern
-                // and exposes its namespace, so each matched file is consumed as
-                // a whole module — the same edge shape as `import * as ns`, which
-                // marks all of the target's exports live. An eager glob is a
-                // static namespace import, evaluated with this module; a lazy one
-                // (Vite's default) expands to `() => import(…)` thunks, so its
-                // edges are deferred code-split loads and carry `is_dynamic` like
-                // a dynamic `import()`.
-                if !is_rust && !extract.glob_imports.is_empty() {
-                    let glob_edges: Vec<ImportedSymbol> = extract
-                        .glob_imports
-                        .iter()
-                        .flat_map(|glob| {
-                            resolve_glob_import_targets(
-                                &path,
-                                &glob.pattern,
-                                &known_paths,
-                                &path_resolver,
-                            )
-                            .into_iter()
-                            .map(move |target| ImportedSymbol {
-                                local_name: String::new(),
-                                imported_name: "*".into(),
-                                kind: ImportKind::Namespace,
-                                specifier: glob.pattern.clone(),
-                                source_path: Some(target),
-                                line: glob.line,
-                                is_type_only: false,
-                                is_runtime_value: true,
-                                is_dynamic: !glob.is_eager,
-                            })
-                        })
-                        .collect();
-                    extract.imports.extend(glob_edges);
-                }
+                import_resolver.resolve(&path, &mut extract);
                 // Resolve each template-literal dynamic-import directory prefix
                 // against the importer's directory into a canonical directory.
                 let dyn_dirs: Vec<PathBuf> = extract
@@ -549,7 +501,8 @@ impl ImportIndex {
                         .module_augmentations
                         .iter()
                         .filter_map(|aug| {
-                            resolve_specifier(&path, &aug.specifier, &known_paths, &path_resolver)
+                            import_resolver
+                                .specifier(&path, &aug.specifier)
                                 .map(|target| (target, aug.members.clone()))
                         })
                         .collect()
@@ -666,8 +619,7 @@ impl ImportIndex {
                 let Some(spec) = &exp.reexport_source else {
                     continue;
                 };
-                let Some(origin) = resolve_specifier(path, spec, &known_paths, &path_resolver)
-                else {
+                let Some(origin) = import_resolver.specifier(path, spec) else {
                     continue;
                 };
                 if matches!(exp.kind, ExportKind::ReExport) {
@@ -759,12 +711,18 @@ impl ImportIndex {
             dynamic_import_dirs,
             mod_edges,
             rust_mod_children,
-            rust_unresolved_mod_names,
-            rust_opaque_mod_dirs,
             augmented_exports,
             dom_tree_methods,
             client_reachable,
+            resolver: import_resolver,
         }
+    }
+
+    /// The imports of `text`, read as the file at `path`.
+    /// Resolved against the indexed files, as `build` does.
+    #[must_use]
+    pub fn imports_of(&self, path: &Path, text: &str) -> Vec<ImportedSymbol> {
+        self.resolver.imports_of(path, text)
     }
 
     /// `true` when any indexed file declares a class method named `name`, where
@@ -1115,13 +1073,13 @@ impl ImportIndex {
     /// True when a `mod <name>;` declaration matched no indexed file.
     #[must_use]
     pub fn has_unresolved_rust_mod(&self, name: &str) -> bool {
-        self.rust_unresolved_mod_names.contains(name)
+        self.resolver.rust.unresolved_mod_names.contains(name)
     }
 
     /// True when an `include!` or a macro may declare the modules of `dir`.
     #[must_use]
     pub fn has_opaque_rust_mods_in(&self, dir: &Path) -> bool {
-        self.rust_opaque_mod_dirs.contains(dir)
+        self.resolver.rust.opaque_mod_dirs.contains(dir)
     }
 }
 
@@ -1718,6 +1676,15 @@ fn compute_client_reachable(
 
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<(PathBuf, FileExtract)> {
     let source = std::fs::read_to_string(&file.path).ok()?;
+    extract_text(parser, file, source)
+}
+
+/// What `file` exports and imports, parsed from `source`.
+fn extract_text(
+    parser: &mut Parser,
+    file: &SourceFile,
+    source: String,
+) -> Option<(PathBuf, FileExtract)> {
     if matches!(file.language, Language::Rust) {
         let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
         parser.set_language(&lang).ok()?;
