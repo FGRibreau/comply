@@ -618,15 +618,21 @@ impl Snapshot {
             return std::fs::read(path);
         };
         let shown = || crate::output::path_line(path);
-        for _ in 0..LINK_HOPS {
+        for hop in 0..LINK_HOPS {
             let Some(entry) = self.entries.get(&inside) else {
-                let why = format!("the index holds no file at {}", shown());
-                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, why));
+                let missing = if hop == 0 {
+                    shown()
+                } else {
+                    let target = crate::output::path_line(&inside);
+                    format!("{target}, which {} links to", shown())
+                };
+                let why = format!("the index holds no file at {missing}");
+                return Err(refused(std::io::ErrorKind::NotFound, why));
             };
             // A submodule reads like a directory, as on disk.
             if entry.is_gitlink() {
                 let why = format!("{} is a submodule", shown());
-                return Err(std::io::Error::new(std::io::ErrorKind::IsADirectory, why));
+                return Err(refused(std::io::ErrorKind::IsADirectory, why));
             }
             let blob = self.blob(entry, &inside)?;
             if !entry.is_link() {
@@ -634,18 +640,18 @@ impl Snapshot {
             }
             let Some(target) = path_of(&blob) else {
                 let why = format!("{} names a link target comply cannot read", shown());
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+                return Err(refused(std::io::ErrorKind::InvalidData, why));
             };
             let dir = inside.parent().map(Path::to_path_buf).unwrap_or_default();
             inside = normalize_lexical(&dir.join(&target));
             let is_escaping = target.is_absolute() || inside.starts_with("..");
             if is_escaping {
                 let why = format!("{} links outside the repository", shown());
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+                return Err(refused(std::io::ErrorKind::InvalidData, why));
             }
         }
         let why = format!("{} links through more than {LINK_HOPS} links", shown());
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+        Err(refused(std::io::ErrorKind::InvalidData, why))
     }
 
     /// The blob of `entry`, at `inside`, loaded if missing.
@@ -721,6 +727,12 @@ impl Snapshot {
 /// The lock on the loaded blobs was poisoned.
 fn poisoned() -> std::io::Error {
     std::io::Error::other("a thread panicked while comply loaded the index")
+}
+
+/// An I/O error of `kind` carrying the refusal `what`.
+/// The run names that cause, not a crash.
+fn refused(kind: std::io::ErrorKind, what: String) -> std::io::Error {
+    std::io::Error::new(kind, ToolchainError::Unusable { what })
 }
 
 /// The snapshot of the staged run, once discovery loaded it.

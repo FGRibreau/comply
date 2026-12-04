@@ -89,14 +89,20 @@ fn main() -> ExitCode {
 
 /// The stderr text for a failed run.
 ///
-/// A missing or unusable mandatory toolchain is a condition comply diagnosed on
-/// purpose and knows the remedy for, so it gets that remedy. Anything else is
-/// unexpected and asks for a bug report.
+/// Each gap comply diagnosed on purpose gets its remedy.
+/// An I/O error may carry one.
+/// Anything else asks for a bug report.
 fn failure_message(e: &anyhow::Error) -> String {
-    match e
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<toolchain::ToolchainError>())
-    {
+    let gap = e.chain().find_map(|cause| {
+        let carried = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .and_then(|inner| inner.downcast_ref::<toolchain::ToolchainError>());
+        cause
+            .downcast_ref::<toolchain::ToolchainError>()
+            .or(carried)
+    });
+    match gap {
         Some(gap) => format!("comply: {gap}"),
         None => format!(
             "comply: crashed unexpectedly: {e:#}\n\

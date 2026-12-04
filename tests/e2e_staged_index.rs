@@ -225,12 +225,14 @@ fn gate_with(root: &Path, extra: &[&str], env: &[(&str, &str)]) -> Verdict {
 }
 
 /// The verdict of a finished comply run.
+/// A refusal names its cause. It never reads as a crash.
 fn verdict_of(output: &std::process::Output) -> Verdict {
     let out = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!out.contains("crashed unexpectedly"), "{out}");
     Verdict {
         code: output.status.code(),
         out,
@@ -1241,9 +1243,39 @@ fn a_config_linked_to_an_ignored_file_is_refused() {
     git(root, &["commit", "-qm", "link"]);
     write(root, ".local/comply.toml", DISABLE_TOML);
     stage(root, &[("cm.yaml", BAD_CM)]);
-    let verdict = gate(root);
-    assert_eq!(verdict.code, Some(2), "{}", verdict.out);
-    assert!(verdict.out.contains("comply.toml"), "{}", verdict.out);
+    gate(root).assert_refused(".local/comply.toml");
+}
+
+// The refusal names the target the index lacks.
+#[cfg(unix)]
+#[test]
+fn a_staged_link_to_an_ignored_file_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, ".gitignore", ".local/\n");
+    write(root, ".local/cm.yaml", BAD_CM);
+    std::os::unix::fs::symlink(".local/cm.yaml", root.join("cm.yaml")).unwrap();
+    git(root, &["add", ".gitignore", "cm.yaml"]);
+    gate(root).assert_refused(".local/cm.yaml");
+}
+
+// git reads one path per line. A leading quote starts C quoting.
+#[test]
+fn a_file_named_with_a_line_break_or_quote_is_judged() {
+    let names = [
+        "c\nm.yaml",
+        "\"q.yaml",
+        "\"d/cm.yaml",
+        "b\\x.yaml",
+        "t\tm.yaml",
+        "\u{e9}.yaml",
+    ];
+    for name in names {
+        let dir = repo();
+        let root = dir.path();
+        stage(root, &[(name, BAD_CM)]);
+        gate(root).assert_finding(NAMESPACE);
+    }
 }
 
 // A link reads its target, whatever the target's name.

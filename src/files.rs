@@ -850,21 +850,15 @@ impl Divergence {
     fn differing_files(&self, hashed: &[(&PathBuf, &str)]) -> Result<Vec<PathBuf>> {
         let mut input = Vec::new();
         let mut asked = Vec::new();
-        let mut differing = Vec::new();
         for (path, oid) in hashed {
             let inside = self.inside(path).unwrap_or(path);
-            let bytes = inside.as_os_str().as_encoded_bytes();
-            // `--stdin-paths` reads one path per line.
-            if bytes.contains(&b'\n') {
-                differing.push((*path).clone());
-                continue;
-            }
-            input.extend_from_slice(bytes);
+            // `--stdin-paths` reads one path per line, quoted as C.
+            input.extend(c_quoted(inside.as_os_str().as_encoded_bytes()));
             input.push(b'\n');
             asked.push((*path, *oid));
         }
         if asked.is_empty() {
-            return Ok(differing);
+            return Ok(Vec::new());
         }
         let label = "git hash-object --stdin-paths";
         let mut cmd = crate::index_view::git_in(&self.top);
@@ -897,8 +891,7 @@ impl Divergence {
             .zip(oids)
             .filter(|((_, oid), hashed)| oid.as_bytes() != *hashed)
             .map(|((path, _), _)| (*path).clone());
-        differing.extend(changed);
-        Ok(differing)
+        Ok(changed.collect())
     }
 
     /// The links of `linked` whose target differs on disk.
@@ -1321,6 +1314,21 @@ fn git_paths<'a>(top: &'a Path, stdout: &'a [u8]) -> impl Iterator<Item = PathBu
         .filter(|entry| !entry.is_empty())
         .filter_map(crate::index_view::path_of)
         .map(|path| top.join(path))
+}
+
+/// The path `bytes` in double quotes, escaped as git unquotes.
+/// A control byte becomes three octal digits.
+fn c_quoted(bytes: &[u8]) -> Vec<u8> {
+    let mut quoted = vec![b'"'];
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' => quoted.extend([b'\\', byte]),
+            0..=0x1f | 0x7f => quoted.extend(format!("\\{byte:03o}").bytes()),
+            _ => quoted.push(byte),
+        }
+    }
+    quoted.push(b'"');
+    quoted
 }
 
 /// The directories of `listed` and their ancestors.
