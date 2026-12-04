@@ -2134,6 +2134,9 @@ const PRISMA_SCHEMA: &str = "schema.prisma";
 /// The library root Cargo finds by default.
 const LIB_ROOT: &str = "src/lib.rs";
 
+/// The binary root Cargo finds by default.
+const MAIN_ROOT: &str = "src/main.rs";
+
 /// Read a tsconfig.json at `path`, follow its `extends` chain and project
 /// `references`, and return the merged result. Depth-tracked to bound recursion
 /// (shared across both `extends` and `references`) by [`TSCONFIG_MAX_DEPTH`].
@@ -2722,8 +2725,7 @@ impl CargoManifest {
     ///
     /// [`is_binary_only`]: CargoManifest::is_binary_only
     pub fn declares_binary(&self) -> bool {
-        if self.has_bin_table || crate::index_view::is_file(&self.manifest_dir.join("src/main.rs"))
-        {
+        if self.has_bin_table || crate::index_view::is_file(&self.manifest_dir.join(MAIN_ROOT)) {
             return true;
         }
         // Only direct children of `src/bin/` are targets, in either of Cargo's
@@ -2814,7 +2816,7 @@ impl CargoManifest {
             let lib = self.lib_path.clone();
             let mut release_roots = vec![
                 lib.unwrap_or_else(|| PathBuf::from(LIB_ROOT)),
-                PathBuf::from("src/main.rs"),
+                PathBuf::from(MAIN_ROOT),
             ];
             release_roots.extend(self.bin_paths.iter().cloned());
             release_roots.extend(auto_target_roots(&self.manifest_dir, "src/bin"));
@@ -6202,7 +6204,7 @@ impl ProjectCtx {
             return *hit;
         }
 
-        let is_no_std = [LIB_ROOT, "src/main.rs"].iter().any(|root| {
+        let is_no_std = [LIB_ROOT, MAIN_ROOT].iter().any(|root| {
             crate::index_view::read_to_string(&crate_dir.join(root))
                 .is_ok_and(|src| source_declares_no_std(&src))
         });
@@ -6738,11 +6740,15 @@ fn collect_prisma_soft_delete_models(root: &Path) -> Option<FxHashMap<String, St
 }
 
 /// Whether a tree walk descends into `path`.
-/// It skips installed packages and dot directories.
 fn is_walked_dir(path: &Path) -> bool {
+    is_walked_name(path) && crate::index_view::is_dir(path)
+}
+
+/// Whether a walk may enter a directory named as `path`.
+/// It skips installed packages and dot directories.
+fn is_walked_name(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str());
-    let is_skipped = name.is_none_or(|n| n == "node_modules" || n.starts_with('.'));
-    !is_skipped && crate::index_view::is_dir(path)
+    !name.is_none_or(|n| n == "node_modules" || n.starts_with('.'))
 }
 
 /// Parse a `schema.prisma` text and map each soft-delete model's lowercase name
@@ -7118,7 +7124,7 @@ fn for_each_plugin_source(root: &Path, mut visit: impl FnMut(&Path, &str)) {
             .into_iter()
             .partition(|path| crate::index_view::is_dir(path));
         if depth < MAX_DEPTH {
-            let below = dirs.into_iter().filter(|path| is_walked_dir(path));
+            let below = dirs.into_iter().filter(|path| is_walked_name(path));
             stack.extend(below.map(|path| (path, depth.saturating_add(1))));
         }
         for path in files {
