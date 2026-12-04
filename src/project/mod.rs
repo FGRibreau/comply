@@ -6397,7 +6397,7 @@ impl ProjectCtx {
         };
         let root = crate::rules::path_utils::normalize_lexical(root);
         let resolved = crate::rules::path_utils::normalize_lexical(&base_dir.join(specifier));
-        if !resolved.starts_with(&root) {
+        if !crate::rules::path_utils::is_lexically_within(&resolved, &root) {
             return false;
         }
         // Walk from the resolved target's directory up to the project root; only

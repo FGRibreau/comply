@@ -3,7 +3,8 @@
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::oxc_helpers::byte_offset_to_line_col;
 use crate::rules::backend::{AstKind, AstType, CheckCtx, OxcCheck};
-use std::path::{Component, Path, PathBuf};
+use crate::rules::path_utils::is_lexically_within;
+use std::path::Path;
 use std::sync::Arc;
 
 // `.mts`/`.cts` are probed because TypeScript ESM (`"module": "NodeNext"` /
@@ -43,27 +44,6 @@ fn is_relative_path(spec: &str) -> bool {
     spec.starts_with("./") || spec.starts_with("../")
 }
 
-/// Resolve a path lexically — collapse `.`/`..` segments by string surgery
-/// without touching the filesystem, since the target may not exist (the import
-/// could point above the scanned tree). `..` pops the last normal segment;
-/// a `..` with nothing left to pop is preserved so escaping the base stays
-/// observable to the caller.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Whether the import resolves to a location comply can verify on disk: the
 /// lexically-normalized resolved path must stay within `project_root`. An
 /// import that escapes the root (e.g. `../../../../../shared.config.ts` reaching
@@ -71,8 +51,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// scanned files, so its existence is unverifiable and must not be flagged.
 /// When `project_root` is unknown, nothing is verifiable.
 fn resolved_within_project(base_dir: &Path, import_spec: &str, project_root: &Path) -> bool {
-    let resolved = normalize_lexical(&base_dir.join(import_spec));
-    resolved.starts_with(normalize_lexical(project_root))
+    is_lexically_within(&base_dir.join(import_spec), project_root)
 }
 
 fn resolve_and_check(base_dir: &Path, import_spec: &str) -> bool {
@@ -218,8 +197,7 @@ impl OxcCheck for Check {
         // (e.g. pnpm's `outDir: lib`) targets compiled output: gitignored and
         // absent in a clean checkout, so its absence is expected, not an error.
         if let Some(out_dir) = ctx.project.tsconfig_out_dir(ctx.path) {
-            let resolved = normalize_lexical(&base_dir.join(&import_spec));
-            if resolved.starts_with(normalize_lexical(&out_dir)) {
+            if is_lexically_within(&base_dir.join(&import_spec), &out_dir) {
                 return;
             }
         }
@@ -640,6 +618,22 @@ mod tests {
         let source = "import shared from '../../../../escapes.ts';";
         let diags = run_in_dir("sdk/pkg/config.ts", source, &[]);
         assert!(diags.is_empty(), "got unexpected diagnostics: {diags:?}");
+    }
+
+    /// A root from `comply .` is relative, then empty.
+    /// Imports one or two levels above it stay out.
+    #[test]
+    fn a_relative_root_keeps_imports_above_it_out_issue_1130() {
+        for (base_dir, spec, root, is_within) in [
+            (".", "../above.ts", ".", false),
+            ("src", "../../above.ts", "", false),
+            ("src/sub", "../../../../above.ts", "", false),
+            ("src/sub", "../../absent.ts", "", true),
+            (".", "./absent.ts", ".", true),
+        ] {
+            let verdict = resolved_within_project(Path::new(base_dir), spec, Path::new(root));
+            assert_eq!(verdict, is_within, "{base_dir} + {spec} in {root:?}");
+        }
     }
 
     #[test]

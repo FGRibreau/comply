@@ -1270,18 +1270,20 @@ pub fn is_typescript_language_file(path: &Path) -> bool {
     )
 }
 
-/// Collapse `.`/`..` segments in `path` without touching the filesystem. `..`
-/// pops the last normal segment; a `..` with nothing left to pop is preserved so
-/// a path escaping its base stays observable. Used to compare a resolved import
-/// target against a directory that may be absent in a clean checkout (so
-/// canonicalizing would fail).
+/// Collapses `.` and `..` in `path` without the filesystem.
+/// A `..` pops a normal segment, else it is kept.
+/// So a path leaving its base stays visible.
 pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !out.pop() {
+                let is_climbing = matches!(
+                    out.components().next_back(),
+                    None | Some(std::path::Component::ParentDir)
+                );
+                if is_climbing || !out.pop() {
                     out.push("..");
                 }
             }
@@ -1289,6 +1291,14 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// True when `path` lies in `dir`, both read lexically.
+/// A relative `dir` may be empty: a leading `..` leaves it.
+pub fn is_lexically_within(path: &Path, dir: &Path) -> bool {
+    normalize_lexical(path)
+        .strip_prefix(normalize_lexical(dir))
+        .is_ok_and(|rest| !rest.starts_with(".."))
 }
 
 /// True when `specifier`, resolved relative to `importer`, lands inside a
@@ -1307,10 +1317,10 @@ pub fn resolves_into_prisma_output(importer: &Path, specifier: &str, project: &P
     let Some(base_dir) = importer.parent() else {
         return false;
     };
-    let resolved = normalize_lexical(&base_dir.join(specifier));
+    let resolved = base_dir.join(specifier);
     output_dirs
         .iter()
-        .any(|dir| resolved.starts_with(normalize_lexical(dir)))
+        .any(|dir| is_lexically_within(&resolved, dir))
 }
 
 /// True for an import specifier pointing at a build-time generated file: a
@@ -3046,6 +3056,45 @@ mod aux_path_tests {
         assert!(!has_vendored_source_banner(
             "let note = \"vendored from x\";\n"
         ));
+    }
+
+    /// A `..` that cannot pop is kept, even after another one.
+    #[test]
+    fn normalize_lexical_keeps_every_parent_it_cannot_pop() {
+        for (path, normalized) in [
+            ("../../x", "../../x"),
+            ("src/../../../x", "../../x"),
+            ("./a/./b/..", "a"),
+            ("/a/../b", "/b"),
+        ] {
+            assert_eq!(
+                normalize_lexical(Path::new(path)),
+                Path::new(normalized),
+                "{path}"
+            );
+        }
+    }
+
+    /// An empty relative root holds every path without a leading `..`.
+    #[test]
+    fn is_lexically_within_reads_an_empty_relative_root() {
+        for (path, dir, is_within) in [
+            ("x", "", true),
+            ("./src/../x", ".", true),
+            ("../x", "", false),
+            ("src/../../../x", "", false),
+            ("lib/a", "lib", true),
+            ("src/../../lib/a", "lib", false),
+            ("../build/a", "../build", true),
+            ("/r/x", "/r", true),
+            ("/r/../x", "/r", false),
+        ] {
+            assert_eq!(
+                is_lexically_within(Path::new(path), Path::new(dir)),
+                is_within,
+                "{path} in {dir:?}"
+            );
+        }
     }
 
     #[test]

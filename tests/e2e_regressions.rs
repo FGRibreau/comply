@@ -854,3 +854,102 @@ fn discarded_silent_catch_yields_one_diagnostic_issue_8679() {
         .stdout(predicate::str::contains("no-empty-catch"))
         .stderr(predicate::str::contains("comply: 1 violation found"));
 }
+
+/// `rule`'s findings for `arg`, run in `root`.
+/// Each is a file name and a line, sorted.
+fn findings_by_name(root: &std::path::Path, rule: &str, arg: &str) -> Vec<(String, u64)> {
+    let out = common::comply()
+        .current_dir(root)
+        .args(["rules", rule, "--json", arg])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    let mut found: Vec<(String, u64)> = findings
+        .iter()
+        .map(|f| {
+            let path = std::path::Path::new(f["path"].as_str().unwrap());
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, f["line"].as_u64().unwrap())
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// rbaumier/comply#1130: an import above the root is never checked.
+/// A missing file inside it is, in every path form.
+#[test]
+fn imports_above_the_root_are_skipped_in_every_path_form_issue_1130() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::write(root.join("package.json"), r#"{"name":"fx","private":true}"#).unwrap();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    // A file at the root, in `src` and in `src/sub`.
+    for (depth, file) in ["a.ts", "src/b.ts", "src/sub/c.ts"].into_iter().enumerate() {
+        let to_root = "../".repeat(depth);
+        // Lines 1 and 2 leave the root. Lines 3 and 4 stay in it.
+        let source = format!(
+            "import a from '{to_root}../above.ts';\n\
+             import b from '{to_root}../../above.ts';\n\
+             import c from './absent.ts';\n\
+             import d from './{to_root}absent.ts';\n"
+        );
+        fs::write(root.join(file), source).unwrap();
+    }
+    let absolute = root.to_str().unwrap().to_owned();
+    let all = ["a.ts", "b.ts", "c.ts"];
+    let mut wrong = Vec::new();
+    for (form, arg, files) in [
+        ("./", ".", &all[..]),
+        ("relative", "src", &all[1..]),
+        ("absolute", absolute.as_str(), &all[..]),
+    ] {
+        let found = findings_by_name(&root, "require-path-exists", arg);
+        let expected: Vec<(String, u64)> = files
+            .iter()
+            .flat_map(|f| [(f.to_string(), 3), (f.to_string(), 4)])
+            .collect();
+        if found != expected {
+            wrong.push(format!("{form}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// From a relative root, `../../` stays above the tree.
+/// Such an import never enters an ignored directory.
+#[test]
+fn imports_above_a_relative_root_miss_the_ignored_directories() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    // ESM: `file-extension-in-import` only checks a module package.
+    let package = r#"{"name":"fx","private":true,"type":"module"}"#;
+    fs::write(root.join("package.json"), package).unwrap();
+    let tsconfig = r#"{"compilerOptions":{"outDir":"lib"}}"#;
+    fs::write(root.join("tsconfig.json"), tsconfig).unwrap();
+    let prisma =
+        "generator client {\n  provider = \"prisma-client-js\"\n  output = \"./client\"\n}\n";
+    fs::write(root.join("schema.prisma"), prisma).unwrap();
+    fs::write(root.join(".gitignore"), "icons/\n").unwrap();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    // Above the root: the `outDir`, Prisma's output, the ignored directory.
+    // Line 5 lacks an extension. Lines 4, 6 and 7 stay inside.
+    fs::write(
+        root.join("src/sub/c.ts"),
+        "import a from '../../../../lib/a.ts';\n\
+         import b from '../../../../client/b.ts';\n\
+         import c from '../../../../icons/c.ts';\n\
+         import d from '../../lib/d.ts';\n\
+         import e from '../../../../client/e';\n\
+         import f from '../../client/f';\n\
+         import g from '../../icons/g.ts';\n",
+    )
+    .unwrap();
+    let lines = |rule: &str| -> Vec<u64> {
+        let found = findings_by_name(&root, rule, ".");
+        found.iter().map(|(_, line)| *line).collect()
+    };
+    assert_eq!(lines("import-no-unresolved"), [1, 2, 3, 5]);
+    assert_eq!(lines("file-extension-in-import"), [5]);
+}

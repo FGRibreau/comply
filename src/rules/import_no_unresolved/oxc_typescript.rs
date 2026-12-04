@@ -264,26 +264,6 @@ pub(super) fn has_generated_json_sibling(importer: &Path, specifier: &str) -> bo
     base_dir.join(specifier).with_extension("json").is_file()
 }
 
-/// Resolve a path lexically — collapse `.`/`..` segments without touching the
-/// filesystem, since the tsconfig `outDir` is gitignored and absent in a clean
-/// checkout. `..` pops the last normal segment; a `..` with nothing left to pop
-/// is preserved.
-fn normalize_lexical(path: &Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// True when `specifier`, resolved relative to the importer, lands inside the
 /// compiled-output directory declared by the nearest tsconfig's
 /// `compilerOptions.outDir`. Lexical comparison only — the outDir is absent in a
@@ -295,8 +275,7 @@ fn resolves_into_out_dir(ctx: &CheckCtx, specifier: &str) -> bool {
     let Some(base_dir) = ctx.path.parent() else {
         return false;
     };
-    let resolved = normalize_lexical(&base_dir.join(specifier));
-    resolved.starts_with(normalize_lexical(&out_dir))
+    crate::rules::path_utils::is_lexically_within(&base_dir.join(specifier), &out_dir)
 }
 
 #[cfg(test)]

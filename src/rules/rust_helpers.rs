@@ -4,7 +4,7 @@
 //! "are we inside an async function" check (`thread-sleep-in-async`,
 //! `block-on-in-async`, `sync-io-in-async`). Rule of three: extract.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
@@ -3908,21 +3908,8 @@ pub fn string_literal_value<'a>(node: Node<'a>, source: &'a [u8]) -> Option<&'a 
 /// Lexical path equality that folds away `.`/`..` components, so
 /// `dir/./unix.rs` and `dir/unix.rs` compare equal without touching the disk.
 fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
-    normalize_lexically(a) == normalize_lexically(b)
-}
-
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    use crate::rules::path_utils::normalize_lexical;
+    normalize_lexical(a) == normalize_lexical(b)
 }
 
 /// True if the `match_arm`'s body is a single diverging or early-exit
@@ -10995,6 +10982,19 @@ pub fn last_type_argument(type_text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `#[path]` above its base is not the file of the same tail.
+    #[test]
+    fn paths_lexically_equal_keeps_a_parent_above_the_base() {
+        assert!(paths_lexically_equal(
+            Path::new("src/./unix.rs"),
+            Path::new("src/unix.rs")
+        ));
+        assert!(!paths_lexically_equal(
+            Path::new("src/../../unix.rs"),
+            Path::new("unix.rs")
+        ));
+    }
 
     #[test]
     fn strip_type_borrows_peels_borrows_lifetimes_and_mut() {
