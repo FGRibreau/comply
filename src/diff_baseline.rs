@@ -11,13 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+use tree_sitter::Parser;
 use wait_timeout::ChildExt;
 
 use crate::changed_lines::{ChangedLines, diag_in_diff, normalise_path};
 use crate::cli::ScanMode;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
-use crate::files::Language;
+use crate::files::{Language, SourceFile};
+use crate::parsing::parse_with_grammar;
 use crate::project::ProjectCtx;
 use crate::project::import_index::ImportedSymbol;
 
@@ -153,8 +155,15 @@ struct Base<'s> {
     renames: Option<FxHashMap<PathBuf, Option<PathBuf>>>,
     sources: FxHashMap<PathBuf, Option<Arc<str>>>,
     hunks: FxHashMap<PathBuf, Arc<Vec<Hunk>>>,
-    findings: FxHashMap<PathBuf, Arc<Vec<Diagnostic>>>,
+    findings: FxHashMap<(PathBuf, Side), Arc<Vec<Diagnostic>>>,
     git_calls: usize,
+}
+
+/// The revision a linted text comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Side {
+    Base,
+    Head,
 }
 
 impl<'s> Base<'s> {
@@ -172,8 +181,11 @@ impl<'s> Base<'s> {
     /// True when `cand` is new, or worse than its base.
     fn reports(&mut self, cand: &Diagnostic) -> Result<bool> {
         match family(cand.rule_id.as_ref()) {
-            Some(Family::Copy) => self.copy_is_new(cand),
+            Some(Family::Copy) => Ok(self.copy_is_new(cand)? && self.copy_outgrew_its_base(cand)?),
             Some(Family::FanIn) => self.fan_in_grew(cand),
+            Some(Family::Measure) => Ok(
+                self.is_new_or_grew(cand, Family::Measure)? && self.grew_in_its_element(cand)?
+            ),
             Some(family) => self.is_new_or_grew(cand, family),
             None => Ok(true),
         }
@@ -190,9 +202,31 @@ impl<'s> Base<'s> {
             return Ok(true);
         };
         let line = base_line(&self.hunks(path)?, cand.line);
-        let base = self.findings_of(path, &base_source);
+        let base = self.findings_of(path, &base_source, Side::Base);
         let old = base.iter().find(|old| is_base_of(family, cand, old, line));
         Ok(new_or_grew(family, cand, &head_source, old, &base_source))
+    }
+
+    /// Pairs `cand` with the one base finding of its element.
+    /// False when alone on both sides and not grown.
+    /// So a moved anchor keeps its base pair.
+    fn grew_in_its_element(&mut self, cand: &Diagnostic) -> Result<bool> {
+        let path: &Path = cand.path.as_ref();
+        let (Some(head), Some(base)) = (read_head(&self.scope.root.join(path)), self.source(path)?)
+        else {
+            return Ok(true);
+        };
+        let Some(Some(element)) = elements_of(path, &head, &[cand]).pop() else {
+            return Ok(true);
+        };
+        let head_findings = self.findings_of(path, &head, Side::Head);
+        let base_findings = self.findings_of(path, &base, Side::Base);
+        let rule = (cand.rule_id.as_ref(), element.as_str());
+        Ok(grew_in(
+            cand,
+            &in_element(&head_findings, (path, &head), rule),
+            &in_element(&base_findings, (path, &base), rule),
+        ))
     }
 
     /// True when the module gained importers since the base.
@@ -272,6 +306,52 @@ impl<'s> Base<'s> {
             return Ok(mine_count < 2);
         }
         Ok(mine_count == 0 || other.count_in(&theirs) == 0)
+    }
+
+    /// False when the paired base copies were as large.
+    /// So copies edited alike keep their old size.
+    /// Each rule reads the base copies as its detector does.
+    fn copy_outgrew_its_base(&mut self, cand: &Diagnostic) -> Result<bool> {
+        let path: &Path = cand.path.as_ref();
+        let (Some(head), Some((partner, partner_line))) = (
+            read_head(&self.scope.root.join(path)),
+            partner(&cand.message),
+        ) else {
+            return Ok(true);
+        };
+        let partner = normalise_path(Path::new(partner), self.scope.root);
+        // A changed anchor line has no base line.
+        let changed = self.scope.changed.get(&partner);
+        if changed.is_some_and(|lines| lines.contains(&partner_line)) {
+            return Ok(true);
+        }
+        let (Some(mine), Some(theirs)) = (self.source(path)?, self.source(&partner)?) else {
+            return Ok(true);
+        };
+        let mine = BaseCopy {
+            file: path,
+            source: &mine,
+            line: base_line(&self.hunks(path)?, cand.line),
+        };
+        let theirs = BaseCopy {
+            file: &partner,
+            source: &theirs,
+            line: base_line(&self.hunks(&partner)?, partner_line),
+        };
+        let size = first_number(&cand.message).and_then(|n| n.parse::<usize>().ok());
+        let as_large = match cand.rule_id.as_ref() {
+            crate::clone_detection::RULE_ID => size.is_some_and(|lines| {
+                clone_as_long(lines, span_column(cand, &head), &mine, &theirs)
+            }),
+            crate::comment_duplicate_detection::RULE_ID => {
+                size.is_some_and(|words| comment_as_long(words, &mine, &theirs))
+            }
+            crate::function_duplicate_detection::RULE_ID => {
+                function_was_copied(&mine, &theirs, self.scope)
+            }
+            _ => false,
+        };
+        Ok(!as_large)
     }
 
     /// The base text of the file now at `path`.
@@ -395,20 +475,20 @@ impl<'s> Base<'s> {
         Ok(out.stdout)
     }
 
-    /// The base findings in the file at `path`.
-    fn findings_of(&mut self, path: &Path, source: &str) -> Arc<Vec<Diagnostic>> {
+    /// The findings in the `side` text of `path`.
+    fn findings_of(&mut self, path: &Path, source: &str, side: Side) -> Arc<Vec<Diagnostic>> {
         let scope = self.scope;
         let all = self
             .findings
-            .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::new(lint_base(&scope.root.join(path), source, scope)));
+            .entry((path.to_path_buf(), side))
+            .or_insert_with(|| Arc::new(lint_text(&scope.root.join(path), source, scope)));
         Arc::clone(all)
     }
 }
 
-/// Lints a base source with the head's config and project.
+/// Lints a text of `file` in the head's scope.
 /// Only rules judged by their base finding run.
-fn lint_base(file: &Path, source: &str, scope: &Scope<'_>) -> Vec<Diagnostic> {
+fn lint_text(file: &Path, source: &str, scope: &Scope<'_>) -> Vec<Diagnostic> {
     let Some(language) = Language::from_path(file) else {
         return Vec::new();
     };
@@ -765,6 +845,178 @@ fn copied_text(cand: &Diagnostic, source: &str) -> Needle {
     Needle::Words(words_of(text).into_iter().take(shared).collect())
 }
 
+/// Byte column of the span start, in its line.
+fn span_column(cand: &Diagnostic, source: &str) -> usize {
+    let Some((offset, _)) = cand.span else {
+        return 0;
+    };
+    let before = source.get(..offset).unwrap_or_default();
+    offset.saturating_sub(before.rfind('\n').map_or(0, |at| at.saturating_add(1)))
+}
+
+/// One base copy: its head path, base text and line.
+struct BaseCopy<'t> {
+    file: &'t Path,
+    source: &'t str,
+    line: usize,
+}
+
+/// True when the base copies shared `lines` lines.
+/// Mine starts at byte `column`, as its head span does.
+fn clone_as_long(lines: usize, column: usize, mine: &BaseCopy<'_>, theirs: &BaseCopy<'_>) -> bool {
+    let copy = chars_from(mine.source, mine.line, column, lines);
+    shared_lines(&copy, theirs.source, theirs.line) >= lines
+}
+
+/// True when the base comments opened alike on `words` words.
+fn comment_as_long(words: usize, mine: &BaseCopy<'_>, theirs: &BaseCopy<'_>) -> bool {
+    let opening = |copy: &BaseCopy<'_>| {
+        let language = Language::from_path(copy.file)?;
+        crate::comment_duplicate_detection::groups::words_at(language, copy.source, copy.line)
+    };
+    let (Some(mine), Some(theirs)) = (opening(mine), opening(theirs)) else {
+        return false;
+    };
+    mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count() >= words
+}
+
+/// True when the base functions were copies, renamed or not.
+fn function_was_copied(mine: &BaseCopy<'_>, theirs: &BaseCopy<'_>, scope: &Scope<'_>) -> bool {
+    let key = |copy: &BaseCopy<'_>| {
+        let file = SourceFile {
+            path: scope.root.join(copy.file),
+            language: Language::from_path(copy.file)?,
+        };
+        crate::function_duplicate_detection::copy_key_at(
+            &file,
+            copy.source,
+            copy.line,
+            scope.config,
+        )
+    };
+    key(mine).is_some_and(|mine| key(theirs) == Some(mine))
+}
+
+/// Named elements that pair a finding whose anchor moved.
+/// Each kind comes with the field that holds its name.
+const NAMED_ELEMENTS: &[(&str, &str)] = &[
+    ("function_item", "name"),
+    ("impl_item", "type"),
+    ("trait_item", "name"),
+    ("struct_item", "name"),
+    ("enum_item", "name"),
+    ("mod_item", "name"),
+    ("function_declaration", "name"),
+    ("generator_function_declaration", "name"),
+    ("method_definition", "name"),
+    ("class_declaration", "name"),
+    ("abstract_class_declaration", "name"),
+    ("variable_declarator", "name"),
+];
+
+/// The named element around each finding's span start.
+/// `None` without a span, a grammar or an element.
+fn elements_of(file: &Path, source: &str, findings: &[&Diagnostic]) -> Vec<Option<String>> {
+    let tree = Language::from_path(file)
+        .and_then(|language| parse_with_grammar(&mut Parser::new(), language, source.as_bytes()));
+    findings
+        .iter()
+        .map(|finding| element_at(tree.as_ref()?, source, finding.span?.0))
+        .collect()
+}
+
+/// The named elements around byte `offset`, outermost first, as `outer::inner`.
+fn element_at(tree: &tree_sitter::Tree, source: &str, offset: usize) -> Option<String> {
+    let mut names = Vec::new();
+    let mut node = tree.root_node().descendant_for_byte_range(offset, offset);
+    while let Some(at) = node {
+        let field = NAMED_ELEMENTS
+            .iter()
+            .find(|(kind, _)| *kind == at.kind())
+            .and_then(|(_, field)| at.child_by_field_name(field));
+        if let Some(name) = field.and_then(|name| source.get(name.byte_range())) {
+            names.push(name);
+        }
+        node = at.parent();
+    }
+    names.reverse();
+    (!names.is_empty()).then(|| names.join("::"))
+}
+
+/// The findings of `rule` in `element` of `file`.
+fn in_element<'d>(
+    findings: &'d [Diagnostic],
+    (file, source): (&Path, &str),
+    (rule, element): (&str, &str),
+) -> Vec<&'d Diagnostic> {
+    let of_rule: Vec<&Diagnostic> = findings
+        .iter()
+        .filter(|finding| finding.rule_id.as_ref() == rule)
+        .collect();
+    let names = elements_of(file, source, &of_rule);
+    of_rule
+        .into_iter()
+        .zip(names)
+        .filter(|(_, name)| name.as_deref() == Some(element))
+        .map(|(finding, _)| finding)
+        .collect()
+}
+
+/// False when alone on both sides and not grown.
+fn grew_in(cand: &Diagnostic, head: &[&Diagnostic], base: &[&Diagnostic]) -> bool {
+    match (head, base) {
+        ([_], [old]) => grew(cand, old),
+        _ => true,
+    }
+}
+
+/// Non-space characters of `count` lines from `line`.
+/// Each character comes with its line.
+/// The first line starts at byte `column`.
+fn chars_from(source: &str, line: usize, column: usize, count: usize) -> Vec<(char, usize)> {
+    source
+        .lines()
+        .zip(1_usize..)
+        .skip(line.saturating_sub(1))
+        .take(count)
+        .flat_map(|(text, at)| {
+            let text = if at == line {
+                text.get(column..).unwrap_or(text)
+            } else {
+                text
+            };
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .map(move |c| (c, at))
+        })
+        .collect()
+}
+
+/// How many lines of `copy` the text at `their_line` repeats.
+/// Spaces aside, it may start anywhere on that line.
+fn shared_lines(copy: &[(char, usize)], theirs: &str, their_line: usize) -> usize {
+    let rest = theirs.lines().skip(their_line.saturating_sub(1));
+    let first = rest.clone().next().unwrap_or_default();
+    let starts = first.chars().filter(|c| !c.is_whitespace()).count();
+    let all: Vec<char> = rest
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .take(copy.len().saturating_add(starts))
+        .collect();
+    let top = copy.first().map_or(0, |&(_, at)| at);
+    (0..starts)
+        .filter_map(|start| {
+            let pairs = copy.iter().zip(all.get(start..)?);
+            let run = pairs
+                .take_while(|&(&(mine, _), &other)| mine == other)
+                .count();
+            let &(_, last) = copy.get(run.checked_sub(1)?)?;
+            Some(last.saturating_sub(top).saturating_add(1))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The lowercase alphanumeric words of `text`.
 fn words_of(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -902,6 +1154,61 @@ mod tests {
         let needle = copied_text(&cand, head);
         assert_eq!(needle.count_in("function f(a) {\n\treturn a + 1;\n}"), 1);
         assert_eq!(needle.count_in("function f(a) { return a - 1; }"), 0);
+    }
+
+    /// The copy starts mid-line, on other lines, laid out otherwise.
+    /// Shape of no-clones at comply 254d80469.
+    #[test]
+    fn a_base_copy_is_read_spaces_aside_from_its_line() {
+        let mine =
+            "let m = \"one\"\n    .into();\nmatch c {\n    '(' => {\n        d += 1;\n    }\n}\n";
+        let theirs = "x\nlet m = \"two\".into();\nmatch c {\n    '(' => { d += 1; }\n}\n";
+        let copy = chars_from(mine, 1, "let m = \"one".len(), 7);
+        assert_eq!(shared_lines(&copy, theirs, 2), 7);
+        let grown = theirs.replace("d += 1;", "d += 2;");
+        assert_eq!(shared_lines(&copy, &grown, 2), 5);
+        assert_eq!(shared_lines(&copy, theirs, 1), 0);
+    }
+
+    #[test]
+    fn an_element_pairs_only_its_one_finding_on_each_side() {
+        let rule = "too-many-break-or-continue";
+        let old = finding(rule, 4, "Loop has 2 exits");
+        let same = finding(rule, 3, "Loop has 2 exits");
+        let more = finding(rule, 3, "Loop has 3 exits");
+        assert!(!grew_in(&same, &[&same], &[&old]));
+        assert!(grew_in(&more, &[&more], &[&old]));
+        assert!(grew_in(&same, &[&same, &old], &[&old]));
+        assert!(grew_in(&same, &[&same], &[&old, &old]));
+        assert!(grew_in(&same, &[&same], &[]));
+    }
+
+    #[test]
+    fn a_finding_is_named_by_its_elements_outermost_first() {
+        let rust = "impl Ledger {\n    fn post(&self) {\n        for x in 0..2 {}\n    }\n}\nconst TOP: u8 = 1;\n";
+        let ts = "class Shop {\n  pay() {\n    while (a) {}\n  }\n}\nconst run = () => 1;\n";
+        let at = |file: &str, source: &str, text: &str| {
+            let mut cand = finding("cognitive-complexity", 1, "");
+            cand.span = source.find(text).map(|offset| (offset, text.len()));
+            elements_of(Path::new(file), source, &[&cand])
+                .pop()
+                .flatten()
+        };
+        assert_eq!(at("a.rs", rust, "for x").as_deref(), Some("Ledger::post"));
+        assert_eq!(at("a.rs", rust, "fn post").as_deref(), Some("Ledger::post"));
+        assert_eq!(at("a.rs", rust, "const TOP"), None);
+        assert_eq!(at("a.ts", ts, "while").as_deref(), Some("Shop::pay"));
+        assert_eq!(at("a.ts", ts, "() =>").as_deref(), Some("run"));
+        assert_eq!(at("a.ts", ts, "nowhere"), None);
+    }
+
+    #[test]
+    fn a_span_column_counts_from_its_line_start() {
+        let mut cand = finding(crate::clone_detection::RULE_ID, 2, "");
+        cand.span = Some(("ab\ncd".len(), 1));
+        assert_eq!(span_column(&cand, "ab\ncdef\n"), 2);
+        cand.span = None;
+        assert_eq!(span_column(&cand, "ab\ncdef\n"), 0);
     }
 
     #[test]

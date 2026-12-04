@@ -251,7 +251,7 @@ pub fn lint_files(
         .par_iter()
         .enumerate()
         .map_init(Parser::new, |parser, (idx, file)| {
-            extract_functions(parser, file, idx, min_body_tokens)
+            read_functions(parser, file, idx, min_body_tokens)
         })
         .collect();
     let mut entries: Vec<FnEntry> = Vec::new();
@@ -430,7 +430,8 @@ type FileExtraction = (
     FxHashMap<String, Vec<u8>>,
 );
 
-fn extract_functions(
+/// Reads `file`, then extracts its functions.
+fn read_functions(
     parser: &mut Parser,
     file: &SourceFile,
     file_idx: usize,
@@ -439,14 +440,38 @@ fn extract_functions(
     let Ok(source) = std::fs::read_to_string(&file.path) else {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     };
+    extract_functions(parser, (file, &source), file_idx, min_body_tokens)
+}
+
+/// The key of the function named at `line` of `source`.
+/// `source` is read as `file`.
+/// Two functions with one key are copies, renamed or not.
+pub(crate) fn copy_key_at(
+    file: &SourceFile,
+    source: &str,
+    line: usize,
+    config: &Config,
+) -> Option<Vec<u8>> {
+    let min_body_tokens = config.threshold(RULE_ID, "min_body_tokens", Language::TypeScript);
+    let (entries, _, _) = extract_functions(&mut Parser::new(), (file, source), 0, min_body_tokens);
+    let entry = entries.into_iter().find(|entry| entry.line == line)?;
+    Some(entry.renamed_signature)
+}
+
+fn extract_functions(
+    parser: &mut Parser,
+    (file, source): (&SourceFile, &str),
+    file_idx: usize,
+    min_body_tokens: usize,
+) -> FileExtraction {
     // Minified/bundled files (e.g. `*-min.js`, `*.min.js`, webpack bundles, or a
     // multi-KB single payload line) are machine-emitted build artifacts whose
     // inlined/copy-pasted helpers flood this pass. Skip them via the same
     // predicate the per-file engine uses, so cross-file detection stays scoped to
     // authored source. (Reads source here because the name marker alone misses
     // unmarked bundles that the content heuristic catches.)
-    if crate::rules::file_ctx::is_generated_content(&source)
-        || crate::rules::file_ctx::scan_minified(&file.path, &source)
+    if crate::rules::file_ctx::is_generated_content(source)
+        || crate::rules::file_ctx::scan_minified(&file.path, source)
     {
         return (Vec::new(), FxHashMap::default(), FxHashMap::default());
     }
@@ -1042,6 +1067,30 @@ function cellToString(cell: unknown): string {
             run(&[&a, &b]).is_empty(),
             "a different body is not a duplicate"
         );
+    }
+
+    /// A copy renamed in name and parameter shares its key.
+    /// Its key is read at its own line.
+    /// Another literal makes another key.
+    #[test]
+    fn a_renamed_copy_has_the_key_of_its_original() {
+        let file = SourceFile {
+            path: PathBuf::from("a.ts"),
+            language: Language::TypeScript,
+        };
+        let config = Config::default();
+        let key = |source: &str, line| copy_key_at(&file, source, line, &config);
+        let renamed = format!(
+            "\n{}",
+            CELL_TO_STRING
+                .replace("cellToString", "stringifyCell")
+                .replace("cell", "value")
+        );
+        let other_literal = CELL_TO_STRING.replace("return \"\"", "return \"-\"");
+        assert!(key(CELL_TO_STRING, 1).is_some());
+        assert_eq!(key(&renamed, 2), key(CELL_TO_STRING, 1));
+        assert_ne!(key(&other_literal, 1), key(CELL_TO_STRING, 1));
+        assert_eq!(key(CELL_TO_STRING, 2), None);
     }
 
     #[test]

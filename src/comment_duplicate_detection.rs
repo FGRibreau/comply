@@ -26,7 +26,8 @@ use tree_sitter::Parser;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::files::{Language, SourceFile};
-use crate::parsing::parse_with_grammar;
+
+pub(crate) mod groups;
 
 pub const RULE_ID: &str = "no-duplicate-comments";
 
@@ -1167,12 +1168,9 @@ fn extract_entries(
     if crate::rules::file_ctx::is_generated_content(&source) {
         return Vec::new();
     }
-    let Some(tree) = parse_with_grammar(parser, file.language, source.as_bytes()) else {
+    let Some(groups) = groups::groups_in(parser, file.language, &source) else {
         return Vec::new();
     };
-
-    let raws = collect_raw_comments(&tree, source.as_bytes());
-    let groups = merge_groups(&raws, &source);
 
     // `prefix` slicing requires at least `prefix_words`; never index past the
     // word count even if a project misconfigures `min_words` below it.
@@ -1788,6 +1786,7 @@ fn prefix_passes_entropy(prefix: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsing::parse_with_grammar;
     use std::path::PathBuf;
 
     fn write(dir: &tempfile::TempDir, name: &str, content: &str) -> SourceFile {

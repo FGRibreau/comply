@@ -941,9 +941,14 @@ fn two_staged_copies_are_reported_once_on_the_last_path_issue_8611() {
 
 /// `path:line` of each `rule` finding in a staged `--diff-only` run.
 fn staged_findings(root: &std::path::Path, rule: &str) -> Vec<String> {
+    findings_with(root, rule, &["--staged", "--diff-only", "--json"])
+}
+
+/// `path:line` of each `rule` finding, run with `args`.
+fn findings_with(root: &std::path::Path, rule: &str, args: &[&str]) -> Vec<String> {
     let out = common::comply()
         .current_dir(root)
-        .args(["--staged", "--diff-only", "--json"])
+        .args(args)
         .output()
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -1002,6 +1007,177 @@ fn diff_only_follows_a_renamed_copy_to_its_base() {
     assert_eq!(staged_findings(root, "no-duplicate-function"), [""; 0]);
 }
 
+/// Commits each file's first text, then stages its second.
+fn stage_edits<T: AsRef<str>>(files: &[(&str, T, T)]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    for (name, before, _) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, before.as_ref()).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    for (name, _, after) in files {
+        fs::write(root.join(name), after.as_ref()).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    dir
+}
+
+/// Edits one line inside the 8611 function.
+fn edit_param_12(text: &str) -> String {
+    text.replacen("\"param_12\"", "\"param_twelve\"", 1)
+}
+
+/// The three cross-file copy rules.
+const COPY_RULES: [&str; 3] = [
+    "no-clones",
+    "no-duplicate-function",
+    "no-duplicate-comments",
+];
+
+/// Its own function, the 8611 function, then a comment.
+/// Each `tag` makes its own function differ.
+/// So no-clones sees a single copy.
+fn module_with_copies(tag: &str) -> String {
+    let own: String = (1..9)
+        .map(|i| format!("  const {tag}_{i} = build_{tag}({i}, \"{tag}_{i}\");\n"))
+        .collect();
+    let module = duplicated_module_8611();
+    let (function, _) = module.split_once("\n\n").unwrap();
+    let note = retry_note("with a pause between them.");
+    format!(
+        "export function run_{tag}(): number {{\n{own}  return {tag}_1;\n}}\n\n{function}\n\n{note}"
+    )
+}
+
+/// Edits one line of the function copy.
+/// Edits the second line of the comment copy.
+fn edit_both_copies(text: &str) -> String {
+    edit_param_12(text).replacen("// requests,", "// calls,", 1)
+}
+
+/// Three modules edited alike.
+/// Their copies sit at other lines, laid out otherwise.
+/// Shape of the no-clones findings at comply 254d80469.
+fn three_copies_edited_alike() -> TempDir {
+    let function = "\n\nexport function computeEverything";
+    let a = module_with_copies("a");
+    let b = module_with_copies("b").replacen(
+        function,
+        "\n\nexport const b = 1;\nexport function computeEverything",
+        1,
+    );
+    let c = module_with_copies("c")
+        .replacen(
+            function,
+            "\n\nexport const c = 2; export function computeEverything",
+            1,
+        )
+        .replacen(
+            " = computeExpensive(seed, \"param_3\")",
+            "\n    = computeExpensive(seed, \"param_3\")",
+            1,
+        );
+    let edited = [&a, &b, &c].map(|text| edit_both_copies(text));
+    stage_edits(&[
+        ("a.ts", &a, &edited[0]),
+        ("b.ts", &b, &edited[1]),
+        ("c.ts", &c, &edited[2]),
+    ])
+}
+
+/// A full scan reports the copies in b and c.
+/// `--diff-only` drops them.
+fn assert_copies_edited_alike_are_dropped(rule: &str) {
+    let dir = three_copies_edited_alike();
+    let all = findings_with(dir.path(), rule, &["--staged", "--json"]);
+    assert_eq!(all.len(), 2, "{rule} must see both copies: {all:?}");
+    assert_eq!(staged_findings(dir.path(), rule), [""; 0], "{rule}");
+}
+
+#[test]
+fn diff_only_drops_clones_edited_alike() {
+    assert_copies_edited_alike_are_dropped("no-clones");
+}
+
+#[test]
+fn diff_only_drops_function_copies_edited_alike() {
+    assert_copies_edited_alike_are_dropped("no-duplicate-function");
+}
+
+#[test]
+fn diff_only_drops_comment_copies_edited_alike() {
+    assert_copies_edited_alike_are_dropped("no-duplicate-comments");
+}
+
+/// Two copies from their first line, edited alike.
+/// Shape of the no-clones finding at webstudio 1fd71f550.
+#[test]
+fn diff_only_drops_two_copies_edited_alike_from_their_first_line() {
+    let copy = duplicated_module_8611();
+    let edited = edit_param_12(&copy);
+    let dir = stage_edits(&[("a.ts", &copy, &edited), ("b.ts", &copy, &edited)]);
+    let all = findings_with(dir.path(), "no-clones", &["--staged", "--json"]);
+    assert_eq!(all.len(), 1, "no-clones must see the copy: {all:?}");
+    assert_eq!(staged_findings(dir.path(), "no-clones"), [""; 0]);
+}
+
+/// One side edited until it repeats the other.
+/// Each rule reports this new copy.
+#[test]
+fn diff_only_keeps_a_copy_made_by_editing_one_side() {
+    let (a, b) = (module_with_copies("a"), module_with_copies("b"));
+    let dir = stage_edits(&[("a.ts", &a, &a), ("b.ts", &edit_both_copies(&b), &b)]);
+    for rule in COPY_RULES {
+        assert_eq!(staged_findings(dir.path(), rule).len(), 1, "{rule}");
+    }
+}
+
+/// A comment copy inserted above its old twin.
+/// The change edits the twin too.
+/// The twin then points to the copy's new line.
+#[test]
+fn diff_only_keeps_a_comment_copy_inserted_above_its_old_twin() {
+    let edited = retry_note("with a break between them.");
+    let copy = edited
+        .replacen("forty\n// requests", "forty requests", 1)
+        .replacen("export const windowSize = 8;", "console.log(1);", 1);
+    let other = "export const other = 1;\n";
+    let dir = stage_edits(&[
+        (
+            "a.ts",
+            retry_note("with a pause between them."),
+            format!("{copy}{edited}"),
+        ),
+        ("z.ts", other.to_owned(), other.to_owned()),
+    ]);
+    assert_eq!(
+        staged_findings(dir.path(), "no-duplicate-comments"),
+        ["a.ts:3"]
+    );
+}
+
+/// Copies edited alike that gain one copied line.
+/// The copy grew.
+#[test]
+fn diff_only_keeps_copies_that_grew_alike() {
+    let module = duplicated_module_8611();
+    let (function, _) = module.split_once("\n\n").unwrap();
+    let copy = format!("{function}\n");
+    let grown = copy.replacen(
+        "  return",
+        "  const extra = computeExpensive(seed, \"extra\");\n  return",
+        1,
+    );
+    let dir = stage_edits(&[("a.ts", &copy, &grown), ("b.ts", &copy, &grown)]);
+    assert_eq!(staged_findings(dir.path(), "no-clones").len(), 1);
+}
+
 /// A two-line comment; `tail` ends its second line.
 fn retry_note(tail: &str) -> String {
     format!(
@@ -1030,6 +1206,152 @@ fn diff_only_drops_an_old_comment_copy_touched_on_its_tail() {
     .unwrap();
     git(root, &["add", "b.ts"]);
     assert_eq!(staged_findings(root, "no-duplicate-comments"), [""; 0]);
+}
+
+/// Two exits in the inner loop of a nested pair.
+const INNER_LOOP_EXITS: &str = "\
+pub fn sum_small(rows: &[Vec<u32>]) -> u32 {
+    let mut total = 0;
+    for row in rows {
+        for first in row.first() {
+            if *first == 0 {
+                continue;
+            }
+            if *first > 9 {
+                break;
+            }
+            total += first;
+        }
+    }
+    total
+}
+";
+
+/// The inner loop folded into `if let` chains.
+/// Its two exits move to the outer loop.
+const FOLDED_LOOP_EXITS: &str = "\
+pub fn sum_small(rows: &[Vec<u32>]) -> u32 {
+    let mut total = 0;
+    for row in rows {
+        if let Some(first) = row.first() && *first == 0 {
+            continue;
+        }
+        if let Some(first) = row.first() && *first > 9 {
+            break;
+        }
+        total += row.first().copied().unwrap_or(0);
+    }
+    total
+}
+";
+
+/// `path:line` of a full staged scan, then of `--diff-only`.
+fn full_and_diff_only(dir: &TempDir, rule: &str) -> (Vec<String>, Vec<String>) {
+    let all = findings_with(dir.path(), rule, &["--staged", "--json"]);
+    (all, staged_findings(dir.path(), rule))
+}
+
+/// The finding moves to the outer loop, an unchanged line.
+/// Its measure stays the same.
+/// Shape of comply 254d80469, on a Measure rule.
+#[test]
+fn diff_only_drops_a_loop_finding_whose_anchor_moved_in_its_function() {
+    let dir = stage_edits(&[("src/lib.rs", INNER_LOOP_EXITS, FOLDED_LOOP_EXITS)]);
+    let (all, diff_only) = full_and_diff_only(&dir, "too-many-break-or-continue");
+    assert_eq!(all, ["src/lib.rs:3"]);
+    assert_eq!(diff_only, [""; 0]);
+}
+
+/// The moved finding gains one exit: it grew.
+#[test]
+fn diff_only_keeps_a_loop_finding_whose_anchor_moved_and_grew() {
+    let grown = FOLDED_LOOP_EXITS.replacen(
+        "        total += row",
+        "        if row.is_empty() {\n            continue;\n        }\n        total += row",
+        1,
+    );
+    let dir = stage_edits(&[("src/lib.rs", INNER_LOOP_EXITS, grown.as_str())]);
+    let (all, diff_only) = full_and_diff_only(&dir, "too-many-break-or-continue");
+    assert_eq!(all, ["src/lib.rs:3"]);
+    assert_eq!(diff_only, ["src/lib.rs:3"]);
+}
+
+/// A second loop reaches the measure of an old one.
+/// Both sit in one function.
+/// Two findings in one element pair with none.
+/// So the new one is reported.
+#[test]
+fn diff_only_keeps_a_loop_that_grew_beside_an_old_one() {
+    let base = "\
+pub fn tally(rows: &[u32], cols: &[u32]) -> u32 {
+    let mut total = 0;
+    for row in rows {
+        if *row == 0 {
+            continue;
+        }
+        if *row > 9 {
+            break;
+        }
+        total += row;
+    }
+    for col in cols {
+        if *col == 0 {
+            continue;
+        }
+        total += col;
+    }
+    total
+}
+";
+    let head = base.replacen(
+        "        total += col;",
+        "        if *col > 9 {\n            break;\n        }\n        total += col;",
+        1,
+    );
+    let dir = stage_edits(&[("src/lib.rs", base, head.as_str())]);
+    let (all, diff_only) = full_and_diff_only(&dir, "too-many-break-or-continue");
+    assert_eq!(all, ["src/lib.rs:3", "src/lib.rs:12"]);
+    assert_eq!(diff_only, ["src/lib.rs:12"]);
+}
+
+/// Counter-example at comply 254d80469: a condition folded into `if let`.
+/// The Presence finding moves and is reported again.
+/// Element pairing would hide findings swapped in one function.
+#[test]
+fn diff_only_reports_a_presence_finding_whose_anchor_moved() {
+    let base = "\
+pub fn declared(found: Option<&[&str]>, root: &str, types: &str) -> bool {
+    if let Some(deps) =
+        found
+    {
+        if deps.contains(&root)
+            || deps.contains(&types)
+            || deps.is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+";
+    let head = "\
+pub fn declared(found: Option<&[&str]>, root: &str, types: &str) -> bool {
+    if let Some(deps) =
+        found
+        && (deps.contains(&root)
+            || deps.contains(&types)
+            || deps.is_empty())
+    {
+        return true;
+    }
+    false
+}
+";
+    let dir = stage_edits(&[("src/lib.rs", base, head)]);
+    assert_eq!(
+        staged_findings(dir.path(), "intermediate-variables"),
+        ["src/lib.rs:2"]
+    );
 }
 
 /// A one-crate workspace holding `files` (path, content).
