@@ -187,6 +187,26 @@ pub(crate) fn is_cargo_config(path: &Path) -> bool {
     CargoConfig("config").matches(path) || CargoConfig("config.toml").matches(path)
 }
 
+/// The files a cargo config includes, as named.
+/// Recent cargo refuses a string or a name without `.toml`.
+/// An older nightly may take both; comply reads them.
+pub(crate) fn cargo_includes(config: &toml::Table) -> Vec<&str> {
+    match config.get("include") {
+        Some(toml::Value::String(name)) => vec![name.as_str()],
+        Some(toml::Value::Array(entries)) => entries
+            .iter()
+            .filter_map(|entry| match entry {
+                toml::Value::String(name) => Some(name.as_str()),
+                toml::Value::Table(table) => table.get("path").and_then(toml::Value::as_str),
+                // Cargo refuses any other shape.
+                _ => None,
+            })
+            .collect(),
+        // No include, or a shape cargo refuses.
+        _ => Vec::new(),
+    }
+}
+
 /// Whether `path` is an ESLint or oxlint data config.
 pub(crate) fn is_lint_data(path: &Path) -> bool {
     Prefix(".eslintrc").matches(path) || Prefix(".oxlintrc").matches(path)

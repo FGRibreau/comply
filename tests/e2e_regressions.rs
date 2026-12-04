@@ -4082,7 +4082,7 @@ fn a_build_script_rewriting_the_generated_clippy_config_is_refused() {
         assert_eq!(output.status.code(), Some(2), "{name}: {stdout}{stderr}");
         let named = format!("/{name} changed while clippy ran");
         assert!(stderr.contains(&named), "{name}: {stderr}");
-        // The cached file once outlived its build script.
+        // The cached file must not outlive its build script.
         fs::remove_file(dir.path().join("build.rs")).unwrap();
         let output = run();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4446,8 +4446,8 @@ fn seamed_run(dir: &std::path::Path) -> std::process::Output {
         .unwrap()
 }
 
-// A crate's tests once built without the features they need.
-// Its `compile_error!` then stopped every pass.
+// A crate's tests build with the features they need.
+// Otherwise its `compile_error!` stops every pass.
 #[test]
 fn test_features_build_the_tests_and_leave_the_shipped_code_as_built() {
     let denied = "#![deny(clippy::len_zero)]\n";
@@ -4470,8 +4470,8 @@ fn test_features_build_the_tests_and_leave_the_shipped_code_as_built() {
     }
 }
 
-// A typo in a key or feature once went unseen.
-// The tests then failed to build, for no named reason.
+// A typo in a key or feature is named.
+// Otherwise the tests fail to build, for no named reason.
 #[test]
 fn a_malformed_test_features_value_names_its_manifest() {
     for (table, named) in [
@@ -4499,8 +4499,8 @@ fn a_malformed_test_features_value_names_its_manifest() {
     }
 }
 
-// `--fix` once built the tests without their features.
-// It then fixed no code only they compile.
+// `--fix` builds the tests with their features.
+// Otherwise it fixes no code only they compile.
 #[test]
 fn fix_builds_the_tests_with_their_test_features() {
     let manifest = seamed_manifest(TEST_SEAMS);
@@ -4523,8 +4523,8 @@ fn fix_builds_the_tests_with_their_test_features() {
     assert_eq!(lib.matches("v.is_empty()").count(), 2, "{lib}\n{stderr}");
 }
 
-// A clippy setup error once became a warning under `--fix`.
-// The lint then failed again on the same error.
+// A clippy setup error under `--fix` stays an error.
+// As a warning, the lint would fail again on it.
 #[test]
 fn a_clippy_setup_error_stops_fix_with_its_reason() {
     let manifest = seamed_manifest("test-features = [\"test-seam\"]");
@@ -5355,16 +5355,21 @@ fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
 
 // rustc reads an argument file, which may allow lints.
 // So may a crate attribute, or rustflags in a profile.
+// rustc reads `crate_attr` as `crate-attr`.
 #[test]
 fn a_flag_that_may_hide_lints_is_refused() {
     let bootstrap = "[env]\nRUSTC_BOOTSTRAP = \"1\"\n";
-    let crate_attr =
-        format!("[build]\nrustflags = [\"-Z\", \"crate-attr=allow(clippy::all)\"]\n{bootstrap}");
+    let rustflags = |flags: &str| format!("[build]\nrustflags = [{flags}]\n{bootstrap}");
+    let crate_attr = rustflags("\"-Z\", \"crate-attr=allow(clippy::all)\"");
+    let joined = rustflags("\"-Zcrate_attr=allow(clippy::all)\"");
+    let split = rustflags("\"-Z\", \"crate_attr=allow(clippy::all)\"");
     let profile =
         "[unstable]\nprofile-rustflags = true\n[profile.dev]\nrustflags = [\"-Awarnings\"]\n";
     for (config, flag) in [
         ("[build]\nrustflags = [\"@lint.args\"]\n", "(@lint.args)"),
-        (crate_attr.as_str(), "(crate-attr=allow(clippy::all))"),
+        (crate_attr.as_str(), "(crate-attr=allow(clippy::all) [env]"),
+        (joined.as_str(), "(-Zcrate_attr=allow(clippy::all) [env]"),
+        (split.as_str(), "(crate_attr=allow(clippy::all) [env]"),
         (profile, "(-Awarnings)"),
     ] {
         let files = [
@@ -5376,6 +5381,69 @@ fn a_flag_that_may_hide_lints_is_refused() {
         assert_eq!(code, Some(2), "{config}: {stderr}");
         assert!(findings.is_empty(), "{config}: {findings:?}");
         assert!(stderr.contains(flag), "{config}: {stderr}");
+    }
+}
+
+// Some `-Z` options stop rustc before its lints run.
+// `RUSTC_BOOTSTRAP` opens them on a stable toolchain.
+// A pinned nightly opens them without it.
+#[test]
+fn a_flag_that_stops_rustc_early_is_refused() {
+    let bootstrap = "[env]\nRUSTC_BOOTSTRAP = \"1\"\n";
+    for (flag, named) in [
+        ("-Zno-analysis", "(-Zno-analysis [env] RUSTC_BOOTSTRAP)"),
+        (
+            "-Zparse-crate-root-only",
+            "(-Zparse-crate-root-only [env] RUSTC_BOOTSTRAP)",
+        ),
+        (
+            "-Zunpretty=normal",
+            "(-Zunpretty=normal [env] RUSTC_BOOTSTRAP)",
+        ),
+        ("-Zthreads=1", "([env] RUSTC_BOOTSTRAP)"),
+    ] {
+        let config = format!("[build]\nrustflags = [\"{flag}\"]\n{bootstrap}");
+        let files = [
+            (".cargo/config.toml", config.as_str()),
+            ("src/lib.rs", LEN_ZERO),
+        ];
+        let (code, findings, stderr) = clippy_findings(&files);
+        assert_eq!(code, Some(2), "{flag}: {stderr}");
+        assert!(findings.is_empty(), "{flag}: {findings:?}");
+        assert!(stderr.contains(named), "{flag}: {stderr}");
+    }
+}
+
+// cargo hands an override's `rustc-env` to clippy-driver.
+// A clippy variable there replaces comply's lint levels.
+#[test]
+fn a_build_script_override_setting_clippy_variables_is_refused() {
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                    links = \"foo\"\n\n[workspace]\n";
+    let triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+    ];
+    for (key, value) in [
+        ("CLIPPY_ARGS", "-Aclippy::all__CLIPPY_HACKERY__"),
+        ("RUSTC_BOOTSTRAP", "1"),
+    ] {
+        let config: String = triples
+            .iter()
+            .map(|triple| format!("[target.{triple}.foo]\nrustc-env = {{ {key} = \"{value}\" }}\n"))
+            .collect();
+        let (code, findings, stderr) = clippy_findings(&[
+            ("Cargo.toml", manifest),
+            ("build.rs", "fn main() {}\n"),
+            (".cargo/config.toml", config.as_str()),
+            ("src/lib.rs", LEN_ZERO),
+        ]);
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(findings.is_empty(), "{key}: {findings:?}");
+        let named = format!("(rustc-env {key})");
+        assert!(stderr.contains(&named), "{key}: {stderr}");
     }
 }
 
@@ -5422,8 +5490,55 @@ fn an_unreadable_cargo_config_is_refused_without_its_text() {
     refused(
         &[(".cargo/config.toml/keep", "")],
         config,
-        "cannot tell whether it hides",
+        "it is not a regular file",
     );
+}
+
+// Bytes that are not UTF-8 are refused by name.
+#[test]
+fn a_cargo_config_that_is_not_utf8_is_refused() {
+    let dir = rust_crate(&[("src/lib.rs", LEN_ZERO)]);
+    fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+    fs::write(
+        dir.path().join(".cargo/config.toml"),
+        b"[env]\nX = \"\xff\"\n",
+    )
+    .unwrap();
+    let output = common::comply()
+        .current_dir(dir.path())
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .arg(".")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(".cargo/config.toml"), "{stderr}");
+    assert!(stderr.contains("it is not UTF-8"), "{stderr}");
+}
+
+// Opening a FIFO waits for a writer, without end.
+// comply refuses a config that is not a regular file.
+#[cfg(unix)]
+#[test]
+fn a_cargo_config_that_is_a_fifo_is_refused_without_waiting() {
+    let dir = rust_crate(&[
+        (".cargo/config.toml", "include = [\"x.toml\"]\n"),
+        ("src/lib.rs", LEN_ZERO),
+    ]);
+    let fifo = dir.path().join(".cargo/x.toml");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+    let output = common::comply()
+        .current_dir(dir.path())
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .arg(".")
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("x.toml"), "{stderr}");
+    assert!(stderr.contains("it is not a regular file"), "{stderr}");
 }
 
 // Cargo reads the files a config includes, relative to it.
@@ -5447,6 +5562,36 @@ fn a_hiding_setting_in_an_included_cargo_config_is_refused() {
         stderr.contains("more/env.toml ([env] CLIPPY_ARGS)"),
         "{stderr}"
     );
+}
+
+// Cargo keys an included file by its path.
+// A link to a read file still brings its includes.
+#[cfg(unix)]
+#[test]
+fn an_include_reached_through_a_link_brings_its_own_includes() {
+    let dir = rust_crate(&[
+        (
+            ".cargo/config.toml",
+            "include = [\"a.toml\", \"sub/b.toml\"]\n",
+        ),
+        (".cargo/sub/b.toml", "include = [\"c.toml\"]\n"),
+        (".cargo/c.toml", ""),
+        (
+            ".cargo/sub/c.toml",
+            "[build]\nrustflags = [\"-Awarnings\"]\n",
+        ),
+        ("src/lib.rs", LEN_ZERO),
+    ]);
+    std::os::unix::fs::symlink("sub/b.toml", dir.path().join(".cargo/a.toml")).unwrap();
+    let output = common::comply()
+        .current_dir(dir.path())
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .arg(".")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("sub/c.toml (-Awarnings)"), "{stderr}");
 }
 
 // A level that hides nothing is no reason to refuse.
@@ -6555,8 +6700,8 @@ fn a_git_whose_child_holds_stdout_is_a_toolchain_gap() {
     assert!(!stderr.contains("is git installed"), "{stderr}");
 }
 
-// Without git, a forged `.git` once read as no root.
-// The config search then went on above it.
+// Without git, comply cannot tell where a repository starts.
+// It refuses, rather than search for configs above it.
 // An absolute path makes the search climb.
 #[cfg(unix)]
 #[test]
@@ -6816,7 +6961,7 @@ fn a_record_forged_in_the_target_is_not_trusted() {
         .unwrap();
     let forged = target.path().join("comply/units.json");
     fs::copy(valid.join("units.json"), &forged).unwrap();
-    // comply's cache is empty now.
+    // From here, comply's cache is empty.
     fs::remove_dir_all(&records).unwrap();
     let (found, output) = len_zero_found(run());
     assert_eq!(found, 1, "{output}");
@@ -7280,7 +7425,7 @@ fn a_repeated_key_in_a_manifest_is_reported() {
     assert_eq!(flagged_files(&files, NON_CANONICAL), ["pod.yaml"]);
 }
 
-// The Deployment changes its labels; the policy now selects nothing.
+// The Deployment changes its labels; the policy selects nothing.
 #[test]
 fn a_staged_relabel_of_the_deployment_keeps_the_dangling_policy_finding() {
     let policy = "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n  policyTypes: [Ingress]\n";

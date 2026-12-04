@@ -164,8 +164,8 @@ fn remove_stale(path: &Path) -> Result<(), ToolchainError> {
 }
 
 /// Holds `path` locked until the file drops.
-/// Without locks, a parallel download may fail.
-/// The next run then downloads again.
+/// Without locks, two parallel downloads may break the copy.
+/// A later run then names the folder to remove.
 fn lock(path: &Path, pinned: &Pinned) -> Result<Option<File>, ToolchainError> {
     let file = File::options()
         .create(true)
@@ -186,8 +186,8 @@ fn lock(path: &Path, pinned: &Pinned) -> Result<Option<File>, ToolchainError> {
         }),
         Err(LockGap::Unsupported(err)) => {
             crate::output::warn(&format!(
-                "{} cannot be locked ({err}). A parallel comply run may fail \
-                 to download {}; run it again",
+                "{} cannot be locked ({err}). A parallel comply run may break \
+                 the copy of {}; a later run then names the folder to remove",
                 path_line(path),
                 pinned.name
             ));

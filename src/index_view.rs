@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(blobs.get("bb").map(Vec::as_slice), Some(&b""[..]));
     }
 
-    // A char the cap split once failed the whole read.
+    // A char the cap splits never fails the whole read.
     #[test]
     fn a_disk_head_drops_a_char_the_cap_splits() {
         let dir = tempfile::TempDir::new().expect("a directory");
@@ -1065,14 +1065,14 @@ mod tests {
         assert_eq!(read_head(&path, 3).expect("reads"), "a\u{e9}");
     }
 
-    // A short batch once read as fewer blobs.
+    // A short batch is refused, never read as fewer blobs.
     #[test]
     fn a_batch_lacking_a_wanted_blob_is_refused() {
         let wanted = FxHashSet::from_iter(["aa".to_owned(), "bb".to_owned()]);
         assert!(parse_batch(b"aa blob 3\nabc\n", "batch", &wanted).is_err());
     }
 
-    // A missing object once blamed the git binary.
+    // A missing object names the object database, not git.
     #[test]
     fn a_missing_object_names_the_object_database() {
         let wanted = FxHashSet::from_iter(["0123".to_owned()]);
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!(kind("none.toml"), Err(std::io::ErrorKind::NotFound));
     }
 
-    // A second snapshot once got the first one's directories.
+    // A second snapshot never gets the first one's directories.
     #[test]
     fn each_snapshot_holds_its_own_directories() {
         let dir = tempfile::TempDir::new().expect("a directory");
@@ -1136,7 +1136,7 @@ mod tests {
         assert!(!second.holds_dir(&top.join("a")));
     }
 
-    // The walk and the policy once decoded ignore files apart.
+    // The walk and the policy decode ignore files alike.
     #[test]
     fn only_utf8_ignore_text_counts() {
         let mut builder = GitignoreBuilder::new("/repo");
@@ -1147,7 +1147,7 @@ mod tests {
         assert!(decision.is_ignore());
     }
 
-    // A repository under `node_modules` once read only the disk.
+    // A repository under `node_modules` still reads its index.
     #[test]
     fn a_repository_under_node_modules_reads_its_index() {
         let dir = tempfile::TempDir::new().expect("a directory");

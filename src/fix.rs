@@ -43,6 +43,7 @@ pub fn apply_fixes(
     // Refused before any fixer writes.
     if is_clippy_fixing {
         refuse_divergent_crates(&rs_files, divergence)?;
+        crate::clippy::refuse_hiding_cargo_configs()?;
     }
 
     // A failed or partial oxlint fix fails `--fix`.
@@ -206,7 +207,6 @@ fn refuse_divergent_crates(files: &[&SourceFile], divergence: Option<&Divergence
 /// own them. Returns the number of workspaces fixed.
 /// A failed fix fails `--fix`, as oxlint's does.
 fn run_clippy_fix(files: &[&SourceFile], config: &Config) -> Result<usize> {
-    crate::clippy::refuse_hiding_cargo_configs()?;
     let mut runs: usize = 0;
     let workspaces = crate::clippy::group_by_workspace(files);
     let mut skipped: Vec<&Path> = Vec::new();

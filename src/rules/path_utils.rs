@@ -1841,7 +1841,7 @@ mod aux_path_tests {
     use super::*;
     use std::path::PathBuf;
 
-    // An escape by two levels once folded back inside.
+    // An escape by two levels never folds back inside.
     #[test]
     fn each_climb_above_the_start_is_kept() {
         let cases = [

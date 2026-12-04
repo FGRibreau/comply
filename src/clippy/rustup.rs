@@ -297,7 +297,7 @@ mod tests {
         }
     }
 
-    // A missing tool once named the default toolchain's remedy.
+    // A missing tool names its own toolchain's remedy.
     #[test]
     fn a_missing_tool_names_its_toolchain() {
         let dir = tempfile::TempDir::new().expect("a directory");

@@ -1611,6 +1611,10 @@ fn lint_rust(
     timings: &mut Timings,
     is_partial: bool,
 ) -> Result<Vec<Diagnostic>> {
+    // Both passes start cargo, which reads every cargo config.
+    // A config hiding findings is refused before either starts.
+    // A FIFO include would block cargo forever.
+    clippy::refuse_hiding_cargo_configs()?;
     // clippy and cargo-shear each back Rust rules.
     // A missing one is refused, never a false "clean".
     // Each workspace's toolchain must hold clippy when it runs.

@@ -179,30 +179,13 @@ fn specifiers(path: &Path, format: Format, bytes: &[u8]) -> Vec<(String, Naming,
         Format::CargoConfig => text
             .parse::<toml::Table>()
             .map(|config| {
-                let names = cargo_includes(&config).into_iter();
+                let names = crate::config_files::cargo_includes(&config).into_iter();
                 names
                     .map(|name| (name.to_owned(), Naming::Include, Format::CargoConfig))
                     .collect()
             })
             .unwrap_or_default(),
     }
-}
-
-/// The files a cargo config includes, as it names them.
-/// Cargo refuses a name without `.toml`, so comply skips it.
-pub(crate) fn cargo_includes(config: &toml::Table) -> Vec<&str> {
-    let entries = config.get("include").and_then(toml::Value::as_array);
-    entries
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| match entry {
-            toml::Value::String(name) => Some(name.as_str()),
-            toml::Value::Table(table) => table.get("path").and_then(toml::Value::as_str),
-            // Cargo refuses any other shape.
-            _ => None,
-        })
-        .filter(|name| name.ends_with(".toml"))
-        .collect()
 }
 
 /// The `package.workspace` of a `Cargo.toml`.
@@ -1573,7 +1556,11 @@ mod tests {
         let config = b"include = [\"a.toml\", { path = \"b.toml\", optional = true }, \"c.txt\"]\n";
         let found = specifiers(Path::new(".cargo/config.toml"), Format::CargoConfig, config);
         let specs: Vec<&str> = found.iter().map(|(spec, _, _)| spec.as_str()).collect();
-        assert_eq!(specs, ["a.toml", "b.toml"]);
+        assert_eq!(specs, ["a.toml", "b.toml", "c.txt"]);
+        let config = b"include = \"env.toml\"\n";
+        let found = specifiers(Path::new(".cargo/config.toml"), Format::CargoConfig, config);
+        let specs: Vec<&str> = found.iter().map(|(spec, _, _)| spec.as_str()).collect();
+        assert_eq!(specs, ["env.toml"]);
     }
 
     // The last reach once overwrote the first one's format.
@@ -1638,7 +1625,7 @@ mod tests {
         assert_eq!(included, [PathBuf::from(".cargo/env.toml")]);
     }
 
-    // Named directories once came in hash order.
+    // Named directories come sorted, never in hash order.
     #[test]
     fn named_dirs_come_sorted() {
         let dir = tempfile::TempDir::new().expect("a directory");

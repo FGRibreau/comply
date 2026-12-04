@@ -156,7 +156,7 @@ impl Provenance {
             .collect()
     }
 
-    /// Whether this root's pass left `file` as it is now.
+    /// Whether this root's pass left `file` as it stands.
     fn vouches(&self, file: &str, digests: &BTreeMap<String, String>) -> bool {
         digests
             .get(file)
@@ -595,7 +595,7 @@ mod tests {
     }
 
     // Without a lock, a run vouches for its own passes.
-    // It once rebuilt the same crates on every pass.
+    // It never rebuilds the same crates on every pass.
     #[test]
     fn an_unlocked_run_vouches_for_what_it_built() {
         let fixture = Fixture::new();
@@ -623,7 +623,7 @@ mod tests {
         let forged = fixture.target.path().join("comply").join(RECORD);
         std::fs::copy(valid.join(RECORD), &forged).unwrap();
         assert_eq!(read_record(&forged).len(), 1);
-        // comply's cache is empty now.
+        // From here, comply's cache is empty.
         std::fs::remove_dir_all(&valid).unwrap();
         assert_eq!(fixture.unvouched(root), 1);
     }

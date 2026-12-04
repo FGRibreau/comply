@@ -50,7 +50,6 @@ pub fn lint_files(
     if files.is_empty() {
         return Ok(vec![]);
     }
-    refuse_hiding_cargo_configs()?;
     let bindings = crate::rules::collect_clippy_bindings();
     let remap = remap::build_table(&bindings);
     let lint_args = lint_args(&bindings, config);
@@ -468,8 +467,9 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
         let mut pending =
             std::collections::VecDeque::from([dir.join("config"), dir.join("config.toml")]);
         while let Some(path) = pending.pop_front() {
-            // An include cycle reads each file once.
-            let is_new = read.insert(path.canonicalize().unwrap_or_else(|_| path.clone()));
+            // Cargo keys a file by its path, links unresolved.
+            // An include cycle still reads each path once.
+            let is_new = read.insert(crate::rules::path_utils::normalize_lexical(&path));
             if read.len() > MAX_CARGO_CONFIGS {
                 let what = format!(
                     "cargo configs include more than {MAX_CARGO_CONFIGS} files, more than \
@@ -481,7 +481,10 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
             let Some(config) = config else {
                 continue;
             };
-            let flags = hiding_settings(&config);
+            let mut flags = hiding_settings(&config);
+            // Each target triple may repeat one setting.
+            let mut shown = FxHashSet::default();
+            flags.retain(|flag| shown.insert(flag.clone()));
             if !flags.is_empty() {
                 found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
             }
@@ -507,8 +510,9 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
     Err(crate::toolchain::ToolchainError::Unusable {
         what: format!(
             "these cargo configs allow or cap lints in rustflags, read rustflags from a file, \
-             inject crate attributes, or set clippy's variables in [env], so clippy would hide \
-             findings. {}",
+             inject crate attributes, stop rustc before its lints, or set clippy's variables or \
+             RUSTC_BOOTSTRAP in [env] or in a build script override's rustc-env, so clippy \
+             would hide findings. {}",
             remedies.join(". ")
         ),
     }
@@ -524,20 +528,26 @@ const CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
 fn cargo_config(path: &Path) -> Result<Option<toml::Table>> {
     let refused = |why: String| crate::toolchain::ToolchainError::Unusable {
         what: format!(
-            "comply could not read {}, so it cannot tell whether it hides findings: {why}",
+            "comply cannot judge {}, so it cannot tell whether it hides findings: {why}",
             path_line(path)
         ),
     };
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|file| {
-        file.take(CARGO_CONFIG_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-    });
-    let is_missing = matches!(&read, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
-    if is_missing {
-        return Ok(None);
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(refused(err.to_string()).into()),
+    };
+    // A FIFO or a device would block the read.
+    if !meta.is_file() {
+        return Err(refused("it is not a regular file".to_owned()).into());
     }
-    read.map_err(|err| refused(err.to_string()))?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(CARGO_CONFIG_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|err| refused(err.to_string()))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CARGO_CONFIG_BYTES {
         let why = format!(
             "it holds more than {} MiB",
@@ -555,8 +565,10 @@ fn cargo_config(path: &Path) -> Result<Option<toml::Table>> {
 
 /// Where `err` sits in `text`: line and column.
 fn position(text: &str, err: &toml::de::Error) -> String {
-    let at = err.span().map_or(0, |span| span.start);
-    let before = text.get(..at).unwrap_or_default();
+    let Some(span) = err.span() else {
+        return "an unknown position".to_owned();
+    };
+    let before = text.get(..span.start).unwrap_or_default();
     let line = before.matches('\n').count().saturating_add(1);
     let last = before.rsplit('\n').next().unwrap_or_default();
     let column = last.chars().count().saturating_add(1);
@@ -567,36 +579,53 @@ fn position(text: &str, err: &toml::de::Error) -> String {
 /// Cargo reads them relative to that config's directory.
 fn included(path: &Path, config: &toml::Table) -> Vec<PathBuf> {
     let dir = path.parent().unwrap_or(path);
-    let names = crate::staged_policy::cargo_includes(config).into_iter();
+    let names = crate::config_files::cargo_includes(config).into_iter();
     names.map(|name| dir.join(name)).collect()
 }
 
 /// The settings in a cargo config that hide findings.
 /// Rustflags carry them, in any table.
-/// So does an `[env]` variable naming clippy, which clippy-driver reads.
+/// So does an `[env]` variable, which clippy-driver reads.
+/// A build script override's `rustc-env` reaches clippy-driver too.
 fn hiding_settings(config: &toml::Table) -> Vec<String> {
-    let clippy_vars = config
+    let env_vars = config
         .get("env")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(toml::Table::keys)
-        .filter(|name| name.to_ascii_uppercase().contains("CLIPPY"))
+        .filter(|name| is_hiding_variable(name))
         .map(|name| format!("[env] {name}"));
-    rustflags_values(config)
+    let overrides = values_named(config, "rustc-env")
+        .into_iter()
+        .filter_map(toml::Value::as_table)
+        .flat_map(toml::Table::keys)
+        .filter(|name| is_hiding_variable(name))
+        .map(|name| format!("rustc-env {name}"));
+    values_named(config, "rustflags")
         .into_iter()
         .flat_map(rustflags_words)
         .filter(|flag| is_hiding_flag(flag))
-        .chain(clippy_vars)
+        .chain(env_vars)
+        .chain(overrides)
         .collect()
 }
 
-/// Every `rustflags` value in `config`, at any depth.
-/// Cargo reads them in `build`, `target`, `host` and `profile` tables.
-fn rustflags_values(config: &toml::Table) -> Vec<&toml::Value> {
+/// Whether setting `name` for clippy-driver may hide findings.
+/// A clippy variable may.
+/// So may `RUSTC_BOOTSTRAP`, which opens every `-Z` option.
+fn is_hiding_variable(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("CLIPPY") || upper == "RUSTC_BOOTSTRAP"
+}
+
+/// Every value named `key` in `config`, at any depth.
+/// Cargo reads `rustflags` in `build`, `target`, `host` and `profile` tables.
+/// It reads `rustc-env` in a `target` table's override.
+fn values_named<'a>(config: &'a toml::Table, key: &str) -> Vec<&'a toml::Value> {
     let mut pending = std::collections::VecDeque::from([config]);
     let mut found = Vec::new();
     while let Some(table) = pending.pop_front() {
-        found.extend(table.get("rustflags"));
+        found.extend(table.get(key));
         pending.extend(table.values().filter_map(toml::Value::as_table));
     }
     found
@@ -615,16 +644,30 @@ fn rustflags_words(value: &toml::Value) -> Vec<String> {
     }
 }
 
+/// `-Z` options that may hide findings.
+/// A crate attribute may allow lints.
+/// The others stop rustc before its lints.
+const HIDING_UNSTABLE_OPTIONS: [&str; 4] = [
+    "crate-attr",
+    "no-analysis",
+    "parse-crate-root-only",
+    "unpretty",
+];
+
 /// Whether `word` allows or caps lints, as `-Awarnings` does.
-/// So may an argument file, or an injected crate attribute.
+/// So may an argument file, or a `-Z` option.
 /// A warn, deny or forbid hides nothing.
 fn is_hiding_flag(word: &str) -> bool {
-    let is_crate_attr = word.trim_start_matches("-Z").starts_with("crate-attr");
+    // rustc reads `_` in an option name as `-`.
+    let option = word.trim_start_matches("-Z").replace('_', "-");
+    let is_unstable = HIDING_UNSTABLE_OPTIONS
+        .iter()
+        .any(|name| option.starts_with(name));
     let is_long = ["--allow", "--cap-lints"].iter().any(|long| {
         word.strip_prefix(long)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
     });
-    word.starts_with("-A") || word.starts_with('@') || is_crate_attr || is_long
+    word.starts_with("-A") || word.starts_with('@') || is_unstable || is_long
 }
 
 /// One cargo run over a workspace.
@@ -1348,16 +1391,15 @@ mod tests {
         }
     }
 
-    // Allows, caps and clippy variables hide findings.
-    // Other levels, codegen and cfg flags never count.
     // An argument file or a crate attribute may hide findings.
+    // rustc reads `crate_attr` as `crate-attr`.
     // So may rustflags in host and profile tables.
     #[test]
     fn hiding_settings_reach_argument_files_crate_attributes_and_every_table() {
         let config: toml::Table = "[build]\n\
              rustflags = [\"@lint.args\", \"-Z\", \"crate-attr=allow(clippy::all)\", \"-Zthreads=8\"]\n\
              [host]\n\
-             rustflags = [\"-Zcrate-attr=allow(unused)\"]\n\
+             rustflags = [\"-Zcrate-attr=allow(unused)\", \"-Zcrate_attr=allow(dead_code)\", \"-Z\", \"crate_attr=allow(unused)\"]\n\
              [host.x86_64-unknown-linux-gnu]\n\
              rustflags = [\"-Awarnings\"]\n\
              [profile.dev]\n\
@@ -1373,6 +1415,8 @@ mod tests {
                 "@lint.args",
                 "crate-attr=allow(clippy::all)",
                 "-Zcrate-attr=allow(unused)",
+                "-Zcrate_attr=allow(dead_code)",
+                "crate_attr=allow(unused)",
                 "-Awarnings",
                 "--cap-lints=allow",
                 "-Adead_code"
@@ -1381,6 +1425,9 @@ mod tests {
         );
     }
 
+    // Allows, caps and clippy variables hide findings.
+    // So does `RUSTC_BOOTSTRAP`, which opens every `-Z` option.
+    // Other levels, codegen and cfg flags never count.
     #[test]
     fn hiding_settings_are_allows_caps_and_clippy_variables() {
         let config: toml::Table = "[build]\n\
@@ -1392,6 +1439,7 @@ mod tests {
              CLIPPY_ARGS = { value = \"-Aclippy::all\", force = true }\n\
              __CLIPPY_INTERNAL_ARGS = \"\"\n\
              clippy_conf_dir = \"conf\"\n\
+             RUSTC_BOOTSTRAP = \"1\"\n\
              RUST_LOG = \"debug\"\n"
             .parse()
             .unwrap();
@@ -1403,8 +1451,50 @@ mod tests {
                 "--cap-lints=warn",
                 "--allow=dead_code",
                 "[env] CLIPPY_ARGS",
+                "[env] RUSTC_BOOTSTRAP",
                 "[env] __CLIPPY_INTERNAL_ARGS",
                 "[env] clippy_conf_dir"
+            ],
+            "{flags:?}"
+        );
+    }
+
+    // Some `-Z` options stop rustc before its lints run.
+    #[test]
+    fn hiding_settings_reach_options_that_stop_rustc_early() {
+        let config: toml::Table = "[build]\n\
+             rustflags = [\"-Zno-analysis\", \"-Z\", \"parse_crate_root_only\", \"-Zunpretty=normal\", \"-Zthreads=8\"]\n"
+            .parse()
+            .unwrap();
+        let flags = hiding_settings(&config);
+        assert_eq!(
+            flags,
+            [
+                "-Zno-analysis",
+                "parse_crate_root_only",
+                "-Zunpretty=normal"
+            ],
+            "{flags:?}"
+        );
+    }
+
+    // A build script override sets variables on clippy-driver.
+    // Clippy's variables and `RUSTC_BOOTSTRAP` may hide findings there.
+    #[test]
+    fn hiding_settings_reach_a_build_script_overrides_rustc_env() {
+        let config: toml::Table = "[target.x86_64-unknown-linux-gnu.foo]\n\
+             rustc-env = { CLIPPY_CONF_DIR = \"conf\", RUSTC_BOOTSTRAP = \"1\", RUST_LOG = \"x\" }\n\
+             [target.'cfg(unix)'.bar.rustc-env]\n\
+             clippy_args = \"\"\n"
+            .parse()
+            .unwrap();
+        let flags = hiding_settings(&config);
+        assert_eq!(
+            flags,
+            [
+                "rustc-env clippy_args",
+                "rustc-env CLIPPY_CONF_DIR",
+                "rustc-env RUSTC_BOOTSTRAP"
             ],
             "{flags:?}"
         );

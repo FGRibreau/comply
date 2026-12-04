@@ -147,18 +147,20 @@ fn collect(
 }
 
 /// Why comply could not start `tool`, run as `program`.
-/// Only a missing program gets the install hint.
-/// A program path skips `PATH`, so the error names it.
+/// A missing program on `PATH` gets the install hint.
+/// A missing path is named; any other error stays raw.
 fn launch_failure(tool: &str, program: &Path, error: &std::io::Error) -> ToolchainError {
-    let what = match error.kind() {
-        std::io::ErrorKind::NotFound if program.is_absolute() => format!(
+    let is_not_found = error.kind() == std::io::ErrorKind::NotFound;
+    let is_missing_path = program.is_absolute() && !program.exists();
+    let what = if is_not_found && is_missing_path {
+        format!(
             "{tool} could not start: {} does not exist",
             crate::output::path_line(program)
-        ),
-        std::io::ErrorKind::NotFound => {
-            format!("{tool} could not start: it is not installed, or not on PATH")
-        }
-        _ => format!("{tool} could not start: {error}"),
+        )
+    } else if is_not_found && !program.is_absolute() {
+        format!("{tool} could not start: it is not installed, or not on PATH")
+    } else {
+        format!("{tool} could not start: {error}")
     };
     ToolchainError::Unusable { what }
 }
@@ -336,6 +338,7 @@ mod tests {
     }
 
     // comply runs most tools by path, never from `PATH`.
+    #[cfg(unix)]
     #[test]
     fn a_missing_program_path_is_named() {
         let mut cmd = Command::new("/nonexistent/xyz");
@@ -345,6 +348,24 @@ mod tests {
             message.contains("/nonexistent/xyz does not exist"),
             "{message}"
         );
+        assert!(!message.contains("PATH"), "{message}");
+    }
+
+    // execve says "not found" when the interpreter is missing.
+    // The script itself exists, so the error stays raw.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_whose_interpreter_is_missing_is_not_called_absent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tool");
+        std::fs::write(&script, "#!/nonexistent/interp\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = Command::new(&script);
+        let error = run_bounded(&mut cmd, Duration::from_secs(5), "xyz").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("xyz could not start"), "{message}");
+        assert!(!message.contains("does not exist"), "{message}");
         assert!(!message.contains("PATH"), "{message}");
     }
 

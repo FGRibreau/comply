@@ -1,5 +1,5 @@
 //! The staged gate judges the index, never the disk.
-//! Each case once let a faulty index pass.
+//! Each case guards a way a faulty index could pass.
 
 mod common;
 #[path = "common/hermetic_git.rs"]
@@ -457,7 +457,7 @@ fn a_workspace_root_off_the_ancestors_is_checked_on_disk() {
 }
 
 // A manifest past the read cap counts in both runs.
-// Its workspace once counted in a staged run only.
+// Its workspace counts the same way in each.
 #[test]
 fn a_workspace_past_the_read_cap_counts_alike_staged_or_not() {
     let dir = repo();
@@ -1303,7 +1303,7 @@ fn an_untracked_gitignore_beside_a_staged_file_is_refused() {
     gate(root).assert_refused_naming(UNTRACKED_REMEDY, "sub/.gitignore");
 }
 
-// Two levels up once folded back into the repository.
+// Two levels up never fold back into the repository.
 #[cfg(unix)]
 #[test]
 fn a_config_linked_two_levels_up_is_refused() {

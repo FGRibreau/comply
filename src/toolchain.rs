@@ -208,8 +208,17 @@ fn is_lock_unsupported(err: &std::io::Error) -> bool {
 mod tests {
     use super::*;
 
+    // The account's home comes from the password database.
+    // A broken lookup hides the mbx store and Volta's node.
+    #[cfg(unix)]
+    #[test]
+    fn the_account_home_is_absolute() {
+        let home = account_home().expect("the account has a home");
+        assert!(home.is_absolute(), "{}", home.display());
+    }
+
     // Only a system without locks lets a run go unlocked.
-    // One cache once went on after any lock error.
+    // Any other lock error stops the cache.
     #[cfg(unix)]
     #[test]
     fn only_a_system_without_locks_is_unsupported() {

@@ -192,7 +192,7 @@ fn a_lockfile_naming_a_pinned_older_oxlint_runs_it() {
 }
 
 // The caller's preload, native module and tsgolint are ignored.
-// Each once ran in place of what comply checked.
+// None runs in place of what comply checked.
 #[test]
 fn the_callers_node_and_oxlint_variables_change_nothing() {
     let dir = TempDir::new().unwrap();

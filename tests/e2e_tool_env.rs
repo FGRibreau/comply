@@ -1,5 +1,5 @@
 //! The caller's cargo, rustup or oxlint setup hides no finding.
-//! Each case once skipped a pass, or ran another tool.
+//! Each case guards against a skipped pass or another tool.
 
 #[cfg(unix)]
 #[path = "common/cargo_home.rs"]
@@ -101,7 +101,7 @@ fn script(path: &Path, body: &str) {
 /// A rustc wrapper that drops clippy-driver, so plain rustc runs.
 const SKIP_CLIPPY: &str = "case \"$1\" in *clippy-driver) shift;; esac\nexec \"$@\"";
 
-// A wrapper that drops clippy-driver once hid every finding.
+// A wrapper that drops clippy-driver would hide every finding.
 #[cfg(unix)]
 #[test]
 fn a_wrapper_from_the_environment_skips_no_finding() {
@@ -121,7 +121,7 @@ fn a_wrapper_from_the_environment_skips_no_finding() {
     }
 }
 
-// An alias once ran another command under a tool's name.
+// An alias never runs another command as a tool.
 #[test]
 fn a_cargo_alias_stands_in_for_no_tool() {
     let cases: [Case<'_>; 4] = [
@@ -256,7 +256,7 @@ fn a_compiler_in_a_cargo_config_never_runs() {
     }
 }
 
-// A cargo first on PATH once ran comply's passes.
+// A cargo first on PATH never runs comply's passes.
 // comply runs the pinned toolchain's own binaries.
 #[cfg(unix)]
 #[test]
@@ -264,7 +264,7 @@ fn a_cargo_first_on_path_never_runs() {
     assert_first_on_path_never_runs(&["cargo", "cargo-clippy", "clippy-driver", "rustc"], &[]);
 }
 
-// A rustup first on PATH once named comply's toolchain.
+// A rustup first on PATH never names comply's toolchain.
 // comply runs the one in CARGO_HOME.
 #[cfg(unix)]
 #[test]
@@ -272,7 +272,7 @@ fn a_rustup_first_on_path_never_runs() {
     assert_first_on_path_never_runs(&["rustup"], &[]);
 }
 
-// A cargo-shear first on PATH once judged dependencies.
+// A cargo-shear first on PATH never judges dependencies.
 // comply runs the one in CARGO_HOME.
 #[cfg(unix)]
 #[test]
@@ -287,7 +287,7 @@ const CLIPPY_BY_NAME: &str = "fn main() {\n    \
     assert!(run.is_ok_and(|status| status.success()));\n}\n";
 
 // cargo looks a subcommand up on PATH.
-// A cargo-clippy first on the caller's PATH once ran.
+// A cargo-clippy first on the caller's PATH never runs.
 #[cfg(unix)]
 #[test]
 fn cargo_finds_its_subcommands_in_the_toolchain_first() {
@@ -344,7 +344,7 @@ fn link_target(repo: &Path, dest: &Path) {
 }
 
 // mbx restores cached units into the `target` it links.
-// comply once built there too, and could replay them.
+// comply never builds there, so it cannot replay them.
 #[cfg(unix)]
 #[test]
 fn a_linked_target_gets_a_directory_of_comply_s_own() {
@@ -407,7 +407,7 @@ fn assert_dangling_refused(repo: &Path, dest: &Path, envs: &[(&str, &OsStr)]) {
 }
 
 // A refused toolchain is not present.
-// --fix once warned, then went on to re-lint.
+// --fix stops with its reason, never warns and re-lints.
 #[test]
 fn a_refused_toolchain_stops_fix_with_its_reason() {
     let dir = TempDir::new().unwrap();
@@ -431,7 +431,7 @@ fn a_refused_toolchain_stops_fix_with_its_reason() {
 }
 
 // A toolchain file above the repository is not its own.
-// Its path once broke, or swapped, the whole toolchain.
+// Its path neither breaks nor swaps the whole toolchain.
 #[test]
 fn a_toolchain_file_above_the_repository_changes_nothing() {
     let dir = TempDir::new().unwrap();
@@ -472,7 +472,7 @@ fn the_repository_toolchain_file_pins_the_channel() {
 }
 
 // rustup refuses an empty toolchain file.
-// comply once ran the default toolchain instead.
+// comply refuses it too, never running the default toolchain.
 #[test]
 fn an_empty_toolchain_file_is_refused() {
     for name in ["rust-toolchain", "rust-toolchain.toml"] {
@@ -496,8 +496,8 @@ fn toolchain_bin() -> std::path::PathBuf {
     Path::new(cargo.trim()).parent().unwrap().to_path_buf()
 }
 
-// A pinned toolchain without clippy got the default's remedy.
-// The remedy now names the pinned toolchain.
+// A pinned toolchain without clippy gets its own remedy.
+// The remedy names the pinned toolchain, not the default.
 #[cfg(unix)]
 #[test]
 fn a_pinned_toolchain_without_clippy_names_its_remedy() {
@@ -516,6 +516,51 @@ fn a_pinned_toolchain_without_clippy_names_its_remedy() {
     assert_eq!(code, Some(2), "{stdout}{stderr}");
     let remedy = "rustup component add clippy --toolchain comply-noclippy";
     assert!(stderr.contains(remedy), "{stderr}");
+}
+
+// The repository's toolchain file wins over the caller's choice.
+// clippy runs from the pinned toolchain.
+#[cfg(unix)]
+#[test]
+fn a_pinned_toolchain_runs_clippy() {
+    let dir = TempDir::new().unwrap();
+    let rustup_home = dir.path().join("rustup-home");
+    let bin = rustup_home.join("toolchains/comply-pinned/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let real = toolchain_bin();
+    for tool in ["cargo", "rustc", "cargo-clippy", "clippy-driver"] {
+        std::os::unix::fs::symlink(real.join(tool), bin.join(tool)).unwrap();
+    }
+    let repo = dir.path().join("repo");
+    staged_crate(&repo, &[("rust-toolchain", "comply-pinned\n")]);
+    let envs = [
+        ("RUSTUP_HOME", rustup_home.as_os_str()),
+        ("RUSTUP_TOOLCHAIN", OsStr::new(ABSENT_CHANNEL)),
+    ];
+    assert_len_zero_found("pinned", &comply_staged(&repo, &envs));
+}
+
+// A cargo config that hides findings stops `--fix` early.
+// The refusal comes before any fixer writes.
+#[test]
+fn a_hiding_cargo_config_stops_fix_before_any_fixer() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let hiding = "[build]\nrustflags = [\"-Awarnings\"]\n";
+    let files = [(".cargo/config.toml", hiding), ("web/a.ts", USELESS_RENAME)];
+    staged_crate(&repo, &files);
+    common::without_type_aware_rules(&repo);
+    let output = common::comply()
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .args(["--fix", "."])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("(-Awarnings)"), "{stderr}");
+    let script = fs::read_to_string(repo.join("web/a.ts")).unwrap();
+    assert_eq!(script, USELESS_RENAME, "{stderr}");
 }
 
 // A toolchain named by path runs whatever binaries sit there.
@@ -539,7 +584,7 @@ fn a_toolchain_named_by_path_in_the_repository_is_refused() {
 }
 
 // oxlint --fix reached none of its files.
-// comply once warned, re-linted, then passed.
+// comply fails; it never warns, re-lints, then passes.
 #[cfg(unix)]
 #[test]
 fn an_oxlint_fix_run_that_left_files_out_fails() {
@@ -566,8 +611,8 @@ fn an_oxlint_fix_run_that_left_files_out_fails() {
     assert!(!stderr.contains("re-linting"), "{stderr}");
 }
 
-// oxlint once read the cwd's .eslintignore, unknown to comply.
-// Its fixer then skipped the file in silence.
+// oxlint must not read the cwd's .eslintignore, unknown to comply.
+// Its fixer would skip the file in silence.
 #[test]
 fn oxlint_reads_no_ignore_file_of_its_own() {
     let dir = TempDir::new().unwrap();
