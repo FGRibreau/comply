@@ -44,19 +44,20 @@ impl AstCheck for Check {
         let Some(state) = state.and_then(|s| s.downcast_mut::<State>()) else {
             return;
         };
-        if crate::rules::sql_helpers::is_clickhouse_ddl(text) {
+        let is_clickhouse = crate::rules::sql_helpers::is_clickhouse_ddl(text);
+        let sets_path = super::sql_sets_search_path(text);
+        let is_first_ddl = state.first_ddl.is_none() && super::has_search_path_dependent_ddl(text);
+        let is_relevant = is_clickhouse || sets_path || is_first_ddl;
+        // A fixture neither sets nor needs the path.
+        if !is_relevant || is_test_only(node, ctx) {
+            return;
+        }
+        if is_clickhouse {
             state.any_clickhouse = true;
             return;
         }
-        if super::sql_sets_search_path(text) {
+        if sets_path {
             state.any_sets_search_path = true;
-            return;
-        }
-        if state.first_ddl.is_some() || !super::has_search_path_dependent_ddl(text) {
-            return;
-        }
-        // Test-only SQL is a fixture.
-        if is_test_only(node, ctx) {
             return;
         }
         let pos = node.start_position();
@@ -126,6 +127,14 @@ mod tests {
     fn allows_search_path_set() {
         let src = r#"fn f() { let m = "SET search_path = pg_catalog, public; CREATE TABLE account (id INT);"; }"#;
         assert!(run_at("db/migrations/001_init.rs", src).is_empty());
+    }
+
+    // A fixture's `SET search_path` sets nothing shipped.
+    #[test]
+    fn a_test_only_search_path_leaves_shipped_ddl_flagged() {
+        let src = "fn up() { let m = \"CREATE TABLE account (id INT)\"; }\n\
+                   #[cfg(test)]\nmod tests {\n    fn t() { let s = \"SET search_path TO app\"; }\n}\n";
+        assert_eq!(run_at("db/migrations/001_init.rs", src).len(), 1);
     }
 
     #[test]
