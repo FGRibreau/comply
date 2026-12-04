@@ -7461,3 +7461,162 @@ fn rbac_and_capability_items_read_as_kubectl_reads_them() {
         assert_eq!(flagged_files(&files, rule), [file], "{rule}");
     }
 }
+
+// kubectl keeps the text of a tag it cannot resolve.
+#[test]
+fn a_local_tag_reads_as_its_text() {
+    let pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: prod\nspec:\n  \
+               containers:\n    - name: c\n      image: !x:binary nginx:latest\n  volumes:\n    \
+               - name: s\n      hostPath: {path: !x:null /var/run/docker.sock}\n";
+    let role = "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: r\n  \
+                namespace: prod\nrules:\n  - apiGroups: [\"\"]\n    resources: [!x:null \"*\"]\n    \
+                verbs: [!x:null \"*\"]\n";
+    let deployment = "apiVersion: apps/v1\nkind: !x:null # {{ x }}\n  Deployment\nmetadata:\n  \
+                      name: d\n  namespace: prod\nspec:\n  template:\n    spec:\n      \
+                      containers:\n        - name: c\n          image: c:1\n          \
+                      securityContext:\n            privileged: true\n";
+    let files = [
+        ("pod.yaml", pod),
+        ("role.yaml", role),
+        ("deploy.yaml", deployment),
+    ];
+    let expected = [
+        ("k8s-no-docker-sock-mount", "pod.yaml"),
+        ("k8s-no-latest-image-tag", "pod.yaml"),
+        ("k8s-rbac-no-wildcard-resources", "role.yaml"),
+        ("k8s-rbac-no-wildcard-verbs", "role.yaml"),
+        ("k8s-no-privileged-container", "deploy.yaml"),
+    ];
+    for (rule, file) in expected {
+        assert_eq!(flagged_files(&files, rule), [file], "{rule}");
+    }
+}
+
+// kubectl reads a block scalar as a string.
+#[test]
+fn a_block_scalar_reads_as_its_text() {
+    let pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: prod\nspec:\n  \
+               containers:\n    - name: c\n      image: >-\n        nginx:latest\n  volumes:\n    \
+               - name: s\n      hostPath:\n        path: |-\n          /var/run/docker.sock\n";
+    let role = "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: r\n  \
+                namespace: prod\nrules:\n  - apiGroups: [\"\"]\n    resources: [pods]\n    \
+                verbs:\n      - |-\n        *\n";
+    let files = [("pod.yaml", pod), ("role.yaml", role)];
+    let expected = [
+        ("k8s-no-docker-sock-mount", "pod.yaml"),
+        ("k8s-no-latest-image-tag", "pod.yaml"),
+        ("k8s-rbac-no-wildcard-verbs", "role.yaml"),
+    ];
+    for (rule, file) in expected {
+        assert_eq!(flagged_files(&files, rule), [file], "{rule}");
+    }
+}
+
+// Binary data, `%` escapes and named handles fail closed.
+#[test]
+fn a_tag_that_may_change_a_value_is_reported() {
+    let map = |head: &str, value: &str| {
+        format!(
+            "{head}apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: prod\n\
+             data:\n  a: {value}\n"
+        )
+    };
+    let texts = [
+        ("binary.yaml", map("", "!!binary aGk=")),
+        ("escaped.yaml", map("", "!!bin%61ry aGk=")),
+        (
+            "handle.yaml",
+            map("%TAG !e! tag:yaml.org,2002:\n---\n", "hi"),
+        ),
+        ("local.yaml", map("", "!x:binary hi")),
+    ];
+    let files: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(name, text)| (*name, text.as_str()))
+        .collect();
+    let flagged = flagged_files(&files, NON_CANONICAL);
+    assert_eq!(flagged, ["binary.yaml", "escaped.yaml", "handle.yaml"]);
+}
+
+// A comment beside a value is no template.
+#[test]
+fn a_template_in_a_comment_sets_no_field() {
+    let commented = "apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: !!str # {{ .Release.Namespace }}
+    ''
+spec:
+  strategy:
+    rollingUpdate:
+      maxUnavailable: !!int # {{ .Values.x }}
+        1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: web:1.0
+          resources:
+            requests:
+              cpu: !!str # {{ .Values.cpu }}
+                ''
+              memory: 1Gi
+            limits:
+              cpu: !!str # {{ .Values.cpu }}
+                ''
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: !!bool # {{ .Values.x }}
+              true
+            runAsNonRoot: !!bool # {{ .Values.x }}
+              false
+            readOnlyRootFilesystem: !!bool # {{ .Values.x }}
+              false
+          volumeMounts:
+            - name: host
+              mountPath: /host
+              readOnly: !!bool # {{ .Values.x }}
+                false
+      volumes:
+        - name: host
+          hostPath:
+            path: /var/log
+";
+    let files = [("commented.yaml", commented)];
+    let rules = [
+        "k8s-require-explicit-namespace",
+        "k8s-require-resource-limits",
+        "k8s-require-resource-requests",
+        "k8s-rolling-update-zero-unavailable",
+        "k8s-disallow-privilege-escalation",
+        "k8s-require-run-as-non-root",
+        "k8s-require-read-only-root",
+        "k8s-no-writable-host-mount",
+    ];
+    for rule in rules {
+        assert_eq!(flagged_files(&files, rule), ["commented.yaml"], "{rule}");
+    }
+}
+
+// kubectl reads a null label value as empty.
+#[test]
+fn a_null_label_in_a_selector_reads_as_empty() {
+    let policy = |value: &str| {
+        format!(
+            "{WEB_DEPLOYMENT}---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n\
+             metadata:\n  name: web\nspec:\n  podSelector:\n    matchLabels:\n      \
+             app: {value}\n  policyTypes: [Ingress]\n"
+        )
+    };
+    let (null, web) = (policy("~"), policy("web"));
+    let files = [("null.yaml", null.as_str()), ("web.yaml", web.as_str())];
+    let flagged = flagged_files(&files, "k8s-dangling-network-policy");
+    assert_eq!(flagged, ["null.yaml"]);
+}

@@ -449,7 +449,7 @@ items:
 
     #[test]
     fn flags_an_unreadable_kind() {
-        for kind in ["*k", "|-\n  ConfigMap", "!!binary Q29uZmlnTWFw"] {
+        for kind in ["*k", "!!binary Q29uZmlnTWFw", "!e!str ConfigMap"] {
             let yaml = format!("metadata:\n  name: &k ConfigMap\napiVersion: v1\nkind: {kind}\n");
             let found: Vec<String> = run(&yaml).into_iter().map(|diag| diag.message).collect();
             assert_eq!(found, ["kind is unreadable; write it as a plain string."], "{kind}");

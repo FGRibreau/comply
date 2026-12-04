@@ -9,8 +9,8 @@ use crate::rules::meta::RuleMeta;
 
 pub const META: RuleMeta = RuleMeta {
     id: "k8s-non-canonical-manifest",
-    description: "A manifest uses a merge key, an alias, a repeated key or an unreadable key. kubectl resolves each, but no Kubernetes rule reads them.",
-    remediation: "Write each key once, as plain text, without merge keys or aliases.",
+    description: "A manifest uses a merge key, an alias, a repeated key, an unreadable key, a tag that may change its value, or a %TAG directive. kubectl resolves each, but no Kubernetes rule reads them.",
+    remediation: "Write each key once and each value as plain text, without merge keys, aliases, binary or escaped tags, or %TAG directives.",
     severity: Severity::Error,
     doc_url: None,
     categories: &["kubernetes"],

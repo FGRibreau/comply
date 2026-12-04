@@ -295,16 +295,19 @@ pub fn mapping_pairs(mapping: Node<'_>) -> Vec<Node<'_>> {
 }
 
 /// Key and value of each scalar pair of `mapping`.
+/// A null value reads as empty, as kubectl reads it.
 /// A pair with an unreadable key or value is skipped.
 #[must_use]
 pub fn scalar_pairs(mapping: Node, source: &[u8]) -> Vec<(String, String)> {
     mapping_pairs(mapping)
         .into_iter()
         .filter_map(|pair| {
-            Some((
-                pair_key_text(pair, source)?,
-                pair_scalar_value(pair, source)?,
-            ))
+            let value_text = match pair_value_node(pair).map(|node| read_scalar(node, source)) {
+                Some(Scalar::Text(text)) => text,
+                None | Some(Scalar::Null) => String::new(),
+                Some(Scalar::Unreadable) => return None,
+            };
+            Some((pair_key_text(pair, source)?, value_text))
         })
         .collect()
 }
@@ -326,10 +329,7 @@ pub fn pair_scalar_value(pair: Node, source: &[u8]) -> Option<String> {
 /// Helm renders an unquoted template, which parses as a mapping.
 #[must_use]
 pub fn pair_text(pair: Node, source: &[u8]) -> Option<String> {
-    let template = || {
-        let written = pair_value_node(pair)?.utf8_text(source).ok()?;
-        is_templated(pair, source).then(|| written.trim().to_owned())
-    };
+    let template = || template_text(pair, source).map(|text| text.trim().to_owned());
     pair_scalar_value(pair, source).or_else(template)
 }
 
@@ -339,13 +339,30 @@ pub fn pair_value_node<'t>(pair: Node<'t>) -> Option<Node<'t>> {
     pair.child_by_field_name("value")
 }
 
+/// How a YAML loader reads a scalar node.
+enum Scalar {
+    /// Its text, with escapes and line folds resolved.
+    Text(String),
+    /// A null, such as `~` or `!!null ''`.
+    Null,
+    /// A collection, alias, hiding tag or bad escape.
+    Unreadable,
+}
+
 /// Text of scalar `node`, as a YAML loader reads it.
-/// Anchors and tags drop; escapes and line folds resolve.
-/// `None` for collections, aliases, binary data and bad escapes.
-/// A null, such as `~` or `!!null ''`, is `None` too.
+/// `None` for a null or an unreadable value.
 fn scalar_text(node: Node, source: &[u8]) -> Option<String> {
-    if node.kind() != "flow_node" {
-        return None;
+    match read_scalar(node, source) {
+        Scalar::Text(text) => Some(text),
+        Scalar::Null | Scalar::Unreadable => None,
+    }
+}
+
+/// Scalar `node`, as a YAML loader reads it.
+/// Anchors and tags drop; escapes and line folds resolve.
+fn read_scalar(node: Node, source: &[u8]) -> Scalar {
+    if !is_wrapper(&node) {
+        return Scalar::Unreadable;
     }
     let mut cursor = node.walk();
     let tags: Vec<&str> = node
@@ -353,23 +370,44 @@ fn scalar_text(node: Node, source: &[u8]) -> Option<String> {
         .filter(|part| part.kind() == "tag")
         .map(|tag| tag.utf8_text(source).unwrap_or_default())
         .collect();
-    let content = node
-        .named_children(&mut cursor)
-        .find(|part| !matches!(part.kind(), "anchor" | "tag" | "comment"))?;
+    let Some(content) = value_content(node) else {
+        return Scalar::Unreadable;
+    };
     let is_untagged_null = tags.is_empty() && is_plain_null(content);
     if is_untagged_null || tags.iter().any(|tag| is_null_tag(tag)) {
-        return None;
+        return Scalar::Null;
     }
-    let is_binary = tags.iter().any(|tag| is_binary_tag(tag));
-    let raw = content.utf8_text(source).ok()?;
+    let Ok(raw) = content.utf8_text(source) else {
+        return Scalar::Unreadable;
+    };
     let body = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
     let text = match content.kind() {
         "plain_scalar" => Some(fold_lines(raw, false)),
         "single_quote_scalar" => Some(fold_lines(body, false).replace("''", "'")),
         "double_quote_scalar" => decode_escapes(&fold_lines(body, true)),
+        "block_scalar" => {
+            let holder = node
+                .parent()
+                .map_or(0, |holder| holder.start_position().column);
+            block_text(raw, holder)
+        }
         _ => None,
     };
-    text.filter(|_| !is_binary)
+    let is_unreadable = tags.iter().any(|tag| is_unreadable_tag(tag));
+    match text.filter(|_| !is_unreadable) {
+        Some(text) => Scalar::Text(text),
+        None => Scalar::Unreadable,
+    }
+}
+
+/// Value `node` past its tags, anchors and comments.
+fn value_content(node: Node) -> Option<Node> {
+    if !is_wrapper(&node) {
+        return Some(node);
+    }
+    let mut cursor = node.walk();
+    let mut parts = node.named_children(&mut cursor);
+    parts.find(|part| !matches!(part.kind(), "anchor" | "tag" | "comment"))
 }
 
 /// Whether `content` is a plain null, such as `~`.
@@ -380,14 +418,100 @@ fn is_plain_null(content: Node) -> bool {
 }
 
 /// Whether `tag` names the YAML null type.
+/// Another tag keeps its text, as kubectl's loader keeps it.
 fn is_null_tag(tag: &str) -> bool {
-    tag == "!!null" || tag.trim_end_matches('>').ends_with(":null")
+    matches!(tag, "!!null" | "!<tag:yaml.org,2002:null>")
 }
 
-/// Whether `tag` may name binary data, which a loader decodes.
-/// A `%` escape may spell it, so it counts too.
-fn is_binary_tag(tag: &str) -> bool {
-    tag.trim_end_matches('>').ends_with("binary") || tag.contains('%')
+/// Text of block scalar `raw`, as a loader reads it.
+/// `holder` is the indentation of the node holding it.
+/// `None` on a header a loader rejects.
+fn block_text(raw: &str, holder: usize) -> Option<String> {
+    let (header, body) = raw.split_once('\n').unwrap_or((raw, ""));
+    let header = header.split('#').next().unwrap_or_default().trim_end();
+    let mut indicators = header.chars();
+    let style = indicators.next()?;
+    let (mut chomp, mut width) = (None, None);
+    for indicator in indicators {
+        match indicator {
+            '-' | '+' => chomp = Some(indicator),
+            '1'..='9' => {
+                width = indicator
+                    .to_digit(10)
+                    .and_then(|digit| usize::try_from(digit).ok())
+            }
+            _ => return None,
+        }
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let first = lines.iter().find(|line| !line.trim().is_empty());
+    let found = first.map_or(0, |line| {
+        line.len()
+            .saturating_sub(line.trim_start_matches(' ').len())
+    });
+    let indent = width.map_or(found, |width| holder.saturating_add(width));
+    let content: Vec<&str> = lines
+        .iter()
+        .map(|line| line.get(indent..).unwrap_or_default())
+        .collect();
+    let end = content
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map_or(0, |at| at.saturating_add(1));
+    let kept = content.get(..end).unwrap_or_default();
+    let text = match style {
+        '|' => kept.join("\n"),
+        '>' => fold_block(kept),
+        _ => return None,
+    };
+    let breaks = match chomp {
+        Some('-') => 0,
+        Some(_) => content.len().saturating_sub(end).saturating_add(1),
+        None => usize::from(end > 0),
+    };
+    Some(text + &"\n".repeat(breaks))
+}
+
+/// Joins the lines of a folded block scalar.
+/// A break between two text lines reads as a space.
+/// A more indented line keeps its breaks.
+fn fold_block(lines: &[&str]) -> String {
+    let is_spaced = |line: &str| line.starts_with([' ', '\t']);
+    let mut folded = String::new();
+    let mut previous: Option<&str> = None;
+    let mut empty_lines = 0_usize;
+    for &line in lines {
+        if line.is_empty() {
+            empty_lines = empty_lines.saturating_add(1);
+            continue;
+        }
+        let joint = match previous {
+            Some(before) if is_spaced(before) || is_spaced(line) => {
+                "\n".repeat(empty_lines.saturating_add(1))
+            }
+            Some(_) if empty_lines == 0 => " ".to_owned(),
+            Some(_) | None => "\n".repeat(empty_lines),
+        };
+        folded.push_str(&joint);
+        folded.push_str(line);
+        previous = Some(line);
+        empty_lines = 0;
+    }
+    folded
+}
+
+/// Whether `tag` may turn its text into another value.
+/// Binary data decodes, so it counts.
+/// So may a `%` escape or a named handle.
+#[must_use]
+pub fn is_unreadable_tag(tag: &str) -> bool {
+    let is_binary = matches!(tag, "!!binary" | "!<tag:yaml.org,2002:binary>");
+    let is_named = !tag.starts_with("!<")
+        && tag
+            .get(1..)
+            .and_then(|rest| rest.find('!'))
+            .is_some_and(|at| at > 0);
+    is_binary || is_named || tag.contains('%')
 }
 
 /// `raw` with its line breaks folded as YAML folds them.
@@ -733,8 +857,23 @@ fn yaml_bool(text: &str) -> Option<bool> {
 /// Whether the value of `pair` holds a template expression.
 #[must_use]
 pub fn is_templated(pair: Node, source: &[u8]) -> bool {
-    let written = pair_value_node(pair).and_then(|node| node.utf8_text(source).ok());
-    written.is_some_and(|text| text.contains("{{"))
+    template_text(pair, source).is_some()
+}
+
+/// The template the value of `pair` holds, as written.
+/// A comment beside the value does not count.
+/// An unquoted template parses as a flow mapping, or fails.
+fn template_text<'s>(pair: Node, source: &'s [u8]) -> Option<&'s str> {
+    let content = value_content(pair_value_node(pair)?)?;
+    let text = content.utf8_text(source).ok()?;
+    let is_template = match content.kind() {
+        "flow_mapping" | "ERROR" => text.starts_with("{{"),
+        "plain_scalar" | "single_quote_scalar" | "double_quote_scalar" | "block_scalar" => {
+            text.contains("{{")
+        }
+        _ => false,
+    };
+    is_template.then_some(text)
 }
 
 /// Whether `pair` holds a template or a non-empty scalar.
@@ -817,24 +956,79 @@ mod tests {
     #[test]
     fn a_scalar_reads_as_a_yaml_loader_reads_it() {
         let yaml = "a: !!str Kind\nb: &k Kind\nc: \"K\\u0069nd\"\nd: 'it''s'\n\
-                    e: *k\nf: !!binary S2luZA==\ng: !local Kind\nh: # note\n  Kind\n";
-        for key in ["a", "b", "c", "g", "h"] {
+                    e: *k\nf: !!binary S2luZA==\ng: !local Kind\nh: # note\n  Kind\n\
+                    i: !x:binary Kind\nj: !!bin%61ry S2luZA==\nk: !e!str Kind\n";
+        for key in ["a", "b", "c", "g", "h", "i"] {
             assert_eq!(value_of(yaml, key).as_deref(), Some("Kind"), "{key}");
         }
         assert_eq!(value_of(yaml, "d").as_deref(), Some("it's"));
-        assert_eq!(value_of(yaml, "e"), None);
-        assert_eq!(value_of(yaml, "f"), None);
+        for key in ["e", "f", "j", "k"] {
+            assert_eq!(value_of(yaml, key), None, "{key}");
+        }
     }
 
-    // A null reads as no value. A string tag keeps the text.
+    // A null reads as no value. Another tag keeps the text.
     #[test]
     fn a_null_reads_as_no_value() {
-        let yaml = "a: ~\nb: null\nc: NULL\nd: !!null ''\ne: !!str ~\nf: '~'\n";
-        for key in ["a", "b", "c", "d"] {
+        let yaml = "a: ~\nb: null\nc: NULL\nd: !!null ''\ne: !!str ~\nf: '~'\n\
+                    g: !<tag:yaml.org,2002:null> ''\nh: !x:null Kind\n";
+        for key in ["a", "b", "c", "d", "g"] {
             assert_eq!(value_of(yaml, key), None, "{key}");
         }
         assert_eq!(value_of(yaml, "e").as_deref(), Some("~"));
         assert_eq!(value_of(yaml, "f").as_deref(), Some("~"));
+        assert_eq!(value_of(yaml, "h").as_deref(), Some("Kind"));
+    }
+
+    // Chomping and folding as YAML 1.1 defines them.
+    #[test]
+    fn a_block_scalar_reads_as_a_loader_reads_it() {
+        let yaml = "a: |-\n  Kind\nb: >-\n  Ki\n  nd\nc: |\n  Kind\n\
+                    e: >\n  one\n\n  two\n   three\nf: |2-\n   Kind\ng: !!str |-\n  Kind\n";
+        let expected = [
+            ("a", "Kind"),
+            ("b", "Ki nd"),
+            ("c", "Kind\n"),
+            ("e", "one\ntwo\n three\n"),
+            ("f", " Kind"),
+            ("g", "Kind"),
+        ];
+        for (key, text) in expected {
+            assert_eq!(value_of(yaml, key).as_deref(), Some(text), "{key}");
+        }
+    }
+
+    // kubectl reads a null label value as empty.
+    #[test]
+    fn a_null_pair_value_reads_as_empty() {
+        let yaml = "a:\n  x: ~\n  y:\n  z: w\n  v: *q\n";
+        let pairs = with_top(yaml, |top, source| {
+            let pair = find_pair(top, source, "a").expect("a pair");
+            let mapping = pair_value_node(pair)
+                .and_then(as_mapping)
+                .expect("a mapping");
+            scalar_pairs(mapping, source)
+        });
+        let expected: Vec<(String, String)> = [("x", ""), ("y", ""), ("z", "w")]
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        assert_eq!(pairs, expected);
+    }
+
+    // A comment beside a value is no template.
+    #[test]
+    fn only_the_value_counts_as_a_template() {
+        let yaml = "a: !!bool # {{ x }}\n  true\nb: {{ x }}\nc: \"{{ x }}\"\nd: { # {{\n  }\n";
+        let templated: Vec<bool> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|key| {
+                with_top(yaml, |top, source| {
+                    find_pair(top, source, key).is_some_and(|pair| is_templated(pair, source))
+                })
+            })
+            .collect();
+        assert_eq!(templated, [false, true, true, false]);
     }
 
     // A loader folds a lone break to a space.

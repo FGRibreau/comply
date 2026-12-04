@@ -1,6 +1,6 @@
 //! k8s-non-canonical-manifest tree-sitter backend (YAML AST).
 //!
-//! kubectl resolves merge keys and aliases.
+//! kubectl resolves merge keys, aliases and tags.
 //! Of repeated keys, it keeps the last.
 //! Rules read none of these forms, so they fail closed.
 
@@ -15,6 +15,8 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let forms = match node.kind() {
         "alias" => vec![(Form::Alias, node)],
         "block_mapping" | "flow_mapping" => key_forms(node, source),
+        "tag" if is_hiding_tag(node, source) => vec![(Form::UnreadableTag, node)],
+        "tag_directive" => vec![(Form::TagDirective, node)],
         _ => return,
     };
     if forms.is_empty() || !in_manifest(node, source) {
@@ -35,6 +37,10 @@ enum Form {
     Repeated(String),
     /// A key with no text rules can read.
     UnreadableKey,
+    /// A value tag that may change what kubectl reads.
+    UnreadableTag,
+    /// A `%TAG` directive, which changes what tags mean.
+    TagDirective,
 }
 
 impl Form {
@@ -47,8 +53,21 @@ impl Form {
                 format!("Key `{key}` repeats; kubectl keeps the last, rules read the first. Write it once.")
             }
             Self::UnreadableKey => "Key is unreadable to every Kubernetes rule; write it as plain text.".to_owned(),
+            Self::UnreadableTag => "Tag hides a value from every Kubernetes rule; write it as plain text.".to_owned(),
+            Self::TagDirective => "%TAG directive changes what tags mean to kubectl; remove it.".to_owned(),
         }
     }
+}
+
+/// Whether `tag` may change what its value reads as.
+/// A key's tag is left to the key's own form.
+fn is_hiding_tag(tag: Node, source: &[u8]) -> bool {
+    let text = tag.utf8_text(source).unwrap_or_default();
+    let holder = tag.parent();
+    let pair = holder.and_then(|node| node.parent());
+    let key = pair.and_then(|pair| pair.child_by_field_name("key"));
+    let is_key = holder.is_some_and(|node| key == Some(node));
+    y::is_unreadable_tag(text) && !is_key
 }
 
 /// How rules read the key of a mapping pair.
@@ -203,6 +222,25 @@ mod tests {
         let found = run(&yaml);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("6: Key is unreadable"), "{found:?}");
+    }
+
+    // A local tag keeps its text, so it passes.
+    #[test]
+    fn flags_a_value_tag_that_may_change_its_value() {
+        let yaml = format!(
+            "{POD}data:\n  a: !!binary aGk=\n  b: !!bin%61ry aGk=\n  c: !e!str x\n  d: !x:binary hi\n  e: !!str x\n"
+        );
+        let found = run(&yaml);
+        let lines: Vec<&str> = found.iter().filter_map(|line| line.split(':').next()).collect();
+        assert_eq!(lines, ["6", "7", "8"], "{found:?}");
+    }
+
+    #[test]
+    fn flags_a_tag_directive() {
+        let yaml = format!("%TAG !e! tag:yaml.org,2002:\n---\n{POD}");
+        let found = run(&yaml);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("1: %TAG"), "{found:?}");
     }
 
     // Helm values and other configs may use any form.
