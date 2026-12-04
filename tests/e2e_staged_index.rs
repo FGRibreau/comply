@@ -969,6 +969,28 @@ fn an_ordinary_profile_is_judged_and_is_policy() {
     gate(root).assert_refused(CONFIG_ALONE);
 }
 
+// The minimum Rust version gates clippy lints.
+// Staged with code, it is a policy change.
+#[test]
+fn a_rust_version_staged_with_code_is_refused() {
+    let edition = "edition = \"2021\"\n";
+    let lowered = format!("{edition}rust-version = \"1.56\"\n");
+    let own = FIXTURE_MANIFEST.replace(edition, &lowered);
+    let shared = format!("{FIXTURE_MANIFEST}\n[workspace.package]\nrust-version = \"1.56\"\n");
+    for manifest in [own, shared] {
+        let dir = rust_repo();
+        let root = dir.path();
+        stage(root, &[("Cargo.toml", &manifest), ("src/lib.rs", LEN_ZERO)]);
+        gate(root).assert_refused(CONFIG_ALONE);
+        // Committed alone, the version leaves the code judged.
+        let dir = rust_repo();
+        let root = dir.path();
+        commit(root, &[("Cargo.toml", &manifest)]);
+        stage(root, &[("src/lib.rs", LEN_ZERO)]);
+        gate(root).assert_finding("clippy::len_zero");
+    }
+}
+
 // rustc compiles a file `#[path]` or `include!` loads as Rust.
 
 /// A crate root loading code from files not named `.rs`.

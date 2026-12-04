@@ -55,6 +55,9 @@ const TSCONFIG_RIGOR_PREFIXES: &[&str] = &["strict", "noImplicit", "noUnchecked"
 /// The package.json keys that configure a linter.
 const PACKAGE_LINT_KEYS: &[&str] = &["eslintConfig", "eslintIgnore"];
 
+/// The Cargo key naming the minimum Rust version.
+const RUST_VERSION: &str = "rust-version";
+
 /// How comply reads a policy file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Format {
@@ -1265,14 +1268,24 @@ fn policy_of(format: Format, blob: &[u8]) -> Option<serde_json::Value> {
     let mut kept = serde_json::Map::new();
     if format == Format::Cargo {
         let table: toml::Table = toml::from_str(text).ok()?;
-        let workspace = table.get("workspace").and_then(|value| value.get("lints"));
-        let member = table
-            .get("package")
-            .and_then(|value| value.get("workspace"));
+        let workspace = table.get("workspace");
+        let package = table.get("package");
+        let shared = workspace.and_then(|value| value.get("package"));
+        // The minimum Rust version gates clippy lints.
+        let [own_version, shared_version] =
+            [package, shared].map(|section| section.and_then(|value| value.get(RUST_VERSION)));
         for (key, value) in [
             ("lints", table.get("lints")),
-            ("workspace.lints", workspace),
-            ("package.workspace", member),
+            (
+                "workspace.lints",
+                workspace.and_then(|value| value.get("lints")),
+            ),
+            (
+                "package.workspace",
+                package.and_then(|value| value.get("workspace")),
+            ),
+            ("package.rust-version", own_version),
+            ("workspace.package.rust-version", shared_version),
             ("profile", table.get("profile")),
             ("cargo-features", table.get("cargo-features")),
         ] {
@@ -1549,6 +1562,13 @@ mod tests {
         assert_ne!(policy_of(Format::Cargo, lints), Some(cargo.clone()));
         let moved = b"[package]\nname = \"a\"\nworkspace = \"../ws\"\n";
         assert_ne!(policy_of(Format::Cargo, moved), Some(cargo.clone()));
+        // The minimum Rust version gates clippy lints.
+        let released = b"[package]\nname = \"a\"\nversion = \"2.0.0\"\n";
+        assert_eq!(policy_of(Format::Cargo, released), Some(cargo.clone()));
+        let lowered = b"[package]\nname = \"a\"\nrust-version = \"1.56\"\n";
+        assert_ne!(policy_of(Format::Cargo, lowered), Some(cargo.clone()));
+        let shared = b"[package]\nname = \"a\"\n[workspace.package]\nrust-version = \"1.56\"\n";
+        assert_ne!(policy_of(Format::Cargo, shared), Some(cargo.clone()));
         // A profile sets what cargo compiles, and how.
         let profiled = b"[package]\nname = \"a\"\n[profile.dev]\nopt-level = 1\n";
         assert_ne!(policy_of(Format::Cargo, profiled), Some(cargo));
