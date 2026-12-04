@@ -506,8 +506,9 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
     }
     Err(crate::toolchain::ToolchainError::Unusable {
         what: format!(
-            "these cargo configs allow or cap lints in rustflags, or set clippy's variables \
-             in [env], so clippy would hide findings. {}",
+            "these cargo configs allow or cap lints in rustflags, read rustflags from a file, \
+             inject crate attributes, or set clippy's variables in [env], so clippy would hide \
+             findings. {}",
             remedies.join(". ")
         ),
     }
@@ -554,16 +555,9 @@ fn included(path: &Path, config: &toml::Table) -> Vec<PathBuf> {
 }
 
 /// The settings in a cargo config that hide findings.
-/// Rustflags of `build` and every `target` table carry them.
+/// Rustflags carry them, in any table.
 /// So does an `[env]` variable naming clippy, which clippy-driver reads.
 fn hiding_settings(config: &toml::Table) -> Vec<String> {
-    let build = config.get("build").and_then(|build| build.get("rustflags"));
-    let targets = config
-        .get("target")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flat_map(toml::Table::values)
-        .filter_map(|target| target.get("rustflags"));
     let clippy_vars = config
         .get("env")
         .and_then(toml::Value::as_table)
@@ -571,13 +565,24 @@ fn hiding_settings(config: &toml::Table) -> Vec<String> {
         .flat_map(toml::Table::keys)
         .filter(|name| name.to_ascii_uppercase().contains("CLIPPY"))
         .map(|name| format!("[env] {name}"));
-    build
+    rustflags_values(config)
         .into_iter()
-        .chain(targets)
         .flat_map(rustflags_words)
         .filter(|flag| is_hiding_flag(flag))
         .chain(clippy_vars)
         .collect()
+}
+
+/// Every `rustflags` value in `config`, at any depth.
+/// Cargo reads them in `build`, `target`, `host` and `profile` tables.
+fn rustflags_values(config: &toml::Table) -> Vec<&toml::Value> {
+    let mut pending = std::collections::VecDeque::from([config]);
+    let mut found = Vec::new();
+    while let Some(table) = pending.pop_front() {
+        found.extend(table.get("rustflags"));
+        pending.extend(table.values().filter_map(toml::Value::as_table));
+    }
+    found
 }
 
 /// The words of a rustflags string or array.
@@ -594,13 +599,15 @@ fn rustflags_words(value: &toml::Value) -> Vec<String> {
 }
 
 /// Whether `word` allows or caps lints, as `-Awarnings` does.
+/// So may an argument file, or an injected crate attribute.
 /// A warn, deny or forbid hides nothing.
 fn is_hiding_flag(word: &str) -> bool {
-    word.starts_with("-A")
-        || ["--allow", "--cap-lints"].iter().any(|long| {
-            word.strip_prefix(long)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
-        })
+    let is_crate_attr = word.trim_start_matches("-Z").starts_with("crate-attr");
+    let is_long = ["--allow", "--cap-lints"].iter().any(|long| {
+        word.strip_prefix(long)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    });
+    word.starts_with("-A") || word.starts_with('@') || is_crate_attr || is_long
 }
 
 /// One cargo run over a workspace.
@@ -1326,6 +1333,37 @@ mod tests {
 
     // Allows, caps and clippy variables hide findings.
     // Other levels, codegen and cfg flags never count.
+    // An argument file or a crate attribute may hide findings.
+    // So may rustflags in host and profile tables.
+    #[test]
+    fn hiding_settings_reach_argument_files_crate_attributes_and_every_table() {
+        let config: toml::Table = "[build]\n\
+             rustflags = [\"@lint.args\", \"-Z\", \"crate-attr=allow(clippy::all)\", \"-Zthreads=8\"]\n\
+             [host]\n\
+             rustflags = [\"-Zcrate-attr=allow(unused)\"]\n\
+             [host.x86_64-unknown-linux-gnu]\n\
+             rustflags = [\"-Awarnings\"]\n\
+             [profile.dev]\n\
+             rustflags = [\"--cap-lints=allow\"]\n\
+             [profile.dev.package.foo]\n\
+             rustflags = [\"-Adead_code\"]\n"
+            .parse()
+            .unwrap();
+        let flags = hiding_settings(&config);
+        assert_eq!(
+            flags,
+            [
+                "@lint.args",
+                "crate-attr=allow(clippy::all)",
+                "-Zcrate-attr=allow(unused)",
+                "-Awarnings",
+                "--cap-lints=allow",
+                "-Adead_code"
+            ],
+            "{flags:?}"
+        );
+    }
+
     #[test]
     fn hiding_settings_are_allows_caps_and_clippy_variables() {
         let config: toml::Table = "[build]\n\

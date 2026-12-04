@@ -5342,6 +5342,32 @@ fn a_lint_level_in_the_cargo_config_rustflags_is_refused() {
     }
 }
 
+// rustc reads an argument file, which may allow lints.
+// So may a crate attribute, or rustflags in a profile.
+#[test]
+fn a_flag_that_may_hide_lints_is_refused() {
+    let bootstrap = "[env]\nRUSTC_BOOTSTRAP = \"1\"\n";
+    let crate_attr =
+        format!("[build]\nrustflags = [\"-Z\", \"crate-attr=allow(clippy::all)\"]\n{bootstrap}");
+    let profile =
+        "[unstable]\nprofile-rustflags = true\n[profile.dev]\nrustflags = [\"-Awarnings\"]\n";
+    for (config, flag) in [
+        ("[build]\nrustflags = [\"@lint.args\"]\n", "(@lint.args)"),
+        (crate_attr.as_str(), "(crate-attr=allow(clippy::all))"),
+        (profile, "(-Awarnings)"),
+    ] {
+        let files = [
+            (".cargo/config.toml", config),
+            ("lint.args", "-Awarnings\n"),
+            ("src/lib.rs", LEN_ZERO),
+        ];
+        let (code, findings, stderr) = clippy_findings(&files);
+        assert_eq!(code, Some(2), "{config}: {stderr}");
+        assert!(findings.is_empty(), "{config}: {findings:?}");
+        assert!(stderr.contains(flag), "{config}: {stderr}");
+    }
+}
+
 // Cargo's parser may read what comply's cannot.
 // comply refuses before cargo runs.
 #[test]
