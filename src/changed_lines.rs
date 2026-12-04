@@ -186,13 +186,18 @@ fn parse_hunk_header(body: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Keeps findings that touch a changed line.
-/// A finding touches every line of its span.
+/// With a family, a finding touches its whole span.
 /// `root` resolves each path, to read spans.
 /// An empty `changed` clears the input.
 pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines, root: &Path) {
     let mut line_starts: FxHashMap<Arc<Path>, Option<LineStarts>> = FxHashMap::default();
-    diagnostics
-        .retain(|d| diag_in_diff(d, changed) || span_in_diff(d, changed, root, &mut line_starts));
+    // The base judges span-kept findings by their family.
+    // Without one, a touched block would bring old debt back.
+    let has_family = |d: &Diagnostic| crate::diff_baseline::family(d.rule_id.as_ref()).is_some();
+    diagnostics.retain(|d| {
+        diag_in_diff(d, changed)
+            || (has_family(d) && span_in_diff(d, changed, root, &mut line_starts))
+    });
 }
 
 /// A file's byte length, then each line's start offset.
@@ -508,14 +513,15 @@ diff --git a/x.rs b/x.rs
         assert_eq!(diags[0].rule_id, "keep");
     }
 
-    /// A finding on `path`, anchored on line 2, spanning `span`.
-    fn spanned(path: &str, rule_id: &'static str, span: (usize, usize)) -> Diagnostic {
+    /// A `label` finding on `path`, anchored on line 2, spanning `span`.
+    /// Its rule has a family, so its span counts.
+    fn spanned(path: &str, label: &str, span: (usize, usize)) -> Diagnostic {
         Diagnostic {
             path: std::sync::Arc::from(Path::new(path)),
             line: 2,
             column: 1,
-            rule_id: rule_id.into(),
-            message: String::new(),
+            rule_id: "cyclomatic-complexity".into(),
+            message: label.to_owned(),
             severity: crate::diagnostic::Severity::Error,
             span: Some(span),
         }
@@ -536,7 +542,7 @@ diff --git a/x.rs b/x.rs
             spanned("gone.ts", "unreadable", (2, 5)),
         ];
         retain_in_diff(&mut diags, &changed, dir.path());
-        let kept: Vec<&str> = diags.iter().map(|d| d.rule_id.as_ref()).collect();
+        let kept: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(kept, ["lines-2-to-4"]);
     }
 
@@ -904,6 +910,30 @@ diff --git a/x.rs b/x.rs
                 case.rule, case.target
             )
         })
+    }
+
+    /// A rule without a family keeps its anchor line alone.
+    /// The base could not tell its old debt.
+    #[test]
+    fn a_span_keeps_a_finding_only_for_a_rule_with_a_family() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rule = "god-object-field-count";
+        assert!(
+            crate::diff_baseline::family(rule).is_none(),
+            "pick a rule without a family"
+        );
+        let fields: String = (0..16).map(|i| format!("    f{i}: u8,\n")).collect();
+        let methods = "impl Big {\n    fn f(&self) {}\n}\n";
+        let source = format!("pub struct Big {{\n{fields}}}\n{methods}");
+        let (mut kept, _) = lint_files(&root, rule, &[("big.rs".to_owned(), source)]);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let target = root.join("big.rs");
+        retain_in_diff(&mut kept, &changed_on(&target, 1), Path::new(""));
+        assert_eq!(kept.len(), 1, "the anchor line keeps it");
+        // A field added mid-struct, on line 9 of 18.
+        retain_in_diff(&mut kept, &changed_on(&target, 9), Path::new(""));
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     /// A diff on any block line keeps the finding.
