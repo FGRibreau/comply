@@ -2567,6 +2567,40 @@ pub fn defaults(max: u32) -> Limits {
     }
 
     #[test]
+    fn rust_copies_reading_a_module_item_in_a_match_guard_are_not_flagged() {
+        // The guard reads `limit`; a guard binds nothing.
+        let module = "\
+static limit: u32 = 9;
+
+pub fn capped(sizes: &[u32]) -> u32 {
+    match sizes.first() {
+        Some(size) if *size < limit => *size,
+        _ => 0,
+    }
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn rust_copies_matching_a_module_const_are_not_flagged() {
+        // A capitalised pattern names the const, binding nothing.
+        let module = "\
+const MAX: usize = 9;
+
+pub fn is_full(sizes: &[u32]) -> bool {
+    match sizes.len() {
+        MAX => true,
+        _ => false,
+    }
+}
+";
+        let diags = run_copies(SIBLINGS, module);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
     fn rust_recursive_copies_are_flagged() {
         // The own name resolves to the copy itself.
         let module = "\

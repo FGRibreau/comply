@@ -10,7 +10,7 @@ use crate::rules::meta::RuleMeta;
 
 pub const META: RuleMeta = RuleMeta {
     id: "k8s-json-manifest-unreadable",
-    description: "kubectl reads this JSON manifest, but comply's YAML grammar reads it otherwise or not at all, so Kubernetes rules judged another object than kubectl applies.",
+    description: "kubectl reads this JSON manifest, but comply's YAML grammar reads it otherwise or not at all, so Kubernetes rules may miss what kubectl applies.",
     remediation: "Write one plain JSON object per file, each key once.",
     severity: Severity::Error,
     doc_url: None,

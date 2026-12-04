@@ -111,13 +111,12 @@ impl K8sIndex {
     }
 
     /// True if a resource of `kind` named `name` exists in `namespace`.
-    /// Namespaces compare as literal strings.
-    /// Callers read them through `namespace_of`.
+    /// Callers read namespaces through `namespace_of`.
     #[must_use]
     pub fn has_resource(&self, kind: &str, namespace: &str, name: &str) -> bool {
-        self.resources
-            .get(&(kind.to_string(), namespace.to_string()))
-            .is_some_and(|set| set.contains(name))
+        self.resources.iter().any(|((indexed_kind, ns), names)| {
+            indexed_kind == kind && namespaces_meet(ns, namespace) && names.contains(name)
+        })
     }
 
     /// Pod-template labels for a workload, or `None` if the workload
@@ -128,8 +127,13 @@ impl K8sIndex {
         namespace: &str,
         workload_name: &str,
     ) -> Option<&FxHashMap<String, String>> {
-        self.pod_labels
-            .get(&(namespace.to_string(), workload_name.to_string()))
+        let exact = (namespace.to_owned(), workload_name.to_owned());
+        self.pod_labels.get(&exact).or_else(|| {
+            self.pod_labels
+                .iter()
+                .find(|((ns, name), _)| name == workload_name && namespaces_meet(ns, namespace))
+                .map(|(_, labels)| labels)
+        })
     }
 
     /// True if at least one indexed workload in `namespace` has a
@@ -145,11 +149,14 @@ impl K8sIndex {
             // Conservatively match: an empty selector can't be proved
             // dangling by this index. Callers that want to flag empty
             // selectors should do so before calling here.
-            return self.pod_labels.keys().any(|(ns, _)| ns == namespace);
+            return self
+                .pod_labels
+                .keys()
+                .any(|(ns, _)| namespaces_meet(ns, namespace));
         }
         self.pod_labels
             .iter()
-            .filter(|((ns, _), _)| ns == namespace)
+            .filter(|((ns, _), _)| namespaces_meet(ns, namespace))
             .any(|(_, labels)| selector.iter().all(|(k, v)| labels.get(k) == Some(v)))
     }
 
@@ -161,8 +168,13 @@ impl K8sIndex {
         namespace: &str,
         name: &str,
     ) -> Option<&FxHashMap<String, String>> {
-        self.service_selectors
-            .get(&(namespace.to_string(), name.to_string()))
+        let exact = (namespace.to_owned(), name.to_owned());
+        self.service_selectors.get(&exact).or_else(|| {
+            self.service_selectors
+                .iter()
+                .find(|((ns, service), _)| service == name && namespaces_meet(ns, namespace))
+                .map(|(_, selector)| selector)
+        })
     }
 
     /// True when no Kubernetes resources were indexed. Useful for rules
@@ -212,7 +224,7 @@ pub fn is_manifest_language(language: Language) -> bool {
 }
 
 /// The namespace of `manifest`, `default` when unset.
-/// A template reads as written.
+/// A template reads as written; it meets every namespace.
 #[must_use]
 pub fn namespace_of(manifest: Node, source: &[u8]) -> String {
     y::descend_mapping(manifest, source, &["metadata"])
@@ -220,6 +232,14 @@ pub fn namespace_of(manifest: Node, source: &[u8]) -> String {
         .and_then(|pair| y::pair_text(pair, source))
         .filter(|namespace| !namespace.is_empty())
         .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned())
+}
+
+/// Whether objects in namespaces `one` and `other` may meet.
+/// A template meets any namespace: Helm installs both forms together.
+/// A real namespace never holds braces.
+fn namespaces_meet(one: &str, other: &str) -> bool {
+    let is_templated = |namespace: &str| namespace.contains("{{");
+    one == other || is_templated(one) || is_templated(other)
 }
 
 fn extract_for(parser: &mut Parser, file: &SourceFile) -> Option<FileExtract> {
@@ -476,6 +496,23 @@ mod tests {
                 "{namespace}"
             );
         }
+    }
+
+    // Helm installs a templated object beside an unset one.
+    // A literal namespace meets the template too.
+    #[test]
+    fn a_templated_namespace_meets_every_namespace() {
+        let templated = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: api\n  \
+             namespace: {{ .Release.Namespace }}\n";
+        let sources = [(PathBuf::from("sa.yaml"), templated.as_bytes().to_vec())];
+        let index = K8sIndex::from_sources(&sources);
+        assert!(index.has_resource("ServiceAccount", "default", "api"));
+        assert!(index.has_resource("ServiceAccount", "prod", "api"));
+        let unset = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: web\n";
+        let sources = [(PathBuf::from("sa.yaml"), unset.as_bytes().to_vec())];
+        let index = K8sIndex::from_sources(&sources);
+        assert!(index.has_resource("ServiceAccount", "{{ .Release.Namespace }}", "web"));
+        assert!(!index.has_resource("ServiceAccount", "prod", "web"));
     }
 
     // An escape can hide the key a prefilter looks for.

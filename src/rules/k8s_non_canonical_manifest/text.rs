@@ -15,7 +15,7 @@ crate::ast_check! { |node, source, ctx, diagnostics|
     let forms = match node.kind() {
         "alias" => vec![(Form::Alias, node)],
         "block_mapping" | "flow_mapping" => key_forms(node, source),
-        "tag" if is_hiding_tag(node, source) => vec![(Form::UnreadableTag, node)],
+        "tag" if is_hiding_value_tag(node, source) => vec![(Form::UnreadableTag, node)],
         "tag_directive" => vec![(Form::TagDirective, node)],
         _ => return,
     };
@@ -61,13 +61,12 @@ impl Form {
 
 /// Whether `tag` may change what its value reads as.
 /// A key's tag is left to the key's own form.
-fn is_hiding_tag(tag: Node, source: &[u8]) -> bool {
-    let text = tag.utf8_text(source).unwrap_or_default();
+fn is_hiding_value_tag(tag: Node, source: &[u8]) -> bool {
     let holder = tag.parent();
     let pair = holder.and_then(|node| node.parent());
     let key = pair.and_then(|pair| pair.child_by_field_name("key"));
     let is_key = holder.is_some_and(|node| key == Some(node));
-    y::is_unreadable_tag(text) && !is_key
+    y::is_hiding_tag(tag, source) && !is_key
 }
 
 /// How rules read the key of a mapping pair.
@@ -98,20 +97,11 @@ fn key_of(pair: Node, source: &[u8]) -> Key {
     }
 }
 
-/// The pairs of `mapping`, in order.
-fn pairs(mapping: Node) -> Vec<Node> {
-    let mut cursor = mapping.walk();
-    let children = mapping.named_children(&mut cursor);
-    children
-        .filter(|child| matches!(child.kind(), "block_mapping_pair" | "flow_pair"))
-        .collect()
-}
-
 /// Keys of `mapping` that rules cannot read.
 /// An alias key is left to its own node.
 fn key_forms<'t>(mapping: Node<'t>, source: &[u8]) -> Vec<(Form, Node<'t>)> {
     let mut seen = BTreeSet::new();
-    let forms = pairs(mapping).into_iter().filter_map(|pair| {
+    let forms = y::mapping_pairs(mapping).into_iter().filter_map(|pair| {
         let form = match key_of(pair, source) {
             Key::Text(text) => {
                 let is_new = seen.insert(text.clone());
@@ -140,7 +130,7 @@ fn in_manifest(node: Node, source: &[u8]) -> bool {
 /// A plain `apiVersion` or `kind` makes it one.
 /// So may a key hiding its text.
 fn may_be_manifest(top: Node, source: &[u8]) -> bool {
-    pairs(top).into_iter().any(|pair| match key_of(pair, source) {
+    y::mapping_pairs(top).into_iter().any(|pair| match key_of(pair, source) {
         Key::Text(text) => matches!(text.as_str(), "apiVersion" | "kind"),
         Key::Merge | Key::Alias | Key::Unreadable => true,
     })
@@ -228,11 +218,12 @@ mod tests {
     #[test]
     fn flags_a_value_tag_that_may_change_its_value() {
         let yaml = format!(
-            "{POD}data:\n  a: !!binary aGk=\n  b: !!bin%61ry aGk=\n  c: !e!str x\n  d: !x:binary hi\n  e: !!str x\n"
+            "{POD}data:\n  a: !!binary aGk=\n  b: !!bin%61ry aGk=\n  c: !e!str x\n  d: !x:binary hi\n  e: !!str x\n  \
+             f: !!null Secret\n  g: !!null ''\n"
         );
         let found = run(&yaml);
         let lines: Vec<&str> = found.iter().filter_map(|line| line.split(':').next()).collect();
-        assert_eq!(lines, ["6", "7", "8"], "{found:?}");
+        assert_eq!(lines, ["6", "7", "8", "11"], "{found:?}");
     }
 
     #[test]

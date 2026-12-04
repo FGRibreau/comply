@@ -370,11 +370,19 @@ fn read_scalar(node: Node, source: &[u8]) -> Scalar {
         .filter(|part| part.kind() == "tag")
         .map(|tag| tag.utf8_text(source).unwrap_or_default())
         .collect();
+    let is_unreadable = tags.iter().any(|tag| is_unreadable_tag(tag));
+    let is_null_tagged = tags.iter().any(|tag| is_null_tag(tag));
     let Some(content) = value_content(node) else {
-        return Scalar::Unreadable;
+        // Properties alone read as an empty plain scalar.
+        return if is_unreadable {
+            Scalar::Unreadable
+        } else if tags.is_empty() || is_null_tagged {
+            Scalar::Null
+        } else {
+            Scalar::Text(String::new())
+        };
     };
-    let is_untagged_null = tags.is_empty() && is_plain_null(content);
-    if is_untagged_null || tags.iter().any(|tag| is_null_tag(tag)) {
+    if tags.is_empty() && is_plain_null(content) {
         return Scalar::Null;
     }
     let Ok(raw) = content.utf8_text(source) else {
@@ -393,11 +401,27 @@ fn read_scalar(node: Node, source: &[u8]) -> Scalar {
         }
         _ => None,
     };
-    let is_unreadable = tags.iter().any(|tag| is_unreadable_tag(tag));
     match text.filter(|_| !is_unreadable) {
+        Some(text) if is_null_tagged && NULL_TEXTS.contains(&text.as_str()) => Scalar::Null,
+        // Loaders disagree on a null tag over other text.
+        Some(_) if is_null_tagged => Scalar::Unreadable,
         Some(text) => Scalar::Text(text),
         None => Scalar::Unreadable,
     }
+}
+
+/// The texts every YAML loader reads as null.
+const NULL_TEXTS: [&str; 5] = ["", "~", "null", "Null", "NULL"];
+
+/// Whether `tag` may hide the text it tags.
+/// A null tag over non-null text counts too.
+#[must_use]
+pub fn is_hiding_tag(tag: Node, source: &[u8]) -> bool {
+    let text = tag.utf8_text(source).unwrap_or_default();
+    let holder = tag.parent();
+    let is_null_over_text = is_null_tag(text)
+        && holder.is_some_and(|node| matches!(read_scalar(node, source), Scalar::Unreadable));
+    is_unreadable_tag(text) || is_null_over_text
 }
 
 /// Value `node` past its tags, anchors and comments.
@@ -426,6 +450,8 @@ fn is_null_tag(tag: &str) -> bool {
 /// Text of block scalar `raw`, as a loader reads it.
 /// `holder` is the indentation of the node holding it.
 /// `None` on a header a loader rejects.
+/// The node ends at its last text.
+/// So `+` keeps one break.
 fn block_text(raw: &str, holder: usize) -> Option<String> {
     let (header, body) = raw.split_once('\n').unwrap_or((raw, ""));
     let header = header.split('#').next().unwrap_or_default().trim_end();
@@ -434,8 +460,8 @@ fn block_text(raw: &str, holder: usize) -> Option<String> {
     let (mut chomp, mut width) = (None, None);
     for indicator in indicators {
         match indicator {
-            '-' | '+' => chomp = Some(indicator),
-            '1'..='9' => {
+            '-' | '+' if chomp.is_none() => chomp = Some(indicator),
+            '1'..='9' if width.is_none() => {
                 width = indicator
                     .to_digit(10)
                     .and_then(|digit| usize::try_from(digit).ok())
@@ -466,7 +492,7 @@ fn block_text(raw: &str, holder: usize) -> Option<String> {
     };
     let breaks = match chomp {
         Some('-') => 0,
-        Some(_) => content.len().saturating_sub(end).saturating_add(1),
+        Some(_) => 1,
         None => usize::from(end > 0),
     };
     Some(text + &"\n".repeat(breaks))
@@ -503,8 +529,7 @@ fn fold_block(lines: &[&str]) -> String {
 /// Whether `tag` may turn its text into another value.
 /// Binary data decodes, so it counts.
 /// So may a `%` escape or a named handle.
-#[must_use]
-pub fn is_unreadable_tag(tag: &str) -> bool {
+fn is_unreadable_tag(tag: &str) -> bool {
     let is_binary = matches!(tag, "!!binary" | "!<tag:yaml.org,2002:binary>");
     let is_named = !tag.starts_with("!<")
         && tag
@@ -984,7 +1009,8 @@ mod tests {
     #[test]
     fn a_block_scalar_reads_as_a_loader_reads_it() {
         let yaml = "a: |-\n  Kind\nb: >-\n  Ki\n  nd\nc: |\n  Kind\n\
-                    e: >\n  one\n\n  two\n   three\nf: |2-\n   Kind\ng: !!str |-\n  Kind\n";
+                    e: >\n  one\n\n  two\n   three\nf: |2-\n   Kind\ng: !!str |-\n  Kind\n\
+                    h: |+\n  Kind\n\n\ni: x\n";
         let expected = [
             ("a", "Kind"),
             ("b", "Ki nd"),
@@ -992,6 +1018,7 @@ mod tests {
             ("e", "one\ntwo\n three\n"),
             ("f", " Kind"),
             ("g", "Kind"),
+            ("h", "Kind\n"),
         ];
         for (key, text) in expected {
             assert_eq!(value_of(yaml, key).as_deref(), Some(text), "{key}");
@@ -1012,6 +1039,26 @@ mod tests {
         let expected: Vec<(String, String)> = [("x", ""), ("y", ""), ("z", "w")]
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        assert_eq!(pairs, expected);
+    }
+
+    // Properties alone read as an empty plain scalar.
+    // A null tag over other text hides it.
+    #[test]
+    fn properties_alone_read_as_an_empty_value() {
+        let yaml = "m:\n  a: !!str\n  b: &x\n  c: !!null\n  d: !e!str\n  e: !!null Secret\n  \
+                    f: !!null ''\n";
+        let pairs = with_top(yaml, |top, source| {
+            let pair = find_pair(top, source, "m").expect("a pair");
+            let mapping = pair_value_node(pair)
+                .and_then(as_mapping)
+                .expect("a mapping");
+            scalar_pairs(mapping, source)
+        });
+        let expected: Vec<(String, String)> = [("a", ""), ("b", ""), ("c", ""), ("f", "")]
+            .iter()
+            .map(|(key, text)| ((*key).to_owned(), (*text).to_owned()))
             .collect();
         assert_eq!(pairs, expected);
     }

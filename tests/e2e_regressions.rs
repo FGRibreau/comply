@@ -7639,6 +7639,89 @@ fn a_template_namespace_matches_quoted_or_not() {
     assert_eq!(flagged, ["other.yaml"]);
 }
 
+/// A namespace line Helm fills in.
+const TEMPLATED_NAMESPACE: &str = "  namespace: {{ .Release.Namespace }}\n";
+
+/// A Deployment `web` whose pods carry `app: web`.
+/// `namespace` is its namespace line, if any.
+fn web_deployment(namespace: &str) -> String {
+    format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n{namespace}spec:\n  \
+         selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      \
+         labels:\n        app: web\n    spec:\n      containers:\n        - name: web\n          \
+         image: web:1\n"
+    )
+}
+
+// Helm installs a templated object beside an unset one.
+#[test]
+fn a_template_namespace_meets_an_unset_one() {
+    let deployment = |namespace: &str, account: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {account}\n{namespace}\
+             spec:\n  template:\n    spec:\n      serviceAccountName: {account}\n      \
+             containers:\n        - name: web\n          image: web:1\n"
+        )
+    };
+    for (account_namespace, namespace) in [("", TEMPLATED_NAMESPACE), (TEMPLATED_NAMESPACE, "")] {
+        let sa = format!(
+            "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: web\n{account_namespace}"
+        );
+        let (known, unknown) = (
+            deployment(namespace, "web"),
+            deployment(namespace, "missing"),
+        );
+        let files = [
+            ("sa.yaml", sa.as_str()),
+            ("deploy.yaml", known.as_str()),
+            ("other.yaml", unknown.as_str()),
+        ];
+        let flagged = flagged_files(&files, "k8s-non-existent-service-account");
+        assert_eq!(flagged, ["other.yaml"], "{account_namespace:?}");
+    }
+}
+
+// A templated Service selects the pods of an unset namespace.
+#[test]
+fn a_template_service_selects_pods_of_an_unset_namespace() {
+    let service = |app: &str| {
+        format!(
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: {app}\n{TEMPLATED_NAMESPACE}\
+             spec:\n  selector:\n    app: {app}\n  ports:\n    - port: 80\n"
+        )
+    };
+    let deployment = web_deployment("");
+    let (known, unknown) = (service("web"), service("other"));
+    let files = [
+        ("deploy.yaml", deployment.as_str()),
+        ("svc.yaml", known.as_str()),
+        ("other.yaml", unknown.as_str()),
+    ];
+    let flagged = flagged_files(&files, "k8s-dangling-service");
+    assert_eq!(flagged, ["other.yaml"]);
+}
+
+// kubectl reads a value of only a tag as empty.
+// No pod carries `tier=`, so the Service selects nothing.
+#[test]
+fn a_selector_value_of_only_a_tag_reads_as_empty() {
+    let service = |name: &str, extra: &str| {
+        format!(
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: prod\n\
+             spec:\n  selector:\n    app: web\n{extra}  ports:\n    - port: 80\n"
+        )
+    };
+    let deployment = web_deployment("  namespace: prod\n");
+    let (tagged, plain) = (service("tagged", "    tier: !!str\n"), service("plain", ""));
+    let files = [
+        ("deploy.yaml", deployment.as_str()),
+        ("tagged.yaml", tagged.as_str()),
+        ("plain.yaml", plain.as_str()),
+    ];
+    let flagged = flagged_files(&files, "k8s-dangling-service");
+    assert_eq!(flagged, ["tagged.yaml"]);
+}
+
 // kubectl reads each of these items as a plain string.
 #[test]
 fn rbac_and_capability_items_read_as_kubectl_reads_them() {

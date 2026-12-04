@@ -12,9 +12,9 @@ use crate::rules::yaml_k8s_helpers as y;
 
 pub struct Check;
 
-/// The finding; rules judged what the grammar read.
+/// The finding; rules judged what the grammar read, if anything.
 const MESSAGE: &str = "kubectl reads this JSON manifest, but comply's YAML grammar reads it \
-                       otherwise; Kubernetes rules judged another object than kubectl applies.";
+                       otherwise or not at all; Kubernetes rules may miss what kubectl applies.";
 
 impl TextCheck for Check {
     fn finding_scope(&self) -> Option<FindingScope> {
@@ -98,7 +98,7 @@ mod tests {
         let json = r#"{"apiVersion":"v1","kind":"Foo","kind":"Pod","metadata":{"name":"p"}}"#;
         let found = run(json);
         assert_eq!(found.len(), 1);
-        let expected = "Kubernetes rules judged another object than kubectl applies.";
+        let expected = "Kubernetes rules may miss what kubectl applies.";
         assert!(found[0].message.ends_with(expected), "{}", found[0].message);
     }
 }
