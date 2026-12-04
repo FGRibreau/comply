@@ -198,11 +198,8 @@ impl OxcCheck for Check {
         // An import resolving into the nearest tsconfig's `compilerOptions.outDir`
         // (e.g. pnpm's `outDir: lib`) targets compiled output: gitignored and
         // absent in a clean checkout, so its absence is expected, not an error.
-        if let Some(out_dir) = ctx.project.tsconfig_out_dir(ctx.path) {
-            let resolved = normalize_lexical(&base_dir.join(&import_spec));
-            if resolved.starts_with(normalize_lexical(&out_dir)) {
-                return;
-            }
+        if ctx.project.resolves_into_out_dir(ctx.path, &import_spec) {
+            return;
         }
 
         // A relative import resolving into a directory the project's own

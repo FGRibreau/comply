@@ -669,7 +669,7 @@ impl Snapshot {
                 inside.display(),
                 entry.oid
             );
-            std::io::Error::other(why)
+            refused(std::io::ErrorKind::Other, why)
         })?;
         loaded.blobs.extend(more);
         loaded.blobs.get(&entry.oid).cloned().ok_or_else(|| {
@@ -678,7 +678,7 @@ impl Snapshot {
                 entry.oid,
                 inside.display()
             );
-            std::io::Error::other(why)
+            refused(std::io::ErrorKind::Other, why)
         })
     }
 
@@ -844,7 +844,13 @@ impl Snapshot {
             return std::fs::read(path);
         }
         let wanted = [path.to_path_buf()];
-        self.load_blobs(&wanted).map_err(std::io::Error::other)?;
+        self.load_blobs(&wanted).map_err(|error| {
+            let why = format!(
+                "comply cannot read {} from the index: {error:#}",
+                path.display()
+            );
+            refused(std::io::ErrorKind::Other, why)
+        })?;
         self.read(path)
     }
 
@@ -913,18 +919,23 @@ fn text_at(path: &Path) -> std::io::Result<String> {
 /// The index and the disk give the same prefix.
 /// A char the cap splits is left out.
 pub(crate) fn read_head(path: &Path, cap: u64) -> std::io::Result<String> {
-    let limit = usize::try_from(cap).unwrap_or(usize::MAX);
-    if is_viewed(path) {
-        let mut text = read_to_string(path)?;
-        let fits = |end: &usize| text.is_char_boundary(*end);
-        let end = (0..=limit.min(text.len())).rev().find(fits).unwrap_or(0);
-        text.truncate(end);
-        return Ok(text);
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(cap)
-        .read_to_end(&mut bytes)?;
+    let bytes = if is_viewed(path) {
+        read(path).inspect_err(|error| note_unreadable(path, error))?
+    } else {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(cap)
+            .read_to_end(&mut bytes)?;
+        bytes
+    };
+    head_of(bytes, cap)
+}
+
+/// The text of `bytes`, cut to their first `cap` bytes.
+/// A char the cap splits is left out.
+/// Bytes past the cap never fail the read.
+fn head_of(mut bytes: Vec<u8>, cap: u64) -> std::io::Result<String> {
+    bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
     let complete = match std::str::from_utf8(&bytes) {
         Ok(text) => text.len(),
         Err(error) if error.error_len().is_none() => error.valid_up_to(),
@@ -1063,6 +1074,37 @@ mod tests {
         std::fs::write(&path, "a\u{e9}").expect("writes");
         assert_eq!(read_head(&path, 2).expect("reads"), "a");
         assert_eq!(read_head(&path, 3).expect("reads"), "a\u{e9}");
+    }
+
+    // An indexed read gets the whole blob, then cuts it.
+    // Bad bytes past the cap fail neither read.
+    #[test]
+    fn bad_bytes_past_the_cap_fail_no_head_read() {
+        assert_eq!(head_of(b"a\xff".to_vec(), 1).expect("indexed"), "a");
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let path = dir.path().join("Cargo.toml");
+        std::fs::write(&path, b"a\xff").expect("writes");
+        assert_eq!(read_head(&path, 1).expect("on disk"), "a");
+    }
+
+    // A blob git cannot load is refused by name.
+    // The run never reads as a crash.
+    #[test]
+    fn a_blob_git_cannot_load_is_refused() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let file = dir.path().join("a.toml");
+        let view = snapshot(dir.path(), &[("a.toml", REGULAR_TYPE, b"x")]);
+        let missing = entry(REGULAR_TYPE, "0123456789abcdef0123456789abcdef01234567");
+        let by_entry = view
+            .blob(&missing, Path::new("a.toml"))
+            .expect_err("refused");
+        view.loaded.write().expect("a lock").blobs.clear();
+        let by_path = view.read_loaded(&file).expect_err("refused");
+        for error in [by_entry, by_path] {
+            let message = crate::failure_message(&error.into());
+            assert!(message.starts_with("comply: "), "{message}");
+            assert!(!message.contains("crashed unexpectedly"), "{message}");
+        }
     }
 
     // A short batch is refused, never read as fewer blobs.

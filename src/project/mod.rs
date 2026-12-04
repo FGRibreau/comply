@@ -5860,6 +5860,20 @@ impl ProjectCtx {
         tsc.out_dir.as_ref().map(|o| dir.join(o))
     }
 
+    /// Whether `specifier`, resolved from `importer`, lands in its outDir.
+    /// The comparison is lexical: a clean checkout lacks the outDir.
+    pub fn resolves_into_out_dir(&self, importer: &Path, specifier: &str) -> bool {
+        use crate::rules::path_utils::normalize_lexical;
+        let Some(out_dir) = self.tsconfig_out_dir(importer) else {
+            return false;
+        };
+        let Some(base_dir) = importer.parent() else {
+            return false;
+        };
+        let resolved = normalize_lexical(&base_dir.join(specifier));
+        resolved.starts_with(normalize_lexical(&out_dir))
+    }
+
     /// Absolute directories the TypeScript project governing `path` declares as
     /// the root of its input source tree. `compilerOptions.rootDir` names one
     /// outright; otherwise each top-level `include` entry contributes the fixed

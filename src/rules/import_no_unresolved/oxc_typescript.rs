@@ -2,7 +2,6 @@
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::rules::backend::{CheckCtx, OxcCheck};
-use crate::rules::path_utils::normalize_lexical;
 use rustc_hash::FxHashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -83,7 +82,7 @@ impl OxcCheck for Check {
             // `compilerOptions.outDir` (e.g. pnpm's `outDir: lib`) targets
             // compiled output: gitignored and absent in a clean checkout, so the
             // import is expected to be unresolved at lint time.
-            if resolves_into_out_dir(ctx, &imp.specifier) {
+            if ctx.project.resolves_into_out_dir(ctx.path, &imp.specifier) {
                 continue;
             }
             // A relative import resolving into a directory the project's own
@@ -271,21 +270,6 @@ pub(super) fn has_generated_json_sibling(importer: &Path, specifier: &str) -> bo
         return false;
     };
     crate::index_view::is_file(&base_dir.join(specifier).with_extension("json"))
-}
-
-/// True when `specifier`, resolved relative to the importer, lands inside the
-/// compiled-output directory declared by the nearest tsconfig's
-/// `compilerOptions.outDir`. Lexical comparison only — the outDir is absent in a
-/// clean checkout, so canonicalizing would fail.
-fn resolves_into_out_dir(ctx: &CheckCtx, specifier: &str) -> bool {
-    let Some(out_dir) = ctx.project.tsconfig_out_dir(ctx.path) else {
-        return false;
-    };
-    let Some(base_dir) = ctx.path.parent() else {
-        return false;
-    };
-    let resolved = normalize_lexical(&base_dir.join(specifier));
-    resolved.starts_with(normalize_lexical(&out_dir))
 }
 
 #[cfg(test)]

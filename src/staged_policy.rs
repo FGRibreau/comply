@@ -56,7 +56,7 @@ const TSCONFIG_RIGOR_PREFIXES: &[&str] = &["strict", "noImplicit", "noUnchecked"
 const PACKAGE_LINT_KEYS: &[&str] = &["eslintConfig", "eslintIgnore"];
 
 /// How comply reads a policy file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Format {
     /// Any change sets the policy; it names no other file.
     Opaque,
@@ -121,6 +121,25 @@ impl Format {
     /// Whether only some sections of this format set the policy.
     fn is_sectioned(self) -> bool {
         matches!(self, Format::Cargo | Format::Package | Format::Tsconfig)
+    }
+
+    /// Whether every change to this format sets the policy.
+    fn is_whole(self) -> bool {
+        !self.is_sectioned() && self != Format::Ignore
+    }
+
+    /// The format judging a file reached as both formats.
+    /// A whole read beats a partial one, whatever the order.
+    fn stricter(self, other: Format) -> Format {
+        match (self.is_whole(), other.is_whole()) {
+            (true, false) => self,
+            (false, true) => other,
+            // Two whole reads judge the same bytes.
+            (true, true) => self.max(other),
+            // Two partial reads: only a whole read covers both.
+            (false, false) if self != other => Format::Opaque,
+            (false, false) => self,
+        }
     }
 }
 
@@ -406,41 +425,34 @@ impl Closure {
     /// Each root comes with its home, an absolute directory.
     fn walk(side: &mut TreeSide<'_>, roots: &[(PathBuf, PathBuf)]) -> Result<Self> {
         let mut formats: FxHashMap<PathBuf, Format> = FxHashMap::default();
+        let mut reaches: FxHashSet<(PathBuf, Format)> = FxHashSet::default();
         let mut edges: FxHashMap<PathBuf, Vec<PathBuf>> = FxHashMap::default();
-        let mut frontier: Vec<PathBuf> = Vec::new();
+        let mut frontier: Vec<(PathBuf, Format)> = Vec::new();
         for (root, _) in roots {
-            if formats.insert(root.clone(), Format::of(root)).is_none() {
-                frontier.push(root.clone());
-            }
+            let reach = (root.clone(), Format::of(root));
+            note_format(&mut formats, root, reach.1);
+            frontier.extend(reaches.insert(reach.clone()).then_some(reach));
         }
         for _ in 0..REFERENCE_DEPTH {
             let wanted: Vec<PathBuf> = frontier
                 .iter()
-                .filter(|path| {
-                    let format = formats.get(*path).copied().unwrap_or(Format::Opaque);
-                    side.is_link(path) || format.has_references()
-                })
-                .cloned()
+                .filter(|(path, format)| side.is_link(path) || format.has_references())
+                .map(|(path, _)| path.clone())
                 .collect();
             let read = side.read(&wanted)?;
             let mut next = Vec::new();
-            for path in std::mem::take(&mut frontier) {
-                let format = formats.get(&path).copied().unwrap_or(Format::Opaque);
+            for (path, format) in std::mem::take(&mut frontier) {
                 let Some(bytes) = read.get(&path) else {
                     continue;
                 };
                 let reached = references(side, &path, format, bytes);
-                // The first reach sets the format, as on disk.
                 for (target, target_format) in &reached {
-                    let slot = formats.entry(target.clone());
-                    let is_new = matches!(slot, std::collections::hash_map::Entry::Vacant(_));
-                    slot.or_insert(*target_format);
-                    next.extend(is_new.then(|| target.clone()));
+                    note_format(&mut formats, target, *target_format);
+                    let reach = (target.clone(), *target_format);
+                    next.extend(reaches.insert(reach.clone()).then_some(reach));
                 }
-                edges.insert(
-                    path,
-                    reached.into_iter().map(|(target, _)| target).collect(),
-                );
+                let targets = reached.into_iter().map(|(target, _)| target);
+                edges.entry(path).or_default().extend(targets);
             }
             if formats.len() > MEMBERS {
                 return Err(too_many());
@@ -475,6 +487,16 @@ impl Closure {
             pending.extend(edges.get(&path).into_iter().flatten().cloned());
         }
     }
+}
+
+/// Records that `path` was reached as `format`.
+/// A file reached as two formats is read as both.
+/// The stricter one judges it, whatever the order.
+fn note_format(formats: &mut FxHashMap<PathBuf, Format>, path: &Path, format: Format) {
+    formats
+        .entry(path.to_path_buf())
+        .and_modify(|known| *known = known.stricter(format))
+        .or_insert(format);
 }
 
 /// More than `MEMBERS` policy files reference each other.
@@ -555,9 +577,11 @@ fn roots_in(top: &Path, paths: &[PathBuf], dirs: &FxHashSet<PathBuf>) -> Vec<(Pa
 /// A policy file a tool reads, by its real path.
 #[derive(Debug)]
 struct DiskMember {
-    /// How comply reads it.
+    /// How comply judges it: the stricter of `read_as`.
     format: Format,
-    /// What it names, parsed once.
+    /// Each format it was reached as, read once each.
+    read_as: Vec<Format>,
+    /// What it names, parsed once per format.
     specs: Vec<(String, Naming, Format)>,
     /// Its parsed text, for a tsconfig.
     tsconfig: Option<serde_json::Value>,
@@ -567,6 +591,22 @@ struct DiskMember {
     leaving: Vec<String>,
     /// The homes it governs, as absolute directories.
     homes: FxHashSet<PathBuf>,
+}
+
+impl DiskMember {
+    /// Adds `other`, the same file read as another format.
+    fn absorb(&mut self, other: DiskMember) {
+        self.format = self.format.stricter(other.format);
+        self.read_as.extend(other.read_as);
+        for spec in other.specs {
+            if !self.specs.contains(&spec) {
+                self.specs.push(spec);
+            }
+        }
+        if self.tsconfig.is_none() {
+            self.tsconfig = other.tsconfig;
+        }
+    }
 }
 
 /// What a specifier leads to on disk.
@@ -642,7 +682,7 @@ pub(crate) fn on_disk(top: &Path, dirs: &FxHashSet<PathBuf>) -> Result<DiskClosu
 impl DiskClosure {
     /// Follows `roots`, each with its home, through what they name.
     fn walk(&mut self, roots: &[(PathBuf, PathBuf)]) -> Result<()> {
-        let mut seen: FxHashSet<(PathBuf, PathBuf)> = FxHashSet::default();
+        let mut seen: FxHashSet<(PathBuf, PathBuf, Format)> = FxHashSet::default();
         let mut frontier: Vec<(PathBuf, PathBuf, Format)> = Vec::new();
         for (named, home) in roots {
             self.note_links(named);
@@ -651,16 +691,16 @@ impl DiskClosure {
                 continue;
             };
             self.roots.push((real.clone(), home.clone()));
-            if seen.insert((named.clone(), real.clone())) {
-                frontier.push((named.clone(), real, Format::of(named)));
-            }
+            let reach = (named.clone(), real, Format::of(named));
+            frontier.extend(seen.insert(reach.clone()).then_some(reach));
         }
         for _ in 0..REFERENCE_DEPTH {
             let mut next = Vec::new();
             for (named, real, format) in std::mem::take(&mut frontier) {
                 next.extend(self.visit(&named, &real, format, &mut seen)?);
             }
-            if self.members.len() > MEMBERS {
+            // A missing include costs reads too.
+            if self.members.len().saturating_add(self.missing.len()) > MEMBERS {
                 return Err(too_many());
             }
             frontier = next;
@@ -675,18 +715,32 @@ impl DiskClosure {
         Ok(())
     }
 
-    /// Reads the member at `real`, reached as `named`.
+    /// Reads the member at `real`, reached as `named` in `format`.
     /// Returns the files it leads to, unreached so far.
     fn visit(
         &mut self,
         named: &Path,
         real: &Path,
         format: Format,
-        seen: &mut FxHashSet<(PathBuf, PathBuf)>,
+        seen: &mut FxHashSet<(PathBuf, PathBuf, Format)>,
     ) -> Result<Vec<(PathBuf, PathBuf, Format)>> {
-        if !self.members.contains_key(real) {
-            let member = read_member(real, format)?;
-            self.members.insert(real.to_path_buf(), member);
+        let is_read = self
+            .members
+            .get(real)
+            .map(|member| member.read_as.contains(&format));
+        match is_read {
+            // Read as this format already.
+            Some(true) => {}
+            Some(false) => {
+                let fresh = read_member(real, format)?;
+                if let Some(member) = self.members.get_mut(real) {
+                    member.absorb(fresh);
+                }
+            }
+            None => {
+                let member = read_member(real, format)?;
+                self.members.insert(real.to_path_buf(), member);
+            }
         }
         let specs = self
             .members
@@ -702,8 +756,8 @@ impl DiskClosure {
                     Resolved::Found(target_named, target_real) => {
                         self.note_links(&target_named);
                         edges.push((naming, target_real.clone()));
-                        let is_new = seen.insert((target_named.clone(), target_real.clone()));
-                        next.extend(is_new.then_some((target_named, target_real, target_format)));
+                        let reach = (target_named, target_real, target_format);
+                        next.extend(seen.insert(reach.clone()).then_some(reach));
                     }
                     Resolved::Leaving(spec) => leaving.push(spec),
                     Resolved::Missing(path) => self.note_missing(&path),
@@ -939,7 +993,7 @@ impl DiskClosure {
             let is_tsconfig = self
                 .members
                 .get(root)
-                .is_some_and(|member| member.format == Format::Tsconfig);
+                .is_some_and(|member| member.read_as.contains(&Format::Tsconfig));
             if !is_tsconfig {
                 continue;
             }
@@ -1134,6 +1188,7 @@ fn ts_wildcards_only(pattern: &str) -> String {
 fn read_member(real: &Path, format: Format) -> Result<DiskMember> {
     let mut member = DiskMember {
         format,
+        read_as: vec![format],
         specs: Vec::new(),
         tsconfig: None,
         edges: Vec::new(),
@@ -1385,6 +1440,7 @@ impl StagedPolicy {
                 let member = members
                     .entry(path.clone())
                     .or_insert_with(|| (format, FxHashSet::default()));
+                member.0 = member.0.stricter(format);
                 member.1.extend(homes.iter().cloned());
             }
         }
@@ -1392,6 +1448,7 @@ impl StagedPolicy {
             let member = members
                 .entry(path)
                 .or_insert_with(|| (format, FxHashSet::default()));
+            member.0 = member.0.stricter(format);
             member.1.extend(homes.iter().cloned());
         }
         let all_homes: FxHashSet<PathBuf> = dirs.iter().cloned().collect();
@@ -1399,6 +1456,7 @@ impl StagedPolicy {
             let member = members
                 .entry(link.clone())
                 .or_insert_with(|| (Format::Opaque, FxHashSet::default()));
+            member.0 = member.0.stricter(Format::Opaque);
             member.1.extend(all_homes.iter().cloned());
         }
         let mut changes = Vec::new();
@@ -1563,10 +1621,11 @@ mod tests {
         assert_eq!(specs, ["env.toml"]);
     }
 
-    // The last reach once overwrote the first one's format.
+    // A tsconfig base reached through a link is read whole.
+    // So it is judged whole, whatever the roots' order.
     #[cfg(unix)]
     #[test]
-    fn a_member_keeps_the_format_it_was_first_reached_as() {
+    fn a_member_reached_as_two_formats_is_judged_by_the_stricter() {
         let dir = tempfile::TempDir::new().expect("a directory");
         let top = dir.path().canonicalize().expect("resolved");
         crate::files::git_init(&top);
@@ -1580,20 +1639,52 @@ mod tests {
             .status();
         assert!(added.is_ok_and(|status| status.success()), "git add");
         let entries = crate::index_view::entries(&top).expect("entries");
-        let mut loader = Loader::new(&top);
-        let mut blobs = Blobs::default();
-        let mut side = TreeSide {
-            entries: &entries,
-            loader: &mut loader,
-            blobs: &mut blobs,
-        };
-        let roots = [
-            (PathBuf::from("tsconfig.json"), top.clone()),
-            (PathBuf::from("l.json"), top.clone()),
+        let tsconfig = (PathBuf::from("tsconfig.json"), top.clone());
+        let link = (PathBuf::from("l.json"), top.clone());
+        for roots in [[tsconfig.clone(), link.clone()], [link, tsconfig]] {
+            let mut loader = Loader::new(&top);
+            let mut blobs = Blobs::default();
+            let mut side = TreeSide {
+                entries: &entries,
+                loader: &mut loader,
+                blobs: &mut blobs,
+            };
+            let closure = Closure::walk(&mut side, &roots).expect("walks");
+            let format = closure.formats.get(Path::new("base.json"));
+            assert_eq!(format, Some(&Format::Opaque), "{roots:?}");
+        }
+    }
+
+    // Includes missing on disk count toward the member cap.
+    #[test]
+    fn missing_includes_count_toward_the_member_cap() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let top = dir.path().canonicalize().expect("resolved");
+        std::fs::create_dir_all(top.join(".cargo")).expect("created");
+        let names: Vec<String> = (0..=MEMBERS).map(|n| format!("\"a{n}.toml\"")).collect();
+        let config = format!("include = [{}]\n", names.join(", "));
+        std::fs::write(top.join(".cargo/config.toml"), config).expect("written");
+        let dirs = FxHashSet::from_iter([top.clone()]);
+        let error = on_disk(&top, &dirs).expect_err("refused");
+        let cap = format!("more than {MEMBERS} files");
+        assert!(error.to_string().contains(&cap), "{error}");
+    }
+
+    // A whole read beats a partial one.
+    // Two different partial reads give a whole one.
+    #[test]
+    fn the_stricter_format_wins_in_either_order() {
+        let cases = [
+            (Format::Tsconfig, Format::LintData, Format::LintData),
+            (Format::Ignore, Format::Opaque, Format::Opaque),
+            (Format::Tsconfig, Format::Package, Format::Opaque),
+            (Format::Opaque, Format::Script, Format::Script),
+            (Format::Cargo, Format::Cargo, Format::Cargo),
         ];
-        let closure = Closure::walk(&mut side, &roots).expect("walks");
-        let format = closure.formats.get(Path::new("base.json"));
-        assert!(matches!(format, Some(Format::Tsconfig)), "{format:?}");
+        for (one, other, judged) in cases {
+            assert_eq!(one.stricter(other), judged, "{one:?} {other:?}");
+            assert_eq!(other.stricter(one), judged, "{other:?} {one:?}");
+        }
     }
 
     #[test]

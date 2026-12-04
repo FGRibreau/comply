@@ -487,6 +487,33 @@ fn a_tsconfig_loosened_with_code_is_refused() {
     gate(root).assert_refused(CONFIG_ALONE);
 }
 
+// A tsconfig and an ESLint config extend one file.
+// ESLint reads all of it, so any change sets the policy.
+// The tsconfig reaches it first, ESLint one step later.
+#[test]
+fn a_file_a_tsconfig_and_an_eslint_config_extend_is_judged_whole() {
+    for shared in ["configs/shared.json", "base.json", "lint/common.json"] {
+        let dir = ts_repo();
+        let root = dir.path();
+        let tsconfig =
+            format!("{{\"extends\": \"./{shared}\", \"compilerOptions\": {{\"strict\": true}}}}\n");
+        let lint_base = format!("{{\"extends\": [\"../{shared}\"]}}\n");
+        let files = [
+            ("tsconfig.json", tsconfig.as_str()),
+            (
+                "web/.eslintrc.json",
+                "{\"extends\": [\"./lint-base.json\"]}\n",
+            ),
+            ("web/lint-base.json", lint_base.as_str()),
+            (shared, "{\"rules\": {}}\n"),
+        ];
+        commit(root, &files);
+        let ignoring = "{\"rules\": {}, \"ignorePatterns\": [\"b.ts\"]}\n";
+        stage(root, &[(shared, ignoring), ("web/b.ts", NESTED_TERNARY)]);
+        gate(root).assert_refused(CONFIG_ALONE);
+    }
+}
+
 #[test]
 fn a_tsconfig_path_alias_with_its_code_passes() {
     let dir = ts_repo();
@@ -1761,10 +1788,10 @@ fn including_repo() -> TempDir {
     dir
 }
 
-// cargo reads an included file from the disk.
-// The index may hide lints the disk keeps.
+// A file a cargo config includes sets the policy.
+// Staged with code, it must be committed alone.
 #[test]
-fn a_cargo_include_staged_apart_from_the_disk_is_refused() {
+fn a_cargo_include_staged_with_code_is_a_policy_change() {
     let dir = including_repo();
     let root = dir.path();
     stage(
@@ -1773,14 +1800,12 @@ fn a_cargo_include_staged_apart_from_the_disk_is_refused() {
     );
     write(root, INCLUDED, NO_FLAGS);
     stage(root, &[("src/lib.rs", LEN_ZERO)]);
-    gate(root).assert_refused_naming(DIFFERS, INCLUDED);
+    gate(root).assert_refused_naming(CONFIG_ALONE, INCLUDED);
 }
 
-// The disk may drop judged code from the build.
-#[test]
-fn a_cargo_include_changed_on_the_disk_is_refused() {
-    let dir = including_repo();
-    let root = dir.path();
+/// Skips the judged code through the included file on disk.
+/// The gate refuses, naming that file.
+fn assert_a_disk_skip_is_refused(root: &Path) {
     write(
         root,
         INCLUDED,
@@ -1789,6 +1814,26 @@ fn a_cargo_include_changed_on_the_disk_is_refused() {
     let skipped = LEN_ZERO.replace("pub fn", "#[cfg(not(skip))]\npub fn");
     stage(root, &[("src/lib.rs", &skipped)]);
     gate(root).assert_refused_naming(DIFFERS, INCLUDED);
+}
+
+// The disk may drop judged code from the build.
+#[test]
+fn a_cargo_include_changed_on_the_disk_is_refused() {
+    let dir = including_repo();
+    assert_a_disk_skip_is_refused(dir.path());
+}
+
+// An older nightly reads `include` as one string.
+#[test]
+fn a_cargo_include_named_by_a_string_is_followed() {
+    let dir = rust_repo();
+    let root = dir.path();
+    let files = [
+        (".cargo/config.toml", "include = \"env.toml\"\n"),
+        (INCLUDED, NO_FLAGS),
+    ];
+    commit(root, &files);
+    assert_a_disk_skip_is_refused(root);
 }
 
 // cargo skips an optional include missing on disk.
@@ -1811,7 +1856,8 @@ fn a_cargo_include_outside_the_repository_is_refused() {
     fs::write(&away, NO_FLAGS).unwrap();
     let dir = rust_repo();
     let root = dir.path();
-    let config = format!("include = [\"{}\"]\n", away.display());
+    // A literal string keeps a Windows path's backslashes.
+    let config = format!("include = ['{}']\n", away.display());
     commit(root, &[(".cargo/config.toml", &config)]);
     stage(root, &[("src/lib.rs", LEN_ZERO)]);
     gate(root).assert_refused("outside the repository");

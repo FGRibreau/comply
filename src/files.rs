@@ -608,6 +608,9 @@ pub struct Divergence {
     judged: Entries,
     /// The policy files tools read on disk.
     closure: crate::staged_policy::DiskClosure,
+    /// The policy files the closure reached, as absolute paths.
+    /// So does a missing cargo include the revision holds.
+    members: FxHashSet<PathBuf>,
     /// Untracked files tools read, from the repository root.
     /// The config says which ones a tool generates.
     unindexed: Vec<PathBuf>,
@@ -623,6 +626,19 @@ pub struct Divergence {
 
 /// The most differing files comply sorts through.
 const DIVERGENT_PATHS: usize = 100_000;
+
+/// The policy files `closure` reached, as absolute paths under `top`.
+/// So does a missing cargo include `judged` holds.
+fn reached_members(
+    top: &Path,
+    closure: &crate::staged_policy::DiskClosure,
+    judged: &Entries,
+) -> FxHashSet<PathBuf> {
+    let inside = closure.inside_paths().into_iter();
+    let missing = closure.missing().filter(|path| judged.contains_key(*path));
+    let all = inside.chain(missing.cloned());
+    all.map(|path| top.join(path)).collect()
+}
 
 impl Divergence {
     /// What differs on disk from the revision `mode` judges.
@@ -686,6 +702,8 @@ impl Divergence {
             None => index_digests(top)?,
             Some(_) => Vec::new(),
         };
+        let closure = crate::staged_policy::on_disk(top, &dirs)?;
+        let members = reached_members(top, &closure, &judged);
         let mut divergence = Self {
             top: top.to_path_buf(),
             real_top: top.canonicalize().unwrap_or_else(|_| top.to_path_buf()),
@@ -696,7 +714,8 @@ impl Divergence {
             excluded: FxHashSet::default(),
             hidden,
             judged,
-            closure: crate::staged_policy::on_disk(top, &dirs)?,
+            closure,
+            members,
             unindexed: Vec::new(),
             checked: Vec::new(),
             index_digests,
@@ -723,18 +742,6 @@ impl Divergence {
             .ok()
     }
 
-    /// The policy files the closure reached, as absolute paths.
-    /// So does a missing cargo include the revision holds.
-    fn members(&self) -> FxHashSet<PathBuf> {
-        let inside = self.closure.inside_paths().into_iter();
-        let missing = self
-            .closure
-            .missing()
-            .filter(|path| self.judged.contains_key(*path));
-        let all = inside.chain(missing.cloned());
-        all.map(|path| self.top.join(path)).collect()
-    }
-
     /// Checks the files the run reads against the judged revision.
     /// git hashes each tracked one as it would stage it.
     /// Untracked ones a tool reads wait for the config.
@@ -750,7 +757,7 @@ impl Divergence {
             .chain(on_disk)
             .filter(|path| is_config_in(path, dirs) || is_beside_listed(&locale_dirs, path))
             .collect();
-        let members = self.members();
+        let members = &self.members;
         let mut read: Vec<PathBuf> = listed
             .iter()
             .cloned()
@@ -1035,7 +1042,7 @@ impl Divergence {
         }
         let dirs = dirs_above(listed);
         let locale_dirs = locale_dirs(listed);
-        let members = self.members();
+        let members = &self.members;
         let is_read = |path: &Path| {
             let is_comply_read = is_config_in(path, &dirs) || is_beside_listed(&locale_dirs, path);
             is_comply_read || members.contains(path)
@@ -1123,7 +1130,7 @@ impl Divergence {
     /// The repository's index keeps the rest, like the disk.
     fn left_staged(&self, found: &[&Path]) -> Result<FxHashSet<PathBuf>> {
         let is_temporary = self.index_digests.len() > 1;
-        let members = self.members();
+        let members = &self.members;
         let own: Vec<PathBuf> = found
             .iter()
             .filter(|path| is_read_by_comply_only(path) && !members.contains(**path))
