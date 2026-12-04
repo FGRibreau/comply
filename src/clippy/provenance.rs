@@ -4,6 +4,7 @@
 //! A fresh unit then replays stale findings.
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
@@ -213,11 +214,11 @@ impl Provenance {
 /// The cache directory of `root`'s record for `target`.
 /// Each copy keeps one record per target.
 fn record_key(root: &Path, target: &Path) -> String {
-    let mut hasher = hmac_sha256::Hash::new();
+    let mut hasher = Sha256::new();
     hasher.update(root.as_os_str().as_encoded_bytes());
     hasher.update([0]);
     hasher.update(target.as_os_str().as_encoded_bytes());
-    hex(&hasher.finalize())
+    format!("{:x}", hasher.finalize())
 }
 
 /// One pass's hashing, within its byte budget.
@@ -257,20 +258,20 @@ impl Hashing {
                 return None;
             }
         }
-        let mut paths = hmac_sha256::Hash::new();
+        let mut paths = Sha256::new();
         for source in &sources {
             paths.update(source.as_os_str().as_encoded_bytes());
             paths.update([0]);
         }
-        let key = paths.finalize();
+        let key: [u8; 32] = paths.finalize().into();
         if let Some(digest) = self.sources.borrow().get(&key).copied() {
             return Some(digest);
         }
-        let mut hasher = hmac_sha256::Hash::new();
+        let mut hasher = Sha256::new();
         for source in &sources {
             self.hash_file(&mut hasher, source)?;
         }
-        let digest = hasher.finalize();
+        let digest: [u8; 32] = hasher.finalize().into();
         self.sources.borrow_mut().insert(key, digest);
         Some(digest)
     }
@@ -278,15 +279,15 @@ impl Hashing {
     /// The sha256 of `unit`, then of its sources' digest.
     /// `None` when `unit` is unreadable or past its bound.
     fn unit_digest(&self, unit: &Path, sources: &[u8; 32]) -> Option<String> {
-        let mut hasher = hmac_sha256::Hash::new();
+        let mut hasher = Sha256::new();
         self.hash_file(&mut hasher, unit)?;
         hasher.update(sources);
-        Some(hex(&hasher.finalize()))
+        Some(format!("{:x}", hasher.finalize()))
     }
 
     /// Feeds `path`, its length, then its bytes to `hasher`.
     /// `None` when unreadable, past a bound, or cut short.
-    fn hash_file(&self, hasher: &mut hmac_sha256::Hash, path: &Path) -> Option<()> {
+    fn hash_file(&self, hasher: &mut Sha256, path: &Path) -> Option<()> {
         let file = std::fs::File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
         let is_over = len > HASHED_BYTES || len > self.left.get();
@@ -311,15 +312,6 @@ impl Hashing {
         }
         (hashed == len).then_some(())
     }
-}
-
-/// `bytes` in lowercase hexadecimal.
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
-        .collect()
 }
 
 /// The `compiler-artifact` messages of path packages.
@@ -720,12 +712,12 @@ mod tests {
         assert_eq!(fixture.foreign_within(root, &stdout, needed), 0);
     }
 
+    // Records written before keep their key.
     #[test]
-    fn hex_spells_each_byte_as_two_lowercase_digits() {
-        assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
-        let bytes: Vec<u8> = (0..=u8::MAX).collect();
-        let spelled: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(hex(&bytes), spelled);
+    fn a_record_key_is_the_sha256_of_its_root_and_target() {
+        let key = record_key(Path::new("/repo"), Path::new("/target"));
+        let digest = "27186f5d1e7f8e0102ed6f514be97a3d79042d63848c1765f6e64204cc090881";
+        assert_eq!(key, digest);
     }
 
     // Two copies share one target, never one record.

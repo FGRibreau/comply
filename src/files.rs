@@ -1226,6 +1226,7 @@ fn index_digests(top: &Path) -> Result<Vec<(PathBuf, Option<[u8; 32]>)>> {
 /// The sha256 of the file at `path`, read in chunks.
 /// `None` when no file is there.
 fn digest_of(path: &Path) -> Result<Option<[u8; 32]>> {
+    use sha2::Digest;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1233,7 +1234,7 @@ fn digest_of(path: &Path) -> Result<Option<[u8; 32]>> {
             return Err(error).with_context(|| format!("comply cannot read {}", path.display()));
         }
     };
-    let mut hasher = hmac_sha256::Hash::new();
+    let mut hasher = sha2::Sha256::new();
     let mut chunk = vec![0_u8; 64 * 1024];
     loop {
         let read = file
@@ -1244,7 +1245,7 @@ fn digest_of(path: &Path) -> Result<Option<[u8; 32]>> {
         };
         hasher.update(bytes);
     }
-    Ok(Some(hasher.finalize()))
+    Ok(Some(hasher.finalize().into()))
 }
 
 /// Refuses what `Divergence::refuse_unindexed` refuses.
