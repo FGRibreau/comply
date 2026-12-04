@@ -44,6 +44,7 @@ pub fn apply_fixes(
     if is_clippy_fixing {
         refuse_divergent_crates(&rs_files, divergence)?;
         crate::clippy::refuse_hiding_cargo_configs()?;
+        crate::clippy::refuse_hiding_manifests(&rs_files)?;
     }
 
     // A failed or partial oxlint fix fails `--fix`.

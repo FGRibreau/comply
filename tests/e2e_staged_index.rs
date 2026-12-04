@@ -911,6 +911,62 @@ fn clippy_lints_allowed_in_cargo_toml_with_code_are_refused() {
     gate(root).assert_refused(CONFIG_ALONE);
 }
 
+/// The fixture's committed manifest, then `profile`.
+fn manifest_with(root: &Path, profile: &str) -> String {
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    format!("{manifest}\n{profile}")
+}
+
+// A profile may hide findings, as a cargo config may.
+// comply reads it before cargo starts, on any toolchain.
+#[test]
+fn a_profile_hiding_findings_in_the_manifest_is_refused() {
+    let features = "cargo-features = [\"profile-rustflags\", \"trim-paths\"]\n";
+    for (profile, named) in [
+        (
+            "[profile.dev]\nrustflags = [\"--cap-lints=allow\"]\n",
+            "(--cap-lints=allow)",
+        ),
+        (
+            "[profile.dev]\nrustflags = [\"--cap-lints\", \"allow\"]\n",
+            "(--cap-lints)",
+        ),
+        (
+            "[profile.test.package.fixture]\nrustflags = [\"-A\", \"clippy::all\"]\n",
+            "(-A)",
+        ),
+        (
+            "[profile.dev.package.\"*\"]\nrustflags = [\"-Aclippy::all\"]\n",
+            "(-Aclippy::all)",
+        ),
+        ("[profile.dev]\ntrim-paths = \"all\"\n", "(trim-paths)"),
+    ] {
+        let dir = rust_repo();
+        let root = dir.path();
+        let manifest = format!("{features}{}", manifest_with(root, profile));
+        commit(root, &[("Cargo.toml", &manifest)]);
+        stage(root, &[("src/lib.rs", LEN_ZERO)]);
+        gate(root).assert_refused(named);
+    }
+}
+
+// An ordinary profile hides nothing; the code is judged.
+// Staged with code, it is a policy change.
+#[test]
+fn an_ordinary_profile_is_judged_and_is_policy() {
+    let profile = "[profile.release]\nopt-level = 1\n";
+    let dir = rust_repo();
+    let root = dir.path();
+    commit(root, &[("Cargo.toml", &manifest_with(root, profile))]);
+    stage(root, &[("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_finding("clippy::len_zero");
+    let dir = rust_repo();
+    let root = dir.path();
+    let manifest = manifest_with(root, profile);
+    stage(root, &[("Cargo.toml", &manifest), ("src/lib.rs", LEN_ZERO)]);
+    gate(root).assert_refused(CONFIG_ALONE);
+}
+
 // git hides how the disk differs.
 
 #[test]

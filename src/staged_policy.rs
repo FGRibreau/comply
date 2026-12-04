@@ -1273,6 +1273,8 @@ fn policy_of(format: Format, blob: &[u8]) -> Option<serde_json::Value> {
             ("lints", table.get("lints")),
             ("workspace.lints", workspace),
             ("package.workspace", member),
+            ("profile", table.get("profile")),
+            ("cargo-features", table.get("cargo-features")),
         ] {
             if let Some(value) = value {
                 kept.insert(key.to_owned(), serde_json::to_value(value).ok()?);
@@ -1546,7 +1548,10 @@ mod tests {
         let lints = b"[package]\nname = \"a\"\n[lints.clippy]\nall = \"allow\"\n";
         assert_ne!(policy_of(Format::Cargo, lints), Some(cargo.clone()));
         let moved = b"[package]\nname = \"a\"\nworkspace = \"../ws\"\n";
-        assert_ne!(policy_of(Format::Cargo, moved), Some(cargo));
+        assert_ne!(policy_of(Format::Cargo, moved), Some(cargo.clone()));
+        // A profile sets what cargo compiles, and how.
+        let profiled = b"[package]\nname = \"a\"\n[profile.dev]\nopt-level = 1\n";
+        assert_ne!(policy_of(Format::Cargo, profiled), Some(cargo));
         let strict = br#"{"compilerOptions": {"strict": true, "baseUrl": "."}}"#;
         let aliased = br#"{"compilerOptions": {"strict": true, "paths": {"@/*": ["x"]}}}"#;
         assert_eq!(

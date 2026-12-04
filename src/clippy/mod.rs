@@ -481,10 +481,7 @@ pub(crate) fn refuse_hiding_cargo_configs() -> Result<()> {
             let Some(config) = config else {
                 continue;
             };
-            let mut flags = hiding_settings(&config);
-            // Each target triple may repeat one setting.
-            let mut shown = FxHashSet::default();
-            flags.retain(|flag| shown.insert(flag.clone()));
+            let flags = hiding_settings(&config);
             if !flags.is_empty() {
                 found.push(format!("{} ({})", path_line(&path), flags.join(" ")));
             }
@@ -601,13 +598,74 @@ fn hiding_settings(config: &toml::Table) -> Vec<String> {
         .flat_map(toml::Table::keys)
         .filter(|name| is_hiding_variable(name))
         .map(|name| format!("rustc-env {name}"));
+    // A profile's `trim-paths` remaps source paths.
+    let trims = values_named(config, "trim-paths")
+        .into_iter()
+        .filter(|value| is_trimming(value))
+        .map(|_| "trim-paths".to_owned());
+    // Each target triple may repeat one setting.
+    let mut shown = FxHashSet::default();
     values_named(config, "rustflags")
         .into_iter()
         .flat_map(rustflags_words)
         .filter(|flag| is_hiding_flag(flag))
         .chain(env_vars)
         .chain(overrides)
+        .chain(trims)
+        .filter(|flag| shown.insert(flag.clone()))
         .collect()
+}
+
+/// Whether `trim-paths` value `value` remaps any path.
+/// `false`, `"none"` and an empty list remap none.
+fn is_trimming(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Boolean(is_set) => *is_set,
+        toml::Value::String(scope) => scope != "none",
+        toml::Value::Array(scopes) => !scopes.is_empty(),
+        // Cargo rejects other values; comply stays wary.
+        _ => true,
+    }
+}
+
+/// Refuses manifests whose profiles hide findings.
+/// Cargo reads rustflags and `trim-paths` in a profile.
+/// The workspace and package manifests of `files` count.
+/// comply reads them before cargo starts.
+pub(crate) fn refuse_hiding_manifests(files: &[&SourceFile]) -> Result<()> {
+    let manifests: BTreeSet<PathBuf> = files
+        .iter()
+        .filter_map(|file| {
+            let root = crate::runner_helpers::find_cargo_workspace_root(&file.path)?;
+            let owner = crate::runner_helpers::owning_manifest(&root, &file.path);
+            Some([
+                Some(root.join(MANIFEST)),
+                owner.map(|(manifest, _)| manifest),
+            ])
+        })
+        .flatten()
+        .flatten()
+        .collect();
+    let mut found = Vec::new();
+    for manifest in &manifests {
+        let profiles = cargo_config(manifest)?.and_then(|table| table.get("profile").cloned());
+        let profiles = profiles.as_ref().and_then(toml::Value::as_table);
+        let flags = profiles.map_or_else(Vec::new, hiding_settings);
+        if !flags.is_empty() {
+            found.push(format!("{} ({})", path_line(manifest), flags.join(" ")));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(crate::toolchain::ToolchainError::Unusable {
+        what: format!(
+            "these Cargo.toml profiles allow or cap lints in rustflags, or remap source paths, \
+             so clippy would hide findings. {}: set lint levels in the [lints] table instead",
+            found.join(", ")
+        ),
+    }
+    .into())
 }
 
 /// Whether setting `name` for clippy-driver may hide findings.
@@ -1504,6 +1562,25 @@ mod tests {
             ],
             "{flags:?}"
         );
+    }
+
+    // `trim-paths` remaps source paths, unless it trims none.
+    #[test]
+    fn hiding_settings_reach_trimmed_paths() {
+        for (value, is_hiding) in [
+            ("true", true),
+            ("\"all\"", true),
+            ("[\"macro\"]", true),
+            ("false", false),
+            ("\"none\"", false),
+            ("[]", false),
+        ] {
+            let config: toml::Table = format!("[profile.dev]\ntrim-paths = {value}\n")
+                .parse()
+                .unwrap();
+            let flags = hiding_settings(&config);
+            assert_eq!(!flags.is_empty(), is_hiding, "{value}: {flags:?}");
+        }
     }
 
     // Some `-Z` options stop rustc before its lints run.
