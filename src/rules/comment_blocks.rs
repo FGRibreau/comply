@@ -43,6 +43,8 @@ pub struct CommentBlock {
     pub line: usize,
     pub column: usize,
     pub lines: Vec<BlockLine>,
+    /// Whether the block opens its file.
+    pub is_file_head: bool,
 }
 
 impl CommentBlock {
@@ -80,21 +82,30 @@ impl CommentBlock {
         self.word_count() > max && !self.is_license()
     }
 
-    /// True for license and copyright banners.
-    /// Those are duplicated by design, so their length is not a smell.
+    /// True for the license header opening a file.
+    /// The license fixes its wording and its length.
+    /// A marker leads its text, or SPDX names it.
     pub fn is_license(&self) -> bool {
         const MARKERS: &[&str] = &[
             "copyright",
-            "spdx-license-identifier",
+            SPDX,
             "licensed under",
+            "licensed to the",
             "all rights reserved",
             "@license",
             "@copyright",
         ];
-        let lower = self.text().to_lowercase();
-        MARKERS.iter().any(|marker| lower.contains(marker))
+        let mut written = self.lines.iter();
+        let opening = written.find(|line| line.text.split_whitespace().any(is_word));
+        let opening = opening.map_or_else(String::new, |line| line.text.to_lowercase());
+        let is_marked = MARKERS.iter().any(|marker| opening.contains(marker));
+        let has_spdx = self.text().to_lowercase().contains(SPDX);
+        self.is_file_head && (is_marked || has_spdx)
     }
 }
+
+/// The tag naming a license by its SPDX identifier.
+const SPDX: &str = "spdx-license-identifier";
 
 /// True when `token` reads as a word of prose.
 ///
@@ -309,8 +320,23 @@ pub fn merge(mut comments: Vec<RawComment>, source: &str) -> Vec<CommentBlock> {
 
     comments
         .chunk_by(|previous, next| continues_block(previous, next, &blank_rows, source))
-        .map(build_block)
+        .map(|run| build_block(run, source))
         .collect()
+}
+
+/// True when only blank rows precede `start_byte`.
+/// Its first row may open with `#!` or `<?`.
+fn opens_file(source: &str, start_byte: usize) -> bool {
+    let Some(before) = source.get(..start_byte) else {
+        return false;
+    };
+    let mut preceding = before.trim_start_matches('\u{feff}').lines();
+    let is_prologue = |row: &str| row.starts_with("#!") || row.starts_with("<?");
+    let is_blank = |row: &str| row.trim().is_empty();
+    let is_first_row_clear = preceding
+        .next()
+        .is_none_or(|row| is_blank(row) || is_prologue(row));
+    is_first_row_clear && preceding.all(is_blank)
 }
 
 /// True when `next` continues the comment `previous` opened.
@@ -385,7 +411,7 @@ fn marker(raw: &str) -> &'static str {
 /// A blank row inside the run is kept as an empty line, so a rule reading
 /// consecutive lines still sees the paragraph break the author wrote.
 /// Fence state opens and closes within the block, never across two.
-fn build_block(run: &[RawComment]) -> CommentBlock {
+fn build_block(run: &[RawComment], source: &str) -> CommentBlock {
     let mut lines: Vec<BlockLine> = Vec::new();
     let mut reading = Reading::default();
     for comment in run {
@@ -410,10 +436,12 @@ fn build_block(run: &[RawComment]) -> CommentBlock {
             });
         }
     }
+    let start = run.first().map(|comment| comment.start_byte);
     CommentBlock {
         line: run[0].line,
         column: run[0].column,
         lines,
+        is_file_head: start.is_some_and(|start| opens_file(source, start)),
     }
 }
 
@@ -931,5 +959,40 @@ fn f() {}
             "// Copyright 2026 the authors",
         );
         assert!(blocks[0].is_license());
+    }
+
+    // The header opens the file, after a shebang at most.
+    #[test]
+    fn a_license_header_opening_the_file_is_a_license() {
+        for source in [
+            "#!/usr/bin/env node\n// Copyright 2026 the authors\n// Kept words.",
+            "// Fixture library.\n// SPDX-License-Identifier: MIT",
+        ] {
+            let blocks = merge(line_comments_of(source), source);
+            assert!(!blocks.is_empty(), "{source}");
+            assert!(blocks.iter().all(CommentBlock::is_license), "{source}");
+        }
+        let source = "\n/*\n * Licensed to the Apache Software Foundation.\n */";
+        let header = RawComment {
+            start_byte: 1,
+            line: 2,
+            column: 1,
+            raw: source[1..].into(),
+            is_line: false,
+        };
+        assert!(merge(vec![header], source)[0].is_license());
+    }
+
+    // A marker lower down, or after code, exempts nothing.
+    #[test]
+    fn a_misplaced_license_marker_is_no_license() {
+        for source in [
+            "// Explains the module.\n// Copyright 2026 the authors",
+            "fn f() {}\n// Copyright 2026 the authors",
+            "fn f() {}\n// SPDX-License-Identifier: MIT",
+        ] {
+            let blocks = merge(line_comments_of(source), source);
+            assert!(!blocks.iter().any(CommentBlock::is_license), "{source}");
+        }
     }
 }

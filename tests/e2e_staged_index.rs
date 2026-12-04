@@ -2459,6 +2459,35 @@ fn a_change_beside_a_long_block_passes() {
     assert!(!verdict.out.contains(BLOCK_RULE), "{}", verdict.out);
 }
 
+/// A license marker the exemption reads.
+const MARKER_LINE: &str = "// Copyright 2026 the fixture authors, all rights reserved\n";
+
+// The marker opens no block, or no file.
+#[test]
+fn a_long_block_with_a_misplaced_license_marker_is_refused() {
+    let block = ts_block(6).replace(KEPT_CODE, "");
+    for after in [
+        format!("{block}{MARKER_LINE}{KEPT_CODE}"),
+        format!("{KEPT_CODE}{MARKER_LINE}{block}"),
+    ] {
+        staged_change("b.ts", KEPT_CODE, &after).assert_finding(BLOCK_RULE);
+    }
+}
+
+// A license header opening the file keeps its exemption.
+#[test]
+fn a_license_header_opening_the_file_passes() {
+    let block = ts_block(6).replace(KEPT_CODE, "");
+    for header in [
+        MARKER_LINE,
+        "// Fixture.\n// SPDX-License-Identifier: MIT\n",
+    ] {
+        let after = format!("{header}{block}{KEPT_CODE}");
+        let verdict = staged_change("b.ts", KEPT_CODE, &after);
+        assert!(!verdict.out.contains(BLOCK_RULE), "{}", verdict.out);
+    }
+}
+
 /// Block A of `a_lines` lines, `between`, then twelve-line block B.
 /// `b_first` opens B; code ends the module.
 fn two_blocks(a_lines: usize, between: &str, b_first: &str) -> String {
