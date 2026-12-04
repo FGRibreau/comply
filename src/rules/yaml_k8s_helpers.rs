@@ -17,98 +17,15 @@
 //! focused on the k8s semantics (is it a Deployment? does the container
 //! have a livenessProbe?) rather than AST mechanics.
 
-use std::any::Any;
 use std::cell::RefCell;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use tree_sitter::{Node, Tree};
 
-use crate::diagnostic::Diagnostic;
 use crate::files::Language;
-use crate::rules::backend::{AstCheck, Backend, CheckCtx, FindingScope, TextCheck};
 
-/// Backends judging a manifest written in YAML or in JSON.
-/// `scope` names the lines that can make a finding.
-#[must_use]
-pub fn manifest_backends<C: AstCheck + 'static>(
-    scope: FindingScope,
-    check: impl Fn() -> C,
-) -> Vec<(Language, Backend)> {
-    let manifest = || Manifest {
-        scope,
-        check: check(),
-    };
-    vec![
-        (Language::Yaml, Backend::TreeSitter(Box::new(manifest()))),
-        (
-            Language::Json,
-            Backend::Text(Box::new(JsonManifest(manifest()))),
-        ),
-    ]
-}
-
-/// A manifest check, with the scope of its findings.
-struct Manifest<C> {
-    scope: FindingScope,
-    check: C,
-}
-
-impl<C: AstCheck> AstCheck for Manifest<C> {
-    fn interested_kinds(&self) -> Option<&'static [&'static str]> {
-        self.check.interested_kinds()
-    }
-
-    fn prefilter(&self) -> Option<&'static [&'static str]> {
-        self.check.prefilter()
-    }
-
-    fn create_state(&self) -> Option<Box<dyn Any>> {
-        self.check.create_state()
-    }
-
-    fn visit_node(
-        &self,
-        node: Node,
-        ctx: &CheckCtx,
-        state: Option<&mut dyn Any>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        self.check.visit_node(node, ctx, state, diagnostics);
-    }
-
-    fn finish(
-        &self,
-        ctx: &CheckCtx,
-        state: Option<Box<dyn Any>>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        self.check.finish(ctx, state, diagnostics);
-    }
-
-    fn finding_scope(&self) -> Option<FindingScope> {
-        Some(self.scope)
-    }
-
-    fn check(&self, ctx: &CheckCtx, tree: &Tree) -> Vec<Diagnostic> {
-        self.check.check(ctx, tree)
-    }
-}
-
-/// A manifest check run on JSON through the YAML grammar.
-/// No substring prefilter: one misses a key written with escapes.
-struct JsonManifest<C>(C);
-
-impl<C: AstCheck> TextCheck for JsonManifest<C> {
-    fn finding_scope(&self) -> Option<FindingScope> {
-        self.0.finding_scope()
-    }
-
-    fn check(&self, ctx: &CheckCtx) -> Vec<Diagnostic> {
-        let tree = read_json(ctx.source).tree;
-        tree.map(|tree| self.0.check(ctx, &tree))
-            .unwrap_or_default()
-    }
-}
+/// The backends of the manifest rules.
+pub use crate::rules::manifest_backends::{manifest_backends, object_backends};
 
 /// `apiVersion` and `kind` of a manifest.
 pub type Identity = (String, String);
@@ -952,7 +869,7 @@ fn int_base(unsigned: &str) -> (u32, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::backend::ANY_KIND;
+    use crate::rules::backend::{ANY_KIND, AstCheck, Backend, FindingScope};
     use std::path::Path;
 
     /// Runs `check` on the top mapping of `yaml`'s one document.

@@ -40,6 +40,7 @@ pub mod identifier_words;
 pub mod jsdoc_helpers;
 pub mod jsdoc_text_helpers;
 pub mod jsx;
+pub mod manifest_backends;
 pub mod meta;
 pub mod meta_registry;
 pub mod module_system;

@@ -297,3 +297,63 @@ fn runtime_idiom_rules_are_opt_in_and_configurable() {
         "{configured}"
     );
 }
+
+/// A strategic merge patch: a Deployment holding only its changes.
+const DEPLOYMENT_PATCH: &str = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: prod}
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: web
+          resources: {requests: {cpu: 100m}}
+";
+
+/// How a real charts tree names such a patch.
+const PATCH_NAME: &str = "deployment-patch.yaml";
+
+/// Rules requiring fields the patch leaves out.
+const WHOLE_OBJECT_RULES: [&str; 3] = [
+    "[k8s-require-liveness-probe]",
+    "[k8s-require-run-as-non-root]",
+    "[k8s-require-read-only-root]",
+];
+
+// kubectl merges a patch into a live object.
+// So the fields it leaves out pass.
+#[test]
+fn a_patch_file_skips_the_rules_judging_whole_objects() {
+    let dir = tempfile::TempDir::new().unwrap();
+    common::without_type_aware_rules(dir.path());
+    for name in [PATCH_NAME, "patches/web.yaml", "deployment.yaml"] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, DEPLOYMENT_PATCH).unwrap();
+    }
+    let output = common::comply().arg(dir.path()).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for rule in WHOLE_OBJECT_RULES {
+        let flagged: Vec<&str> = stdout.lines().filter(|line| line.contains(rule)).collect();
+        let is_object_alone = flagged
+            .iter()
+            .all(|line| line.contains("/deployment.yaml:"));
+        assert!(!flagged.is_empty() && is_object_alone, "{rule}: {stdout}");
+    }
+}
+
+// A value a patch sets is judged as any value.
+#[test]
+fn a_patch_file_keeps_the_rules_judging_values() {
+    let privileged = DEPLOYMENT_PATCH.replace(
+        "resources: {requests: {cpu: 100m}}",
+        "securityContext: {privileged: true}",
+    );
+    let (_dir, path) = write_ts_file(PATCH_NAME, &privileged);
+    common::comply()
+        .arg(&path)
+        .assert()
+        .stdout(predicate::str::contains("[k8s-no-privileged-container]"));
+}
