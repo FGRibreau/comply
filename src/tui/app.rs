@@ -644,11 +644,7 @@ impl App {
         );
 
         if is_gui {
-            if let Err(e) = ProcessCommand::new(cmd)
-                .args(&editor_args)
-                .current_dir(&self.dir)
-                .spawn()
-            {
+            if let Err(e) = self.editor_command(cmd, &editor_args).spawn() {
                 self.status_message = Some(format!("cannot start {cmd}: {e}"));
             }
         } else {
@@ -656,11 +652,7 @@ impl App {
             let _ =
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen,);
 
-            if let Err(e) = ProcessCommand::new(cmd)
-                .args(&editor_args)
-                .current_dir(&self.dir)
-                .status()
-            {
+            if let Err(e) = self.editor_command(cmd, &editor_args).status() {
                 self.status_message = Some(format!("cannot start {cmd}: {e}"));
             }
 
@@ -669,6 +661,14 @@ impl App {
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen,);
             self.needs_redraw = true;
         }
+    }
+
+    /// The editor `cmd` with `args`, started in the user's directory.
+    /// The paths it gets are read from there.
+    fn editor_command(&self, cmd: &str, args: &[String]) -> ProcessCommand {
+        let mut command = ProcessCommand::new(cmd);
+        command.args(args).current_dir(&self.dir);
+        command
     }
 }
 
@@ -694,5 +694,26 @@ mod tests {
         };
         let app = App::new(vec![diag], FxHashMap::default(), PathBuf::from("sub"), dir);
         assert_eq!(app.display_path(&path), "x.ts");
+    }
+
+    /// The editor starts in the user's directory.
+    /// The scanned one differs, at the root and in `src`.
+    #[test]
+    fn the_editor_starts_in_the_users_directory() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let root = fixture.path().canonicalize().expect("canonical tempdir");
+        let src = root.join("src");
+        std::fs::create_dir(&src).expect("create src");
+        // `comply src` from the root, then `comply .` from `src`.
+        for (dir, scanned) in [(root, "src"), (src, ".")] {
+            let app = App::new(
+                Vec::new(),
+                FxHashMap::default(),
+                scanned.into(),
+                dir.clone(),
+            );
+            let command = app.editor_command("vi", &[]);
+            assert_eq!(command.get_current_dir(), Some(dir.as_path()));
+        }
     }
 }

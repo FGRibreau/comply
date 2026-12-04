@@ -1044,6 +1044,32 @@ fn staged_diff_only_in_a_subdirectory_keeps_the_staged_line() {
     assert!(found.contains(&staged), "{found:?}");
 }
 
+/// A cross-file finding stays, from `src`, under `--diff-only`.
+/// Its path must match the diff's repository-relative one.
+#[test]
+fn staged_diff_only_in_a_subdirectory_keeps_an_unused_file() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    // No `main`: a library is never checked by unused-file.
+    write_at(
+        &root,
+        "package.json",
+        r#"{"name":"fx","version":"1.0.0","private":true}"#,
+    );
+    write_at(&root, "src/index.ts", "export const a = 1;\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "first"]);
+    // Staged, and imported by nothing.
+    write_at(&root, "src/orphan.ts", "export const b = 2;\n");
+    git(&root, &["add", "-A"]);
+    let found = findings_from(&root, &root.join("src"), &["--staged", "--diff-only"]);
+    let orphan = ("src/orphan.ts".to_owned(), 1, "unused-file".to_owned());
+    assert!(found.contains(&orphan), "{found:?}");
+}
+
 /// Writes `content` at `path` under `root`, parents included.
 fn write_at(root: &std::path::Path, path: &str, content: &str) {
     let path = root.join(path);
