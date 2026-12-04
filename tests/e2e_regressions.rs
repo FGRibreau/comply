@@ -1116,7 +1116,7 @@ fn diff_only_drops_comment_copies_edited_alike() {
 }
 
 /// Two copies from their first line, edited alike.
-/// Shape of the no-clones finding at webstudio 1fd71f550.
+/// webstudio 1fd71f550 has this shape, but its copy grew.
 #[test]
 fn diff_only_drops_two_copies_edited_alike_from_their_first_line() {
     let copy = duplicated_module_8611();
@@ -1163,7 +1163,7 @@ fn diff_only_keeps_a_comment_copy_inserted_above_its_old_twin() {
 }
 
 /// Copies edited alike that gain one copied line.
-/// The copy grew.
+/// The copy grew, as at webstudio 1fd71f550.
 #[test]
 fn diff_only_keeps_copies_that_grew_alike() {
     let module = duplicated_module_8611();
