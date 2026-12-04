@@ -625,11 +625,10 @@ fn lint_one_file_with_dispatch(
     config: &Config,
     project: &ProjectCtx,
 ) -> Vec<Diagnostic> {
-    // Read into the worker's reusable String buffer instead of letting
-    // `fs::read_to_string` allocate a fresh one per file. `File::read_to_string`
-    // appends, so clear() first keeps capacity and just reuses the heap chunk.
+    // A disk read fills the worker's reused buffer.
+    // Clearing first keeps its capacity: reads append.
+    // A staged run copies the index text into it.
     worker.source_buf.clear();
-    // A staged run reads the index, not the disk.
     let read = crate::index_view::read_into(&file.path, &mut worker.source_buf);
     if let Err(failure) = read {
         if hides_findings(failure.kind(), file, ld) {

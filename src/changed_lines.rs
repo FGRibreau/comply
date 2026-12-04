@@ -701,18 +701,16 @@ fn parse_markers(listing: &[u8], prefix: &str) -> FxHashMap<PathBuf, BTreeSet<us
     out
 }
 
-/// Filter `diagnostics` in place, keeping only those that land on
-/// lines marked as changed. Clears the input if `changed` is empty.
+/// Keeps the findings [`diag_in_diff`] places in the change.
+/// An empty change keeps none.
 pub fn retain_in_diff(diagnostics: &mut Vec<Diagnostic>, changed: &ChangedLines) {
     diagnostics.retain(|d| diag_in_diff(d, changed));
 }
 
-/// Normalise a diagnostic's path to repo-relative form for lookup in
-/// the `ChangedLines` map. Git emits repo-relative paths; diagnostics
-/// may carry absolute paths (rules get a `&Path` that can be either), or
-/// paths relative to `base`, the directory git listed the scope from.
-/// Resolves the path against `base`, then strips `repo_root`.
-/// Otherwise returns the path unchanged.
+/// The repo-relative form of a diagnostic's path.
+/// [`ChangedLines`] keys its lines by that form.
+/// A relative path counts from `base`, where git listed.
+/// A path outside `repo_root` comes back unchanged.
 #[must_use]
 pub fn normalise_path(path: &Path, repo_root: &Path, base: &Path) -> PathBuf {
     crate::files::absolute(base, path)
