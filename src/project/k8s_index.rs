@@ -276,21 +276,89 @@ fn extract_source(
     if !is_candidate && memchr::memchr(b'\\', bytes).is_none() {
         return None;
     }
-    let tree = match language {
-        // kubectl reads JSON as the rules do.
-        Language::Json => y::read_json(source).tree?,
-        Language::Yaml => {
-            let grammar: tree_sitter::Language = tree_sitter_yaml::LANGUAGE.into();
-            parser.set_language(&grammar).ok()?;
-            parser.parse(bytes, None)?
-        }
-        _ => return None,
-    };
+    let tree = manifest_tree(parser, language, source)?;
     let mut extract = extract_from_tree(&tree, bytes);
     if is_kustomization {
         extract.patch_files = patch_files(&tree, bytes, path);
     }
     Some(extract)
+}
+
+/// The syntax tree of `source`, a manifest file in `language`.
+/// `None` for another language, or when parsing fails.
+fn manifest_tree(parser: &mut Parser, language: Language, source: &str) -> Option<Tree> {
+    match language {
+        // kubectl reads JSON as the rules do.
+        Language::Json => y::read_json(source).tree,
+        Language::Yaml => {
+            let grammar: tree_sitter::Language = tree_sitter_yaml::LANGUAGE.into();
+            parser.set_language(&grammar).ok()?;
+            parser.parse(source.as_bytes(), None)
+        }
+        Language::TypeScript
+        | Language::Tsx
+        | Language::JavaScript
+        | Language::Rust
+        | Language::Vue
+        | Language::Toml
+        | Language::Css
+        | Language::Dockerfile
+        | Language::Sql
+        | Language::Markdown
+        | Language::Html
+        | Language::Nginx => None,
+    }
+}
+
+/// A manifest object and the lines of its document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedObject {
+    /// Its kind.
+    pub kind: String,
+    /// Its namespace and name; `None` when it names none.
+    pub id: Option<(String, String)>,
+    /// The first line of its document, from 1.
+    pub first: usize,
+    /// The last line of its document.
+    pub last: usize,
+}
+
+/// The manifest objects of `source`, in order.
+/// `path` names the file, and so its language.
+/// A file that does not parse holds none.
+#[must_use]
+pub fn placed_objects(path: &Path, source: &str) -> Vec<PlacedObject> {
+    let language = Language::from_path(path).filter(|language| is_manifest_language(*language));
+    let tree = language.and_then(|language| manifest_tree(&mut Parser::new(), language, source));
+    let Some(tree) = tree else {
+        return Vec::new();
+    };
+    let bytes = source.as_bytes();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let documents = root.named_children(&mut cursor);
+    documents
+        .filter(|document| document.kind() == "document")
+        .filter_map(|document| {
+            let mapping = y::top_mapping_of_document(document)?;
+            let is_manifest = y::is_k8s_manifest_mapping(mapping, bytes);
+            let kind = y::manifest_kind(mapping, bytes).filter(|_| is_manifest)?;
+            let metadata = y::descend_mapping(mapping, bytes, &["metadata"]);
+            let name = metadata.and_then(|metadata| y::find_pair(metadata, bytes, "name"));
+            let name = name.and_then(|pair| y::pair_text(pair, bytes));
+            let id = name.map(|name| (namespace_of(mapping, bytes), name));
+            let (start, end) = (document.start_position(), document.end_position());
+            // A document ends where the next row starts.
+            let last = end.row.saturating_add(usize::from(end.column > 0));
+            let first = start.row.saturating_add(1);
+            Some(PlacedObject {
+                kind,
+                id,
+                first,
+                last: last.max(first),
+            })
+        })
+        .collect()
 }
 
 /// Whether kustomize reads the file at `path`.
@@ -395,6 +463,27 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    // Each document gives its object and its lines.
+    #[test]
+    fn placed_objects_span_their_documents() {
+        let source = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: a\n  \
+                      namespace: n\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  \
+                      labels: {}\n";
+        let objects = placed_objects(Path::new("r.yaml"), source);
+        let named = ("n".to_owned(), "a".to_owned());
+        let spans: Vec<_> = objects
+            .iter()
+            .map(|object| (object.kind.as_str(), object.id.clone(), object.last))
+            .collect();
+        assert_eq!(
+            spans,
+            [("ServiceAccount", Some(named), 5), ("Secret", None, 10)]
+        );
+        let starts: Vec<usize> = objects.iter().map(|object| object.first).collect();
+        assert!(matches!(starts.as_slice(), [1, 6 | 7]), "{starts:?}");
+        assert!(placed_objects(Path::new("r.toml"), source).is_empty());
+    }
 
     // An image is no index fact; a pod label is.
     #[test]

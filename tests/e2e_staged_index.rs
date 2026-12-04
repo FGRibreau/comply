@@ -1654,14 +1654,109 @@ fn an_empty_git_file_keeps_the_root_config() {
     gate(root).assert_finding("must be >= 5");
 }
 
-// A moved file adds each line it holds.
-#[test]
-fn a_moved_manifest_is_judged_whole() {
+// Debt a manifest already holds.
+// A document finding fails when its base object lacked it.
+
+/// The rule `BAD_CM` breaks second.
+const LABELS: &str = "k8s-require-standard-labels";
+
+/// A ServiceAccount `name` without standard labels.
+fn account(name: &str) -> String {
+    format!("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: {name}\n  namespace: prod\n")
+}
+
+/// Three bindings of `user`, the first one labelled.
+fn bindings(user: &str) -> String {
+    let binding = |role: &str| {
+        format!(
+            "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\n\
+             metadata:\n  name: {user}-{role}\nroleRef:\n  \
+             apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: {role}\n\
+             subjects:\n  - kind: User\n    name: {user}\n    \
+             apiGroup: rbac.authorization.k8s.io\n"
+        )
+    };
+    let all = ["pods-reader", "logs-reader", "events-reader"].map(binding);
+    let labels = "metadata:\n  labels:\n    app.kubernetes.io/name: rbac\n    \
+                  app.kubernetes.io/instance: rbac\n";
+    all.join("---\n").replacen("metadata:\n", labels, 1)
+}
+
+/// The gate once `from`, holding `before`, moves to `to`.
+/// `to` holds `after`.
+fn moved(from: &str, to: &str, before: &str, after: &str) -> Verdict {
     let dir = repo();
     let root = dir.path();
-    commit(root, &[("cm.yaml", BAD_CM)]);
-    git(root, &["mv", "cm.yaml", "moved.yaml"]);
-    gate(root).assert_finding(NAMESPACE);
+    commit(root, &[(from, before)]);
+    git(root, &["mv", from, to]);
+    stage(root, &[(to, after)]);
+    gate(root)
+}
+
+// A touched object keeps the findings its base held.
+// A changed line may not add one elsewhere in it.
+#[test]
+fn a_touched_object_keeps_its_debt_but_not_a_new_defect() {
+    let grown = format!("{BAD_CM}  c: d\n");
+    staged_change("cm.yaml", BAD_CM, &grown).assert_clear();
+    let unlabelled = GOOD_CM.replace("    app.kubernetes.io/instance: c\n", "");
+    staged_change("cm.yaml", GOOD_CM, &unlabelled).assert_finding(LABELS);
+}
+
+// A renamed object keeps the findings its base held.
+#[test]
+fn a_renamed_object_keeps_its_debt_but_not_a_new_defect() {
+    let base = account("kilian");
+    let renamed = account("killian");
+    staged_change("rbac.yaml", &base, &renamed).assert_clear();
+    let exposed = renamed.replace("  namespace: prod\n", "");
+    let verdict = staged_change("rbac.yaml", &base, &exposed);
+    verdict.assert_finding(NAMESPACE);
+    assert!(!verdict.out.contains(LABELS), "{}", verdict.out);
+}
+
+// An object no base object continues is judged whole.
+#[test]
+fn an_object_new_to_its_file_is_judged_whole() {
+    let base = account("a");
+    let grown = format!("{base}---\n{}", account("b"));
+    let verdict = staged_change("rbac.yaml", &base, &grown);
+    verdict.assert_finding(LABELS);
+    assert_eq!(verdict.out.matches(LABELS).count(), 1, "{}", verdict.out);
+}
+
+// A moved file keeps the findings of its source.
+// A defect added on the way fails.
+#[test]
+fn a_moved_manifest_keeps_its_debt_but_not_a_new_defect() {
+    moved("cm.yaml", "moved.yaml", BAD_CM, BAD_CM).assert_clear();
+    let unscoped = GOOD_CM.replace("  namespace: prod\n", "");
+    moved("cm.yaml", "moved.yaml", GOOD_CM, &unscoped).assert_finding(NAMESPACE);
+}
+
+// git renames the file, and each binding in it.
+#[test]
+fn bindings_of_a_renamed_file_keep_their_debt_but_not_a_new_defect() {
+    let (from, to) = ("rbac/kilian.yaml", "rbac/killian.yaml");
+    let base = bindings("kilian");
+    moved(from, to, &base, &bindings("killian")).assert_clear();
+    let unlabelled = bindings("killian").replacen("  labels:\n", "  tags:\n", 1);
+    let verdict = moved(from, to, &base, &unlabelled);
+    verdict.assert_finding(LABELS);
+    assert_eq!(verdict.out.matches(LABELS).count(), 1, "{}", verdict.out);
+}
+
+// Under half alike, git sees a new file. It is judged whole.
+#[test]
+fn a_file_mostly_rewritten_is_judged_whole() {
+    let entries = |value: &str| -> String {
+        (0..30)
+            .map(|key| format!("  k{key}: {value}{key}\n"))
+            .collect()
+    };
+    let file = |value: &str| format!("{}---\n{GOOD_CM}{}", account("a"), entries(value));
+    let verdict = moved("a.yaml", "b.yaml", &file("old"), &file("new"));
+    verdict.assert_finding(LABELS);
 }
 
 // A `.git` file naming no repository is no root.
@@ -1737,7 +1832,7 @@ fn a_kustomize_patch_is_known_from_the_index() {
     gate(root).assert_finding(NAMESPACE);
 }
 
-// The index adds a line to the namespace-less object.
+// The index drops the namespace, then adds a line.
 // The disk splits it into a document of its own.
 // That divergence is refused; set aside, the index decides.
 #[test]
@@ -1745,7 +1840,7 @@ fn the_document_markers_come_from_the_index() {
     let dir = repo();
     let root = dir.path();
     let labelled = GOOD_CM.replace("  namespace: prod\n", "");
-    commit(root, &[("cm.yaml", &labelled)]);
+    commit(root, &[("cm.yaml", GOOD_CM)]);
     stage(root, &[("cm.yaml", &format!("{labelled}  z: y\n"))]);
     write(root, "cm.yaml", &format!("{labelled}---\n  z: y\n"));
     gate(root).assert_refused("differs from the index");
@@ -1777,6 +1872,7 @@ fn a_replaced_blob_moves_no_added_line() {
     gate(root).assert_finding("sql-no-select-star");
 }
 
+// The judged revision drops the namespace and adds a line.
 // HEAD splits the added line into its own document.
 // A range judges its last revision, which the disk holds.
 #[test]
@@ -1784,7 +1880,7 @@ fn range_markers_come_from_the_judged_revision() {
     let dir = repo();
     let root = dir.path();
     let labelled = GOOD_CM.replace("  namespace: prod\n", "");
-    commit(root, &[("cm.yaml", &labelled)]);
+    commit(root, &[("cm.yaml", GOOD_CM)]);
     let from = git(root, &["rev-parse", "HEAD"]);
     let judged = format!("{labelled}  z: y\n");
     commit(root, &[("cm.yaml", &judged)]);

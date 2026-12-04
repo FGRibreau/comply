@@ -14,7 +14,7 @@
 //! It stays when the change touches what its scope names.
 
 use anyhow::Result;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 use crate::cli::ScanMode;
 use crate::diagnostic::Diagnostic;
 use crate::files::Language;
+use crate::project::k8s_index::{PlacedObject, placed_objects};
 use crate::rules::backend::{ANY_KIND, FindingScope};
 
 /// What the selected scan mode changed, per repo-relative file.
@@ -240,13 +241,19 @@ fn refuse_merge(sha: &str) -> Result<()> {
 /// They undo the config that reshapes hunks or their paths.
 /// A moved file shows each line it holds as added.
 const PATCH_FLAGS: &[&str] = &[
-    "--no-renames",
+    NO_RENAMES,
     "--unified=0",
     "--inter-hunk-context=0",
     "--no-color",
     "--src-prefix=a/",
     "--dst-prefix=b/",
 ];
+
+/// Shows a moved file as removed, then added.
+const NO_RENAMES: &str = "--no-renames";
+
+/// Flags that pair each renamed file with its source.
+const RENAMES: [&str; 2] = ["--find-renames", "--diff-filter=R"];
 
 /// Git, set to diff the scope of `mode` with `flags`.
 /// No external diff, text conversion, attribute or replacement hides content.
@@ -817,7 +824,9 @@ const FILE_RULE: &str = crate::rules::file_size_limit::META.id;
 
 /// Takes out the findings [`judge_measured`] decides.
 pub fn take_measured(diagnostics: &mut Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let is_measured = |diag: &Diagnostic| [BLOCK_RULE, FILE_RULE].contains(&diag.rule_id.as_ref());
+    let is_measured = |diag: &Diagnostic| {
+        [BLOCK_RULE, FILE_RULE].contains(&diag.rule_id.as_ref()) || is_document(diag)
+    };
     let (measured, kept) = std::mem::take(diagnostics)
         .into_iter()
         .partition(is_measured);
@@ -825,9 +834,15 @@ pub fn take_measured(diagnostics: &mut Vec<Diagnostic>) -> Vec<Diagnostic> {
     measured
 }
 
+/// Whether `diag` comes from a rule of document scope.
+fn is_document(diag: &Diagnostic) -> bool {
+    finding_scope(&diag.rule_id) == FindingScope::Document
+}
+
 /// The `measured` findings the change makes.
-/// A file finding stays when the file grew.
-/// A touched block stays when its linked blocks outgrew theirs.
+/// A file finding needs a grown file.
+/// A block must outgrow its linked blocks.
+/// A document finding needs fewer in its base object.
 pub fn judge_measured(
     mode: &ScanMode,
     top: &Path,
@@ -842,30 +857,61 @@ pub fn judge_measured(
         .iter()
         .map(|diag| diag.path.to_path_buf())
         .collect();
-    let mut base: FxHashMap<PathBuf, Vec<u8>> = base_files(mode, top, |path| paths.contains(path))?
+    let mut documented: FxHashMap<&Path, Vec<&Diagnostic>> = FxHashMap::default();
+    for diag in measured.iter().filter(|diag| is_document(diag)) {
+        documented.entry(diag.path.as_ref()).or_default().push(diag);
+    }
+    let renames = if documented.is_empty() {
+        Renames::default()
+    } else {
+        Renames::read(mode)?
+    };
+    let sources: BTreeSet<&Path> = paths.iter().map(|path| renames.source_of(path)).collect();
+    let base: FxHashMap<PathBuf, Vec<u8>> = base_files(mode, top, |path| sources.contains(path))?
         .into_iter()
         .collect();
+    let ids: FxHashSet<&str> = measured.iter().map(|diag| diag.rule_id.as_ref()).collect();
     let rules: Vec<crate::rules::RuleDef> = crate::rules::all_rule_defs()
         .into_iter()
-        .filter(|rule| rule.meta.id == BLOCK_RULE)
+        .filter(|rule| rule.meta.id != FILE_RULE && ids.contains(rule.meta.id))
         .collect();
     let mut sides: FxHashMap<PathBuf, Measured> = FxHashMap::default();
-    for path in paths {
-        let file = top.join(&path);
+    for path in &paths {
+        let source = renames.source_of(path);
+        let file = top.join(path);
         let before = base
-            .remove(&path)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            .get(source)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
         let now = crate::index_view::read_to_string(&file).ok();
-        let blocks_of = |text: Option<&str>| {
-            text.map_or_else(Vec::new, |text| over_budget(&file, text, &rules, config))
+        let lint = |at: &Path, text: Option<&str>| {
+            text.map_or_else(Vec::new, |text| lint_side(at, text, &rules, config))
         };
+        let now_found = lint(&file, now.as_deref());
+        let before_found = lint(&top.join(source), before.as_deref());
+        let objects = documented.get(path.as_path()).and_then(|found| {
+            let judged = Version {
+                path,
+                text: now.as_deref()?,
+                found: found.clone(),
+            };
+            let base = Version {
+                path: source,
+                text: before.as_deref()?,
+                found: before_found
+                    .iter()
+                    .filter(|diag| is_document(diag))
+                    .collect(),
+            };
+            Some(Objects::new(&judged, &base, renames.diff_of(path, changed)))
+        });
         let measured = Measured {
-            now_blocks: blocks_of(now.as_deref()),
-            before_blocks: blocks_of(before.as_deref()),
+            now_blocks: blocks_in(&now_found, now.as_deref()),
+            before_blocks: blocks_in(&before_found, before.as_deref()),
+            objects,
             now,
             before,
         };
-        sides.insert(path, measured);
+        sides.insert(path.clone(), measured);
     }
     Ok(measured
         .into_iter()
@@ -886,6 +932,8 @@ struct Measured {
     now_blocks: Vec<Block>,
     /// Over-budget blocks of the base.
     before_blocks: Vec<Block>,
+    /// Its manifest objects; `None` without document findings.
+    objects: Option<Objects>,
 }
 
 /// A block over budget.
@@ -901,6 +949,13 @@ struct Block {
 impl Measured {
     /// Whether the change makes `diag`.
     fn makes(&self, diag: &Diagnostic, changed: &ChangedLines) -> bool {
+        if is_document(diag) {
+            let is_known = self
+                .objects
+                .as_ref()
+                .is_some_and(|objects| objects.knows(diag));
+            return diag_in_diff(diag, changed) && !is_known;
+        }
         let (Some(now), Some(before)) = (&self.now, &self.before) else {
             // A new or unread file keeps its findings.
             return true;
@@ -944,6 +999,196 @@ impl Measured {
             _ => true,
         }
     }
+}
+
+/// One side of a file, as [`Objects`] reads it.
+struct Version<'a> {
+    /// The file, from the root; it names the language.
+    path: &'a Path,
+    /// Its text.
+    text: &'a str,
+    /// The document findings on it.
+    found: Vec<&'a Diagnostic>,
+}
+
+/// A judged file's manifest objects, paired with its base.
+struct Objects {
+    /// Objects of the judged text, in order.
+    now: Vec<PlacedObject>,
+    /// The base object each judged object continues.
+    counterparts: Vec<Option<usize>>,
+    /// Judged findings by object, rule and message.
+    now_counts: FxHashMap<FindingKey, usize>,
+    /// Base findings by object, rule and message.
+    before_counts: FxHashMap<FindingKey, usize>,
+}
+
+/// An object's index, a rule and a message.
+type FindingKey = (usize, String, String);
+
+impl Objects {
+    /// Pairs the objects of `judged` with those of `base`.
+    /// `diff` places the judged lines on the base.
+    fn new(judged: &Version, base: &Version, diff: &ChangedLines) -> Self {
+        let now = placed_objects(judged.path, judged.text);
+        let before = placed_objects(base.path, base.text);
+        let reach = |object: &PlacedObject| diff.base_lines(judged.path, object.first, object.last);
+        Self {
+            counterparts: counterparts(&now, &before, reach),
+            now_counts: counts(&judged.found, &now),
+            before_counts: counts(&base.found, &before),
+            now,
+        }
+    }
+
+    /// Whether the base object of `diag` held as many.
+    /// Like findings share its rule and message.
+    fn knows(&self, diag: &Diagnostic) -> bool {
+        let Some(object) = object_at(&self.now, diag.line) else {
+            return false;
+        };
+        let Some(Some(base)) = self.counterparts.get(object) else {
+            return false;
+        };
+        let count = |counts: &FxHashMap<FindingKey, usize>, index: usize| {
+            let key = (index, diag.rule_id.to_string(), diag.message.clone());
+            counts.get(&key).copied().unwrap_or(0)
+        };
+        count(&self.now_counts, object) <= count(&self.before_counts, *base)
+    }
+}
+
+/// The base object each of `now` continues, by index.
+/// Equal kind and name pair first.
+/// Else the lone same-kind base object its lines `reach`.
+fn counterparts(
+    now: &[PlacedObject],
+    before: &[PlacedObject],
+    reach: impl Fn(&PlacedObject) -> BTreeSet<usize>,
+) -> Vec<Option<usize>> {
+    let mut taken: FxHashSet<usize> = FxHashSet::default();
+    let mut paired: Vec<Option<usize>> = now
+        .iter()
+        .map(|object| {
+            let mut bases = before.iter().enumerate();
+            let (index, _) = bases
+                .find(|(index, base)| !taken.contains(index) && is_same_object(object, base))?;
+            taken.insert(index);
+            Some(index)
+        })
+        .collect();
+    let reached: Vec<Option<usize>> = now
+        .iter()
+        .zip(&paired)
+        .map(|(object, pair)| {
+            let lines = pair.is_none().then(|| reach(object))?;
+            let is_linked = |base: &PlacedObject| {
+                base.kind == object.kind && lines.range(base.first..=base.last).next().is_some()
+            };
+            let bases = before.iter().enumerate();
+            let mut linked =
+                bases.filter(|(index, base)| !taken.contains(index) && is_linked(base));
+            let (first, _) = linked.next()?;
+            linked.next().is_none().then_some(first)
+        })
+        .collect();
+    for (pair, base) in paired.iter_mut().zip(&reached) {
+        let is_alone = reached.iter().filter(|other| *other == base).count() == 1;
+        if base.is_some() && is_alone {
+            *pair = *base;
+        }
+    }
+    paired
+}
+
+/// Whether `object` and `base` name one object.
+/// An object without a name names none.
+fn is_same_object(object: &PlacedObject, base: &PlacedObject) -> bool {
+    let is_named = object.id.is_some();
+    is_named && (&object.kind, &object.id) == (&base.kind, &base.id)
+}
+
+/// Findings by object of `objects`, rule and message.
+/// A finding outside every object counts nowhere.
+fn counts(found: &[&Diagnostic], objects: &[PlacedObject]) -> FxHashMap<FindingKey, usize> {
+    let mut counts: FxHashMap<FindingKey, usize> = FxHashMap::default();
+    for diag in found {
+        let Some(object) = object_at(objects, diag.line) else {
+            continue;
+        };
+        let key = (object, diag.rule_id.to_string(), diag.message.clone());
+        let count = counts.entry(key).or_default();
+        *count = count.saturating_add(1);
+    }
+    counts
+}
+
+/// The index of the object whose document holds `line`.
+fn object_at(objects: &[PlacedObject], line: usize) -> Option<usize> {
+    objects
+        .iter()
+        .position(|object| (object.first..=object.last).contains(&line))
+}
+
+/// The files a change renames, with their sources.
+#[derive(Default)]
+struct Renames {
+    /// The base path of each renamed file.
+    sources: FxHashMap<PathBuf, PathBuf>,
+    /// The hunks of each renamed file against its source.
+    changed: ChangedLines,
+}
+
+impl Renames {
+    /// The files `mode` renames, as git pairs them.
+    fn read(mode: &ScanMode) -> Result<Self> {
+        let listing = [&["--name-status", "-z"][..], &RENAMES].concat();
+        let Some(mut cmd) = git_diff(mode, &listing) else {
+            return Ok(Self::default());
+        };
+        let sources = parse_renames(&run_git_diff(&mut cmd)?);
+        let patch: Vec<&str> = PATCH_FLAGS
+            .iter()
+            .copied()
+            .filter(|flag| *flag != NO_RENAMES)
+            .chain(RENAMES)
+            .collect();
+        let changed = match git_diff(mode, &patch) {
+            Some(mut cmd) if !sources.is_empty() => parse_unified_diff(&run_git_diff(&mut cmd)?),
+            Some(_) | None => ChangedLines::default(),
+        };
+        Ok(Self { sources, changed })
+    }
+
+    /// The base path of `path`: its source, or itself.
+    fn source_of<'p>(&'p self, path: &'p Path) -> &'p Path {
+        self.sources.get(path).map_or(path, PathBuf::as_path)
+    }
+
+    /// The diff placing the lines of `path` on its base.
+    fn diff_of<'c>(&'c self, path: &Path, changed: &'c ChangedLines) -> &'c ChangedLines {
+        if self.sources.contains_key(path) {
+            &self.changed
+        } else {
+            changed
+        }
+    }
+}
+
+/// The source of each file a `-z` name-status `listing` renames.
+fn parse_renames(listing: &[u8]) -> FxHashMap<PathBuf, PathBuf> {
+    let fields: Vec<&[u8]> = listing
+        .split(|&byte| byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    let (records, _) = fields.as_chunks::<3>();
+    records
+        .iter()
+        .filter_map(|[_, from, to]| {
+            let from = crate::index_view::path_of(from)?;
+            Some((crate::index_view::path_of(to)?, from))
+        })
+        .collect()
 }
 
 /// The new and base blocks linked to new block `start`.
@@ -993,29 +1238,37 @@ fn block_lines(diag: &Diagnostic, text: &str) -> (usize, usize) {
     (diag.line, diag.line.saturating_add(breaks))
 }
 
-/// The over-budget blocks of `text`, a side of `file`.
-/// Only the block `rules` run, without suppressions.
-fn over_budget(
+/// The findings `rules` make on `text`, a side of `file`.
+/// No suppression applies, and no project is read.
+fn lint_side(
     file: &Path,
     text: &str,
     rules: &[crate::rules::RuleDef],
     config: &crate::config::Config,
-) -> Vec<Block> {
+) -> Vec<Diagnostic> {
     let Some(language) = Language::from_path(file) else {
         return Vec::new();
     };
     let project = crate::project::ProjectCtx::empty();
     let dispatch = crate::engine::LangDispatch::build(rules, language, &project, config);
-    let found = crate::engine::lint_in_memory_with_dispatch(
+    crate::engine::lint_in_memory_with_dispatch(
         file,
         language,
         text,
         config,
         &dispatch,
         Some(&project),
-    );
+    )
+}
+
+/// The over-budget blocks among `found`, the findings on `text`.
+fn blocks_in(found: &[Diagnostic], text: Option<&str>) -> Vec<Block> {
+    let Some(text) = text else {
+        return Vec::new();
+    };
     found
         .iter()
+        .filter(|diag| diag.rule_id == BLOCK_RULE)
         .map(|diag| {
             let (first, last) = block_lines(diag, text);
             let words = crate::rules::comment_max_block_words::words_in(&diag.message);
@@ -1619,5 +1872,85 @@ diff --git a/x.rs b/x.rs
         assert!(touches(6, 7));
         assert!(!touches(6, 6));
         assert!(!touches(1, 1));
+    }
+
+    // Each rename record names its source.
+    #[test]
+    fn rename_records_name_each_source() {
+        let listing = b"\0R090\0rbac/a.yaml\0rbac/b.yaml\0R100\0x.yaml\0y/x.yaml\0";
+        let sources = parse_renames(listing);
+        let source = |path: &str| sources.get(Path::new(path)).cloned();
+        assert_eq!(source("rbac/b.yaml"), Some(PathBuf::from("rbac/a.yaml")));
+        assert_eq!(source("y/x.yaml"), Some(PathBuf::from("x.yaml")));
+        assert_eq!(sources.len(), 2);
+    }
+
+    /// An object of `kind` named `name`, spanning `first` to `last`.
+    fn placed(kind: &str, name: &str, first: usize, last: usize) -> PlacedObject {
+        let id = Some(("default".to_owned(), name.to_owned()));
+        let kind = kind.to_owned();
+        PlacedObject {
+            kind,
+            id,
+            first,
+            last,
+        }
+    }
+
+    // Names pair first; then lines pair one object to one.
+    #[test]
+    fn objects_pair_by_name_then_by_the_lines_they_keep() {
+        let before = [
+            placed("Secret", "t", 1, 5),
+            placed("Secret", "u", 6, 10),
+            placed("ServiceAccount", "a", 11, 15),
+        ];
+        let now = [
+            placed("ServiceAccount", "a", 1, 5),
+            placed("Secret", "t2", 6, 10),
+            placed("Secret", "v", 11, 15),
+            placed("ConfigMap", "c", 16, 20),
+        ];
+        // `t2` keeps lines of `t`. `v` keeps lines of `t` and `u`.
+        let reach = |object: &PlacedObject| match object.first {
+            6 => BTreeSet::from([2]),
+            11 => BTreeSet::from([3, 7]),
+            16 => BTreeSet::from([8]),
+            _ => BTreeSet::new(),
+        };
+        let paired = counterparts(&now, &before, reach);
+        assert_eq!(paired, [Some(2), Some(0), None, None]);
+        // Two objects keeping lines of one base object pair none.
+        let shared = |object: &PlacedObject| BTreeSet::from([object.first.min(4)]);
+        let paired = counterparts(&now[1..3], &before, shared);
+        assert_eq!(paired, [None, None]);
+    }
+
+    // Each finding of the base object excuses one finding.
+    #[test]
+    fn a_finding_its_base_object_held_is_known() {
+        let base = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: kilian\n\
+                    ---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n";
+        let judged = base.replace("kilian", "killian");
+        let patch = "+++ b/r.yaml\n@@ -4,1 +4,1 @@\n-  name: kilian\n+  name: killian\n";
+        let changed = parse_unified_diff(patch.as_bytes());
+        let found = |line: usize, message: &str| Diagnostic {
+            message: message.to_owned(),
+            ..finding("r.yaml", line, "k8s-require-standard-labels")
+        };
+        let now_found = [found(2, "labels"), found(7, "labels"), found(8, "labels")];
+        let base_found = [found(2, "labels"), found(7, "labels")];
+        fn side<'a>(text: &'a str, found: &'a [Diagnostic]) -> Version<'a> {
+            let path = Path::new("r.yaml");
+            let found = found.iter().collect();
+            Version { path, text, found }
+        }
+        let objects = Objects::new(
+            &side(&judged, &now_found),
+            &side(base, &base_found),
+            &changed,
+        );
+        let known: Vec<bool> = now_found.iter().map(|diag| objects.knows(diag)).collect();
+        assert_eq!(known, [true, false, false]);
     }
 }
