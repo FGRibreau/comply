@@ -2562,3 +2562,61 @@ fn a_file_over_its_limit_that_keeps_its_size_or_shrinks_passes() {
         assert!(!verdict.out.contains(SIZE_RULE), "{after}: {}", verdict.out);
     }
 }
+
+// git sees no line end at a lone CR.
+
+/// `text` with each LF turned into `end`.
+fn ended(text: &str, end: &str) -> String {
+    text.replace('\n', end)
+}
+
+// A long block is refused whatever ends its lines.
+#[test]
+fn a_long_block_is_refused_whatever_ends_its_lines() {
+    for end in ["\r\n", "\r"] {
+        let after = ended(&ts_block(6), end);
+        staged_change("b.ts", KEPT_CODE, &after).assert_finding(BLOCK_RULE);
+    }
+}
+
+// Labels after code stay apart, whatever ends their lines.
+#[test]
+fn labels_after_code_stay_apart_whatever_ends_their_lines() {
+    let labels: String = (0..6)
+        .map(|number| format!("export const k{number} = 1; // label {number} keeps more words\n"))
+        .collect();
+    for end in ["\n", "\r\n", "\r"] {
+        let verdict = staged_change("b.ts", KEPT_CODE, &ended(&labels, end));
+        assert!(
+            !verdict.out.contains(BLOCK_RULE),
+            "{end:?}: {}",
+            verdict.out
+        );
+    }
+}
+
+// A file over its limit fails, whatever its line ends.
+#[test]
+fn a_file_over_its_limit_is_refused_whatever_ends_its_lines() {
+    for end in ["\r\n", "\r"] {
+        let before = ended(&kept_lines(600), end);
+        let after = ended(&kept_lines(601), end);
+        staged_change("utils.ts", &before, &after).assert_finding(SIZE_RULE);
+        staged_change("utils.ts", KEPT_CODE, &after).assert_finding(SIZE_RULE);
+    }
+}
+
+// CRLF and LF give one line count.
+#[test]
+fn a_file_turned_to_crlf_keeps_its_line_count() {
+    let before = kept_lines(600);
+    let verdict = staged_change("utils.ts", &before, &ended(&before, "\r\n"));
+    assert!(!verdict.out.contains(SIZE_RULE), "{}", verdict.out);
+}
+
+// The engine caps a file whatever ends its lines.
+#[test]
+fn a_file_over_the_engine_cap_is_refused_whatever_ends_its_lines() {
+    let after = ended(&kept_lines(30_001), "\r");
+    staged_change("b.ts", KEPT_CODE, &after).assert_refused("-line cap");
+}

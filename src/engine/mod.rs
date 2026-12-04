@@ -424,7 +424,7 @@ fn dispatch_with_lang(
         return Ok(Vec::new());
     }
     // Past the cap, a file is refused, not passed.
-    let line_count = source.lines().count();
+    let line_count = crate::rules::file_size_limit::line_count(source);
     if line_count > ENGINE_MAX_FILE_LINES {
         anyhow::bail!(
             "{line_count} lines, over the {ENGINE_MAX_FILE_LINES}-line cap. \

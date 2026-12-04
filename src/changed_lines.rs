@@ -906,7 +906,8 @@ impl Measured {
             return true;
         };
         if diag.rule_id == FILE_RULE {
-            return now.lines().count() > before.lines().count();
+            let lines_of = crate::rules::file_size_limit::line_count;
+            return lines_of(now) > lines_of(before);
         }
         let path = diag.path.as_ref() as &Path;
         let (first, last) = block_lines(diag, now);

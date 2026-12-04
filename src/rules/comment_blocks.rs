@@ -107,6 +107,12 @@ impl CommentBlock {
 /// The tag naming a license by its SPDX identifier.
 const SPDX: &str = "spdx-license-identifier";
 
+/// Every end a language may give a row.
+const ROW_ENDS: [char; 4] = crate::rules::file_size_limit::ROW_ENDS;
+
+/// The row ends git reads as no line end.
+const LONE_ENDS: [char; 3] = ['\r', '\u{2028}', '\u{2029}'];
+
 /// True when `token` reads as a word of prose.
 ///
 /// A run of punctuation carries no prose: `«`, `»`, `—` and `───` are what
@@ -250,13 +256,21 @@ pub fn from_oxc(semantic: &oxc_semantic::Semantic<'_>, source: &str) -> Vec<RawC
 pub fn from_line_oriented_text(source: &str) -> Vec<RawComment> {
     let mut comments = Vec::new();
     let mut open_block = None;
-    let mut byte = 0;
-    for (offset, line) in source.lines().enumerate() {
-        open_block = match open_block {
-            Some(block) => extend_block(block, line, &mut comments),
-            None => open_comment(line, offset + 1, byte, &mut comments),
-        };
-        byte += line.len() + 1;
+    let mut byte = 0_usize;
+    for (offset, piece) in source.split_inclusive('\n').enumerate() {
+        let line = piece.trim_end_matches(['\n', '\r']);
+        let mut separator = "\n";
+        let mut start = byte;
+        for row in rows_in(line) {
+            let text = row.trim_end_matches(LONE_ENDS);
+            open_block = match open_block {
+                Some(block) => extend_block(block, separator, text, &mut comments),
+                None => open_comment(text, offset.saturating_add(1), start, &mut comments),
+            };
+            separator = row.get(text.len()..).unwrap_or_default();
+            start = start.saturating_add(row.len());
+        }
+        byte = byte.saturating_add(piece.len());
     }
     if let Some(unterminated) = open_block {
         comments.push(unterminated);
@@ -268,10 +282,11 @@ pub fn from_line_oriented_text(source: &str) -> Vec<RawComment> {
 /// The block is returned while it stays open, and pushed once it closes.
 fn extend_block(
     mut block: RawComment,
+    separator: &str,
     line: &str,
     comments: &mut Vec<RawComment>,
 ) -> Option<RawComment> {
-    block.raw.push('\n');
+    block.raw.push_str(separator);
     block.raw.push_str(line);
     if !line.contains("*/") {
         return Some(block);
@@ -316,10 +331,8 @@ fn open_comment(
 /// A `/* */` node becomes one block on its own.
 pub fn merge(mut comments: Vec<RawComment>, source: &str) -> Vec<CommentBlock> {
     comments.sort_by_key(|comment| comment.start_byte);
-    let blank_rows: Vec<bool> = source.lines().map(|row| row.trim().is_empty()).collect();
-
     comments
-        .chunk_by(|previous, next| continues_block(previous, next, &blank_rows, source))
+        .chunk_by(|previous, next| continues_block(previous, next, source))
         .map(|run| build_block(run, source))
         .collect()
 }
@@ -349,19 +362,45 @@ fn opens_file(source: &str, start_byte: usize) -> bool {
 /// code on its own line and ends with it, so a column of aligned labels is as
 /// many blocks as it has lines — not one paragraph with their texts glued
 /// together.
-fn continues_block(
-    previous: &RawComment,
-    next: &RawComment,
-    blank_rows: &[bool],
-    source: &str,
-) -> bool {
+fn continues_block(previous: &RawComment, next: &RawComment, source: &str) -> bool {
     previous.is_line
         && next.is_line
-        && next.column == previous.column
         && marker(&next.raw) == marker(&previous.raw)
-        && rows_between_are_blank(previous.line, next.line, blank_rows)
+        && is_aligned_below(previous, next, source)
         && !is_trailing(source, previous.start_byte)
         && !is_trailing(source, next.start_byte)
+}
+
+/// Whether `next` sits below `previous`, at its indent.
+/// Only blank space parts them.
+fn is_aligned_below(previous: &RawComment, next: &RawComment, source: &str) -> bool {
+    let end = previous.start_byte.saturating_add(previous.raw.len());
+    let span = source.get(previous.start_byte..next.start_byte);
+    let gap = source.get(end..next.start_byte);
+    let is_below = span.is_some_and(|text| text.contains(ROW_ENDS));
+    let is_blank = gap.is_some_and(|text| text.trim().is_empty());
+    let is_aligned = indent(source, previous.start_byte) == indent(source, next.start_byte);
+    is_below && is_blank && is_aligned
+}
+
+/// How many bytes precede `start_byte` on its row.
+fn indent(source: &str, start_byte: usize) -> Option<usize> {
+    row_before(source, start_byte).map(str::len)
+}
+
+/// The text before `start_byte` on its row.
+/// Any end a language reads ends the row.
+fn row_before(source: &str, start_byte: usize) -> Option<&str> {
+    source.get(..start_byte)?.rsplit(ROW_ENDS).next()
+}
+
+/// `line` split at each lone CR, LS or PS.
+/// An empty line is one empty row.
+fn rows_in(line: &str) -> Vec<&str> {
+    if line.is_empty() {
+        return vec![line];
+    }
+    line.split_inclusive(LONE_ENDS).collect()
 }
 
 /// True when something other than whitespace precedes `start_byte` on its row.
@@ -369,11 +408,7 @@ fn continues_block(
 /// it belongs to what precedes it, so it documents neither the row below it nor
 /// anything that follows it.
 pub fn is_trailing(source: &str, start_byte: usize) -> bool {
-    let Some(before) = source.get(..start_byte) else {
-        return false;
-    };
-    let row_start = before.rfind('\n').map_or(0, |newline| newline + 1);
-    !before[row_start..].trim().is_empty()
+    row_before(source, start_byte).is_some_and(|row| !row.trim().is_empty())
 }
 
 /// True when nothing but whitespace follows `end_byte` on its row — the mirror
@@ -385,14 +420,8 @@ pub fn closes_its_row(source: &str, end_byte: usize) -> bool {
     let Some(after) = source.get(end_byte..) else {
         return false;
     };
-    let row_end = after.find('\n').unwrap_or(after.len());
-    after[..row_end].trim().is_empty()
-}
-
-/// True when every row strictly between rows `previous` and `next` is blank.
-/// Rows that already follow each other have none, which holds vacuously.
-fn rows_between_are_blank(previous: usize, next: usize, blank_rows: &[bool]) -> bool {
-    next > previous && (previous + 1..next).all(|row| blank_rows.get(row - 1) == Some(&true))
+    let row = after.split(ROW_ENDS).next().unwrap_or_default();
+    row.trim().is_empty()
 }
 
 /// The comment marker opening `raw`, used to keep doc and note blocks apart.
@@ -579,24 +608,75 @@ mod tests {
         }
     }
 
-    /// Read the `//` comment of every row of `source`, positions included.
-    /// Lets a test state its case as the file a reader sees.
+    /// The `//` comment of every row of `source`, positions included.
+    /// Any row end ends one. Lines count LF only, as git does.
     fn line_comments_of(source: &str) -> Vec<RawComment> {
         let mut comments = Vec::new();
-        let mut byte = 0;
-        for (offset, row) in source.lines().enumerate() {
-            if let Some(column) = row.find("//") {
+        let mut byte = 0_usize;
+        for row in source.split_inclusive(ROW_ENDS) {
+            let text = row.trim_end_matches(ROW_ENDS);
+            if let Some(column) = text.find("//") {
                 comments.push(RawComment {
-                    start_byte: byte + column,
-                    line: offset + 1,
-                    column: column + 1,
-                    raw: row[column..].to_string(),
+                    start_byte: byte.saturating_add(column),
+                    line: source[..byte].matches('\n').count().saturating_add(1),
+                    column: column.saturating_add(1),
+                    raw: text[column..].to_string(),
                     is_line: true,
                 });
             }
-            byte += row.len() + 1;
+            byte = byte.saturating_add(row.len());
         }
         comments
+    }
+
+    /// The texts of the blocks `merge` finds in `source`.
+    fn block_texts(source: &str) -> Vec<String> {
+        let blocks = merge(line_comments_of(source), source);
+        blocks.iter().map(CommentBlock::text).collect()
+    }
+
+    // A lone CR ends a row; git sees one line.
+    #[test]
+    fn rows_a_lone_cr_ends_form_blocks_as_lf_rows_do() {
+        let source = "// one two\r// three four\rconst x = 1;\r// five";
+        assert_eq!(block_texts(source), ["one two three four", "five"]);
+        let labels = "let a = 1; // one\rlet b = 2; // two";
+        assert_eq!(block_texts(labels), ["one", "two"]);
+    }
+
+    // Same text, same blocks, whatever ends its rows.
+    #[test]
+    fn row_ends_never_change_the_blocks_or_the_line_count() {
+        const CODE_LINES: [&str; 6] = [
+            "// one two three",
+            "// four five",
+            "",
+            "const x = 1;",
+            "const y = 2; // six seven",
+            "    // eight nine",
+        ];
+        let mut cases: Vec<Vec<&str>> = vec![Vec::new()];
+        let mut frontier = cases.clone();
+        for _ in 0..4 {
+            frontier = frontier
+                .iter()
+                .flat_map(|picked| CODE_LINES.map(|row| [picked.as_slice(), &[row]].concat()))
+                .collect();
+            cases.extend(frontier.iter().cloned());
+        }
+        for picked in &cases {
+            for tail in ["", "\n"] {
+                let lf = format!("{}{tail}", picked.join("\n"));
+                let blocks = block_texts(&lf);
+                let lines = crate::rules::file_size_limit::line_count(&lf);
+                for end in ["\r\n", "\r"] {
+                    let other = lf.replace('\n', end);
+                    assert_eq!(block_texts(&other), blocks, "{other:?}");
+                    let count = crate::rules::file_size_limit::line_count(&other);
+                    assert_eq!(count, lines, "{other:?}");
+                }
+            }
+        }
     }
 
     #[test]
