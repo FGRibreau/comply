@@ -5069,6 +5069,9 @@ const ASSET_EXTS: &[&str] = &[
     "avif", "woff", "woff2", "ttf", "eot", "otf", "mp4", "webm", "mp3", "wav",
 ];
 
+/// Extensions a specifier may resolve to, in probe order.
+const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs", "vue"];
+
 /// True when `spec` names a non-script asset (stylesheet, image, font, media) by
 /// extension — a side-effect asset load, not a module resolved to compiled code.
 /// A Vite-style `?query`/`#hash` suffix (`./logo.svg?url`, `theme.css?inline`) is
@@ -5130,13 +5133,6 @@ fn subpath_import_target_path(dir: &Path, target: &str) -> PathBuf {
 }
 
 fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
-    const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs", "vue"];
-    // Declaration-only directory entries. TypeScript resolves `import './dir'`
-    // to `./dir/index.d.ts` when the directory holds only a declaration file.
-    // These never appear in `known` (`.d.*` files are excluded from the scan
-    // set), so they need an existence-only check rather than a `known` lookup.
-    const INDEX_DECL_FILES: &[&str] = &["index.d.ts", "index.d.mts", "index.d.cts"];
-
     // Explicit .d.* imports: existence-only check, no `known` membership required.
     // .d.ts files are intentionally excluded from the scan set but are valid import targets.
     if raw.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -5210,66 +5206,48 @@ fn probe_path(raw: &Path, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
         }
     }
 
+    probe_disk(raw, known_ext, known)
+}
+
+/// The syscall pass: the fast pass's candidates, resolved on disk.
+/// It finds what only a symlink reaches.
+fn probe_disk(raw: &Path, known_ext: Option<&str>, known: &FxHashSet<PathBuf>) -> Option<PathBuf> {
+    // A declaration-only `./dir` resolves to `./dir/index.d.ts`, as in TypeScript.
+    // `.d.*` files are never in `known`: existing is enough.
+    const INDEX_DECL_FILES: &[&str] = &["index.d.ts", "index.d.mts", "index.d.cts"];
+    let indexed = |candidate: &Path| {
+        std::fs::canonicalize(candidate)
+            .ok()
+            .filter(|c| known.contains(c))
+    };
     if let Some(ext) = known_ext {
-        if let Ok(c) = std::fs::canonicalize(raw)
-            && known.contains(&c)
-        {
-            return Some(c);
-        }
-        for ts_ext in ts_counterpart_exts(ext) {
-            if let Ok(c) = std::fs::canonicalize(raw.with_extension(ts_ext))
-                && known.contains(&c)
-            {
-                return Some(c);
-            }
-        }
-        return None;
+        return indexed(raw).or_else(|| {
+            ts_counterpart_exts(ext)
+                .iter()
+                .find_map(|ts_ext| indexed(&raw.with_extension(ts_ext)))
+        });
     }
-
-    // When the raw path already ends with an unknown "extension" component
-    // (e.g., `$cabinetId` in TanStack Router filenames like
-    // `cabinets_.$cabinetId`), `with_extension` would replace that segment
-    // and produce the wrong candidate (`cabinets_.tsx`).  Try appending the
-    // TS/JS extension to the full path first so that `./cabinets_.$cabinetId`
-    // resolves to `cabinets_.$cabinetId.tsx`.
-    let has_unknown_ext = raw.extension().is_some();
-    if has_unknown_ext {
-        for ext in EXTS {
-            if let Some(raw_str) = raw.to_str() {
-                let candidate = PathBuf::from(format!("{raw_str}.{ext}"));
-                if let Ok(c) = std::fs::canonicalize(&candidate)
-                    && known.contains(&c)
-                {
-                    return Some(c);
-                }
-            }
-        }
-    }
-
-    for ext in EXTS {
-        let candidate = raw.with_extension(ext);
-        if let Ok(c) = std::fs::canonicalize(&candidate)
-            && known.contains(&c)
-        {
-            return Some(c);
-        }
-    }
-    for ext in EXTS {
-        let candidate = raw.join(format!("index.{ext}"));
-        if let Ok(c) = std::fs::canonicalize(&candidate)
-            && known.contains(&c)
-        {
-            return Some(c);
-        }
-    }
-    // Declaration-only directory: `./dir` → `./dir/index.d.ts`. Existence-only,
-    // since `.d.*` files are not in `known`.
-    for decl in INDEX_DECL_FILES {
-        if let Ok(c) = std::fs::canonicalize(raw.join(decl)) {
-            return Some(c);
-        }
-    }
-    None
+    // An unknown extension may be part of the name: `cabinets_.$cabinetId`.
+    // `with_extension` would replace it, so appending comes first.
+    let appended = raw
+        .extension()
+        .and(raw.to_str())
+        .into_iter()
+        .flat_map(|raw_str| {
+            EXTS.iter()
+                .map(move |ext| PathBuf::from(format!("{raw_str}.{ext}")))
+        });
+    let replaced = EXTS.iter().map(|ext| raw.with_extension(ext));
+    let index_files = EXTS.iter().map(|ext| raw.join(format!("index.{ext}")));
+    appended
+        .chain(replaced)
+        .chain(index_files)
+        .find_map(|candidate| indexed(&candidate))
+        .or_else(|| {
+            INDEX_DECL_FILES
+                .iter()
+                .find_map(|decl| std::fs::canonicalize(raw.join(decl)).ok())
+        })
 }
 
 /// Resolve an extensionless import target to its declaration-file sibling
