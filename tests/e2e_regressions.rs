@@ -434,8 +434,10 @@ fn git_modes_refuse_a_working_directory_outside_the_work_tree() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains(
-            "the working directory is outside the repository",
-        ));
+            "error: the working directory is outside the repository",
+        ))
+        .stderr(predicate::str::contains("crashed unexpectedly").not())
+        .stderr(predicate::str::contains("github.com/rbaumier/comply/issues").not());
 }
 
 // A run below the root stays admitted.

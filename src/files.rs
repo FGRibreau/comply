@@ -206,6 +206,14 @@ pub fn is_javascript_source(path: &Path) -> bool {
     JS_EXTENSIONS.contains(&ext) || ext == "jsx"
 }
 
+/// A run the setup rules out.
+/// comply says why, without a bug report.
+#[derive(Debug, thiserror::Error)]
+pub enum UsageError {
+    #[error("the working directory is outside the repository")]
+    OutsideTheRepository,
+}
+
 /// Discover files to lint based on the resolved scan mode.
 #[must_use = "discovered files must be linted or the scan was wasted"]
 pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
@@ -238,7 +246,7 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
     // With `GIT_WORK_TREE` elsewhere, the tree may not hold this dir.
     // Git's paths then resolve nowhere, so refuse.
     if !cwd.starts_with(&top) {
-        bail!("the working directory is outside the repository");
+        return Err(UsageError::OutsideTheRepository.into());
     }
     // `git show` lists paths from the repository root, `git diff --relative`
     // from the working directory.

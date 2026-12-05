@@ -88,6 +88,13 @@ fn main() -> ExitCode {
 /// purpose and knows the remedy for, so it gets that remedy. Anything else is
 /// unexpected and asks for a bug report.
 fn failure_message(e: &anyhow::Error) -> String {
+    // Usage errors read like clap's, without a bug report.
+    if let Some(usage) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<files::UsageError>())
+    {
+        return format!("error: {usage}");
+    }
     match e
         .chain()
         .find_map(|cause| cause.downcast_ref::<toolchain::ToolchainError>())
