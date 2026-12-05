@@ -899,9 +899,11 @@ fn len_zero_findings(root: &std::path::Path, args: &[&str]) -> Vec<String> {
 #[test]
 fn a_loose_file_two_crates_include_is_linted_once() {
     let dir = crates_sharing_a_loose_file(LOOSE_LEN_ZERO);
-    let findings = len_zero_findings(dir.path(), &["."]);
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert!(findings[0].contains("x.rs"), "{findings:?}");
+    for path in [".", "shared"] {
+        let findings = len_zero_findings(dir.path(), &[path]);
+        assert_eq!(findings.len(), 1, "{path}: {findings:?}");
+        assert!(findings[0].contains("x.rs"), "{path}: {findings:?}");
+    }
 }
 
 #[test]
@@ -915,7 +917,11 @@ fn a_staged_loose_file_is_linted_under_the_crates_including_it() {
 
 #[test]
 fn fix_rewrites_a_loose_file_under_the_crates_including_it() {
-    for args in [&["--fix", "."][..], &["--staged", "--fix"]] {
+    for args in [
+        &["--fix", "."][..],
+        &["--fix", "shared"],
+        &["--staged", "--fix"],
+    ] {
         let dir = crates_sharing_a_loose_file(LOOSE_CLEAN);
         stage_loose_len_zero(dir.path());
         common::comply()

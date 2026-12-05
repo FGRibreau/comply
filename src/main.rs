@@ -709,7 +709,7 @@ fn lint_project(cli: &Cli) -> Result<bool> {
     // architectural diagnostics no fixer can address.
     if cli.fix {
         let t_fix = Instant::now();
-        let runs = fix::apply_fixes(&discovered, &config, &mode)?;
+        let runs = fix::apply_fixes(&discovered, &config)?;
         timings.fix = t_fix.elapsed();
         eprintln!("comply: ran {runs} fixer(s); re-linting");
     }
@@ -828,7 +828,7 @@ fn collect_all_diagnostics(
     // ProjectCtx when running a partial scan.
     let full_project_files: Vec<SourceFile>;
     let index_refs: Vec<&SourceFile> = if is_partial {
-        full_project_files = files::project_files(discovered)?;
+        full_project_files = files::project_files(discovered.first())?;
         full_project_files.iter().collect()
     } else {
         full_project_files = Vec::new();
@@ -1062,17 +1062,17 @@ fn lint_rust(
     type PhaseOut = (Result<Vec<Diagnostic>>, Duration);
 
     // Both place loose files in the crates including them.
-    let index = project.import_index();
+    let index = crate::runner_helpers::includers_index(rs_files)?;
     let clippy_phase = || -> PhaseOut {
         let t = Instant::now();
         (
-            clippy::lint_files(rs_files, config, is_partial, index),
+            clippy::lint_files(rs_files, config, is_partial, &index),
             t.elapsed(),
         )
     };
     let shear_phase = || -> PhaseOut {
         let t = Instant::now();
-        (cargo_shear::lint_files(rs_files, index), t.elapsed())
+        (cargo_shear::lint_files(rs_files, &index), t.elapsed())
     };
     let project2 = std::sync::Arc::clone(project);
     let engine_phase = || -> PhaseOut {

@@ -9,7 +9,6 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use crate::cli::ScanMode;
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::files::{Language, SourceFile};
@@ -21,8 +20,7 @@ use crate::rules::{
 /// Run every available auto-fixer on the discovered files. Returns
 /// the number of fixer invocations that exited successfully — useful
 /// for the caller's "comply: ran N fixers" status line.
-/// A git scope `mode` reads includers from the whole project.
-pub fn apply_fixes(discovered: &[SourceFile], config: &Config, mode: &ScanMode) -> Result<usize> {
+pub fn apply_fixes(discovered: &[SourceFile], config: &Config) -> Result<usize> {
     let mut runs: usize = 0;
     let ts_files: Vec<&SourceFile> = discovered
         .iter()
@@ -41,37 +39,11 @@ pub fn apply_fixes(discovered: &[SourceFile], config: &Config, mode: &ScanMode) 
     }
 
     if !rs_files.is_empty() && clippy_available() {
-        let index = includers_index(&rs_files, discovered, mode)?;
+        let index = crate::runner_helpers::includers_index(&rs_files)?;
         runs = runs.saturating_add(run_clippy_fix(&rs_files, config, &index)?);
     }
 
     Ok(runs)
-}
-
-/// The Rust `mod` graph placing loose files in their crates.
-/// Built only when a file has no `Cargo.toml` above it.
-fn includers_index(
-    rs_files: &[&SourceFile],
-    discovered: &[SourceFile],
-    mode: &ScanMode,
-) -> Result<ImportIndex> {
-    let is_loose =
-        |f: &&SourceFile| crate::runner_helpers::find_cargo_workspace_root(&f.path).is_none();
-    if !rs_files.iter().any(is_loose) {
-        return Ok(ImportIndex::default());
-    }
-    let walked;
-    let pool = if matches!(mode, ScanMode::All(_)) {
-        discovered
-    } else {
-        walked = crate::files::project_files(discovered)?;
-        walked.as_slice()
-    };
-    let rust: Vec<&SourceFile> = pool
-        .iter()
-        .filter(|f| f.language == Language::Rust)
-        .collect();
-    Ok(ImportIndex::build(&rust))
 }
 
 /// Rewrites copy typography findings on disk, then drops them.

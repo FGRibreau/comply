@@ -15,8 +15,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::Result;
 use rustc_hash::FxHashSet;
 
+use crate::files::{Language, SourceFile};
 use crate::project::ImportIndex;
 
 /// True if running `<cmd> <args...>` succeeds. Used by every runner's
@@ -97,6 +99,24 @@ pub fn cargo_homes(file: &Path, index: &ImportIndex) -> Vec<(PathBuf, PathBuf)> 
     homes
 }
 
+/// The Rust `mod` graph of the whole project around `rs_files`.
+/// [`cargo_homes`] reads loose files' includers from it.
+/// Empty when every file has a `Cargo.toml` above it.
+pub fn includers_index(rs_files: &[&SourceFile]) -> Result<ImportIndex> {
+    let Some(loose) = rs_files
+        .iter()
+        .find(|f| find_cargo_workspace_root(&f.path).is_none())
+    else {
+        return Ok(ImportIndex::default());
+    };
+    let project = crate::files::project_files(Some(loose))?;
+    let rust: Vec<&SourceFile> = project
+        .iter()
+        .filter(|f| f.language == Language::Rust)
+        .collect();
+    Ok(ImportIndex::build(&rust))
+}
+
 /// Cargo's package selection for a clippy run in `workspace`.
 /// Each anchor adds `-p <name>` for the package owning it.
 /// Falls back to `--workspace` when an anchor has no package.
@@ -135,7 +155,6 @@ fn owning_package(workspace: &Path, file: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::{Language, SourceFile};
 
     #[test]
     fn probe_unknown_binary_returns_false() {

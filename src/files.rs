@@ -244,13 +244,12 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
     Ok(drop_complyignored(files, &base, &top))
 }
 
-/// Every file of the project a partial scan touches.
-/// Its root is the nearest `package.json` above the first file.
+/// Every file of the project holding `first`.
+/// Its root is the nearest `package.json` above `first`.
 /// Without one, it is the nearest `.git`.
-pub fn project_files(discovered: &[SourceFile]) -> Result<Vec<SourceFile>> {
+pub fn project_files(first: Option<&SourceFile>) -> Result<Vec<SourceFile>> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let start = discovered
-        .first()
+    let start = first
         .map(|f| {
             let p = f.path.parent().unwrap_or(Path::new("."));
             if p.as_os_str().is_empty() { &cwd } else { p }
