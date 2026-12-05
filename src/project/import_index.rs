@@ -5354,29 +5354,30 @@ impl OxcPathResolver {
             FxHashMap::default();
 
         for path in known_paths {
-            let Some(mut dir) = path.parent() else {
+            let Some(start) = path.parent() else {
                 continue;
             };
-            loop {
-                if seen_dirs.contains(dir) {
-                    break;
-                }
-                seen_dirs.insert(dir.to_path_buf());
+            // Climb until a directory another path already visited.
+            let unseen = start
+                .ancestors()
+                .take_while(|dir| seen_dirs.insert(dir.to_path_buf()));
+            for dir in unseen {
                 let candidate = dir.join("tsconfig.json");
                 if candidate.exists() {
                     tsconfig_dirs.entry(dir.to_path_buf()).or_insert(candidate);
                 }
-                if let Some(pkg) = read_package_json(&dir.join("package.json")) {
-                    if let Some(name) = pkg.name {
-                        workspace_packages
-                            .entry(name)
-                            .or_insert_with(|| dir.to_path_buf());
-                    }
-                    if !pkg.subpath_import_targets.is_empty() {
-                        subpath_import_dirs
-                            .entry(dir.to_path_buf())
-                            .or_insert(pkg.subpath_import_targets);
-                    }
+                let (name, subpath_imports) = read_package_json(&dir.join("package.json"))
+                    .map(|pkg| (pkg.name, pkg.subpath_import_targets))
+                    .unwrap_or_default();
+                if let Some(name) = name {
+                    workspace_packages
+                        .entry(name)
+                        .or_insert_with(|| dir.to_path_buf());
+                }
+                if !subpath_imports.is_empty() {
+                    subpath_import_dirs
+                        .entry(dir.to_path_buf())
+                        .or_insert(subpath_imports);
                 }
                 if is_nuxt_dir(dir) {
                     nuxt_dirs.insert(dir.to_path_buf());
@@ -5384,8 +5385,6 @@ impl OxcPathResolver {
                 if is_vite_dir(dir) {
                     vite_dirs.insert(dir.to_path_buf());
                 }
-                let Some(parent) = dir.parent() else { break };
-                dir = parent;
             }
         }
 
@@ -5508,10 +5507,9 @@ impl OxcPathResolver {
         Self::read_path_aliases_rec(tsconfig_dir, tsconfig_path, 0)
     }
 
-    /// `read_path_aliases`, depth-bounded so following project `references` (and
-    /// a referenced config's own `references`) can never loop. Shares
-    /// `Tsconfig::load`'s `extends`/`references` recursion bound
-    /// ([`crate::project::TSCONFIG_MAX_DEPTH`]).
+    /// `read_path_aliases`, bounded in depth.
+    /// Following `references` chains can then never loop.
+    /// The bound is [`crate::project::TSCONFIG_MAX_DEPTH`], as in `Tsconfig::load`.
     fn read_path_aliases_rec(
         tsconfig_dir: &Path,
         tsconfig_path: &Path,
@@ -5524,10 +5522,9 @@ impl OxcPathResolver {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        // parse (not load_file) intentionally: extends-inherited paths
-        // would be resolved relative to the child dir, not the parent's.
-        // Each tsconfig in the tree gets its own resolver entry, so
-        // parent-defined aliases are handled by the parent's entry.
+        // `parse`, not `load_file`: `extends` is not followed.
+        // `load_file` would resolve inherited paths from the child's dir.
+        // Each tsconfig's own resolver entry holds its aliases.
         let tsconfig = match crate::project::Tsconfig::parse(&raw) {
             Some(t) => t,
             None => return Vec::new(),
@@ -5548,14 +5545,10 @@ impl OxcPathResolver {
             })
             .collect();
 
-        // Project references are separate compilation units, not inheritance: a
-        // create-vue "solution-style" root (`{ files: [], references: [...] }`)
-        // carries no `paths` of its own — the `@/*` alias lives in the referenced
-        // `tsconfig.app.json`. Union each referenced config's aliases in,
-        // resolved against THAT config's own dir/`baseUrl` (matching how
-        // TypeScript assigns a source file to its owning project). The referrer's
-        // own aliases win on key collision; a missing/unreadable reference is
-        // skipped, not fatal.
+        // A create-vue root only lists `references`, with no `paths`.
+        // Each reference adds its aliases.
+        // They resolve from that config's `baseUrl` or dir.
+        // The referrer's own aliases win a key clash.
         for reference in crate::project::tsconfig_reference_paths(&raw) {
             let ref_path = crate::project::resolve_reference(tsconfig_path, &reference);
             let Some(ref_dir) = ref_path.parent() else {
@@ -5617,10 +5610,8 @@ impl OxcPathResolver {
             return Some(resolved);
         }
 
-        // Cross-package workspace import by name: a bare specifier whose head is
-        // a sibling package's `name` resolves to that package's on-disk source,
-        // not its published `dist/` entry (which oxc would find but isn't in the
-        // indexed source set).
+        // A specifier naming a workspace sibling resolves to its source.
+        // Oxc would find its `dist/` entry, which is not indexed.
         if let Some(resolved) = self.resolve_workspace_package(specifier, known) {
             return Some(resolved);
         }
@@ -5633,11 +5624,10 @@ impl OxcPathResolver {
         known.contains(&canonical).then_some(canonical)
     }
 
-    /// Resolve a bare specifier that names a workspace sibling package to its
-    /// on-disk source entry. `motion-utils` → `<pkg-dir>/src/index.ts`;
-    /// `@scope/pkg/foo/bar` → the source file under `<pkg-dir>` for subpath
-    /// `foo/bar`. Returns `None` when the specifier matches no member or no
-    /// candidate source file exists in the indexed set.
+    /// The indexed source a workspace sibling's specifier names.
+    /// `motion-utils` gives `<pkg-dir>/src/index.ts`.
+    /// `@scope/pkg/foo/bar` gives subpath `foo/bar` under `<pkg-dir>`.
+    /// `None` when no member or indexed file matches.
     fn resolve_workspace_package(
         &self,
         specifier: &str,
@@ -5655,8 +5645,8 @@ impl OxcPathResolver {
                 continue;
             };
 
-            // Bare package name → the package's source index. A subpath →
-            // that path under the package dir (with or without a `src/` root).
+            // A bare name probes the package's source index.
+            // A subpath probes that path, with or without `src/`.
             let candidates: Vec<PathBuf> = if subpath.is_empty() {
                 vec![dir.join("src").join("index"), dir.join("index")]
             } else {
@@ -5681,14 +5671,10 @@ impl OxcPathResolver {
         })
     }
 
-    /// Resolve the static directory prefix of an alias-prefixed
-    /// `import.meta.glob` pattern (`@/directives`) to its on-disk base directory
-    /// (`<root>/src/directives`) through the same tsconfig-paths / framework
-    /// aliases as static-import resolution, so a glob's matched files are treated
-    /// as consumed exactly like the relative-pattern case. Returns the first
-    /// alias whose expansion is an existing directory (mirroring how
-    /// [`Self::resolve_alias`] selects the first alias whose expansion names a
-    /// real file); `None` when no alias maps the prefix to a directory.
+    /// The directory an aliased `import.meta.glob` prefix names.
+    /// `@/directives` gives `<root>/src/directives`, through the import aliases.
+    /// The first alias naming an existing directory wins.
+    /// `None` when no alias names a directory.
     fn resolve_alias_dir(&self, importer: &Path, prefix: &str) -> Option<PathBuf> {
         let entry = self
             .resolvers
@@ -5697,11 +5683,10 @@ impl OxcPathResolver {
         Self::expand_alias_targets(prefix, &entry.aliases).find(|dir| dir.is_dir())
     }
 
-    /// Expand `specifier` against each alias pattern in order, yielding the
-    /// target path with the matched wildcard suffix substituted in (`@/x` against
-    /// `@/*` → `<root>/src/*` yields `<root>/src/x`). No filesystem probing: the
-    /// caller decides whether the expansion should name a file (static import) or
-    /// a base directory (glob-import pattern).
+    /// Each alias target `specifier` expands to, in alias order.
+    /// The matched `*` suffix fills the target's `*`.
+    /// `@/x` against `@/*` → `<root>/src/*` gives `<root>/src/x`.
+    /// No disk access: the caller probes a file or directory.
     fn expand_alias_targets<'a>(
         specifier: &'a str,
         aliases: &'a [(String, Vec<PathBuf>)],
@@ -5729,7 +5714,7 @@ impl OxcPathResolver {
     }
 }
 
-// -------------------------- Rust extraction --------------------------
+// Rust extraction.
 
 /// Walk a parsed Rust source file and collect `pub` item exports, `use`
 /// declaration imports, and the names of file-backed submodules declared via
@@ -6091,25 +6076,23 @@ fn rust_scoped_segments_into(node: Node, source: &[u8], out: &mut Vec<String>) {
     }
 }
 
-// -------------------------- Rust module graph --------------------------
+// Rust module graph.
 
 /// Minimal module graph for resolving Rust `use` paths to files.
 ///
-/// We don't implement a full name resolver — just enough to answer "given the
-/// importing file and the path segments after `crate::` / `super::` / `self::`,
-/// which file in the input set (if any) defines the last segment?".
+/// It finds the indexed file defining a path's last segment.
+/// The path starts with `crate::`, `super::` or `self::`.
 #[derive(Debug, Default)]
 struct RustModuleGraph {
-    /// For each indexed `.rs` file, the crate root it belongs to (the nearest
-    /// `lib.rs` / `main.rs` ancestor).
+    /// Each indexed `.rs` file's crate root.
+    /// That is its nearest `lib.rs` or `main.rs` ancestor.
     crate_root: FxHashMap<PathBuf, PathBuf>,
     /// `(file, child_mod_name)` → resolved child file. Built from `pub mod foo;`
     /// declarations found during extraction.
     children: FxHashMap<(PathBuf, String), PathBuf>,
     /// Names of `mod foo;` declarations that matched no indexed file.
     unresolved_mod_names: FxHashSet<String>,
-    /// Directories a file with [`FileExtract::declares_opaque_mods`] loads
-    /// modules from.
+    /// Directories a file with [`FileExtract::declares_opaque_mods`] loads modules from.
     opaque_mod_dirs: FxHashSet<PathBuf>,
 }
 
@@ -6121,11 +6104,9 @@ impl RustModuleGraph {
             .map(|(p, _)| p)
             .collect();
 
-        // `declared_mods[parent_file]` lists every file-backed submodule the
-        // file declares via `mod foo;` — both `pub mod` and private `mod`. The
-        // private ones matter for reachability (a private `mod foo;` still pulls
-        // `foo.rs` into the crate) and let `use crate::foo::…` resolve through
-        // crate-internal modules regardless of their visibility.
+        // `declared_mods[parent_file]` lists the file's `mod foo;` submodules.
+        // A private `mod foo;` still pulls `foo.rs` into the crate.
+        // `use crate::foo::…` then resolves through private modules too.
         let mut declared_mods: FxHashMap<PathBuf, Vec<ModDecl>> = FxHashMap::default();
         for (path, extract) in per_file {
             if !matches!(path.extension().and_then(|e| e.to_str()), Some("rs")) {
@@ -6148,8 +6129,7 @@ impl RustModuleGraph {
             })
             .collect();
 
-        // For each rust file, find its owning crate root: the deepest crate
-        // root whose directory is an ancestor of the file.
+        // A file's crate root is the deepest one above it.
         let mut crate_root = FxHashMap::default();
         for f in &rust_files {
             let mut best: Option<&PathBuf> = None;
@@ -6170,8 +6150,8 @@ impl RustModuleGraph {
             }
         }
 
-        // Build children: for each file declaring `mod foo;`, probe its
-        // `#[path]`, else `foo.rs` / `foo/mod.rs` in its child search directory.
+        // Each `mod foo;` resolves to its `#[path]` when present.
+        // Otherwise it probes `foo.rs`, then `foo/mod.rs`, in `rust_child_search_dir`.
         let mut children = FxHashMap::default();
         let mut unresolved_mod_names = FxHashSet::default();
         for (parent_file, mods) in &declared_mods {
@@ -6216,11 +6196,9 @@ impl RustModuleGraph {
         }
     }
 
-    /// Module-inclusion edges: declaring file → the files it pulls in via
-    /// `mod foo;`. Reachability follows these so a crate root reaches every
-    /// `mod.rs` / submodule file in its module tree, even when no `use` ever
-    /// references them (the `mod foo;` declaration alone makes `foo` part of the
-    /// crate's compilation).
+    /// Module-inclusion edges: each file to the files it declares.
+    /// Reachability follows them to a crate root's whole module tree.
+    /// No `use` is needed: `mod foo;` alone compiles `foo`.
     fn mod_edges(&self) -> FxHashMap<PathBuf, Vec<PathBuf>> {
         let mut edges: FxHashMap<PathBuf, Vec<PathBuf>> = FxHashMap::default();
         for ((parent, _name), child) in &self.children {
@@ -6232,10 +6210,9 @@ impl RustModuleGraph {
         edges
     }
 
-    /// Resolve a Rust `use` specifier (e.g. `crate::a::b::Sym`, `super::X`,
-    /// `self::y::Z`, `std::io::Read`) to the file that defines the last
-    /// segment. Returns `None` for external crates or any segment that can't
-    /// be found in the module graph.
+    /// The file defining a `use` specifier's last segment.
+    /// `crate::a::b::Sym`, `super::X` and `self::y::Z` resolve.
+    /// `None` for an external crate or an unknown segment.
     fn resolve(&self, importer: &Path, specifier: &str) -> Option<PathBuf> {
         let mut segs: Vec<&str> = specifier.split("::").collect();
         if segs.len() < 2 {
@@ -6264,8 +6241,8 @@ impl RustModuleGraph {
             _ => return None, // external crate (`serde`, `std`, …)
         };
 
-        // All segments except the last are module steps; the last is the
-        // exported symbol name in the resolved file.
+        // Each segment but the last is a module step.
+        // The last one names the symbol in the resolved file.
         if segs.is_empty() {
             return None;
         }
@@ -6282,9 +6259,8 @@ impl RustModuleGraph {
         Some(current)
     }
 
-    /// Return the module file one level above `file`. `mod.rs` / crate roots
-    /// step up to their containing directory's module (the parent dir's
-    /// `mod.rs`, sibling `<dir>.rs` Rust 2018 file, or crate root).
+    /// The module file one level above `file`.
+    /// It is a `mod.rs`, a sibling `<dir>.rs`, or a crate root.
     fn parent_module(&self, file: &Path) -> Option<PathBuf> {
         // Crate roots have no parent module.
         if matches!(
@@ -6296,9 +6272,8 @@ impl RustModuleGraph {
         let parent_dir = file.parent()?;
 
         // `mod.rs` → the declaring file lives one directory higher.
-        // `x.rs` → the declaring file lives in the same directory (and the
-        // module `x` itself lives inside `x/` if any; that `x/` is not the
-        // declaring dir).
+        // `x.rs` → the declaring file lives in the same directory.
+        // A child `x/` holds `x`'s own modules, not its declarer.
         let (declaring_dir, sibling_name) =
             if file.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
                 (
@@ -6309,9 +6284,8 @@ impl RustModuleGraph {
                 (parent_dir, None)
             };
 
-        // Rust 2018: `foo/mod.rs` can also be declared by a sibling `foo.rs`
-        // at the grandparent level. Check that first, then the legacy `mod.rs`
-        // and crate-root candidates.
+        // Rust 2018: a sibling `foo.rs` may declare `foo/mod.rs`.
+        // It is tried first, then `mod.rs` and the crate roots.
         if let Some(name) = sibling_name {
             let candidate = declaring_dir.join(format!("{name}.rs"));
             if let Ok(c) = std::fs::canonicalize(&candidate) {
@@ -6325,8 +6299,7 @@ impl RustModuleGraph {
             }
         }
 
-        // For a file like `a/b.rs`, the declaring module is either
-        // `a/mod.rs` (already tried above) or the sibling `a.rs` next to `a/`.
+        // `a/b.rs` is declared by `a/mod.rs`, tried above, or by `a.rs`.
         if let Some(dir_name) = parent_dir.file_name().and_then(|n| n.to_str())
             && let Some(grandparent) = parent_dir.parent()
         {
