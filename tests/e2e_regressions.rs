@@ -953,6 +953,8 @@ fn a_staged_loose_file_runs_cargo_shear_on_the_crates_including_it() {
     )
     .unwrap();
     stage_loose_len_zero(root);
+    // `--staged` lints the index: stage the crate too.
+    git(root, &["add", "-A"]);
 
     common::comply()
         .current_dir(root)
