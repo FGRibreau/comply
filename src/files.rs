@@ -234,12 +234,18 @@ pub fn discover(mode: &ScanMode) -> Result<Vec<SourceFile>> {
         ScanMode::Range(from, to) => git_diff_files(&[from.as_str(), to.as_str()])?,
     };
     let top = git_toplevel(Path::new("."))?;
+    let cwd = working_directory()?;
+    // With `GIT_WORK_TREE` elsewhere, the tree may not hold this dir.
+    // Git's paths then resolve nowhere, so refuse.
+    if !cwd.starts_with(&top) {
+        bail!("the working directory is outside the repository");
+    }
     // `git show` lists paths from the repository root, `git diff --relative`
     // from the working directory.
     let base = if matches!(mode, ScanMode::Commit(_)) {
         top.clone()
     } else {
-        working_directory()?
+        cwd
     };
     Ok(drop_complyignored(files, &base, &top))
 }

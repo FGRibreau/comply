@@ -408,6 +408,52 @@ fn missing_type_aware_toolchain_is_an_instruction_not_a_crash_issue_8109() {
         .stderr(predicate::str::contains("github.com/rbaumier/comply/issues").not());
 }
 
+/// A repo staging `src/main.ts`, a twelve-word comment.
+fn repo_staging_a_long_comment() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir(root.join("src")).unwrap();
+    let comment = "// one two three four five six seven eight nine ten eleven twelve.\n";
+    fs::write(root.join("src/main.ts"), comment).unwrap();
+    git(root, &["add", "src/main.ts"]);
+    dir
+}
+
+// Git lists paths from the work tree.
+// From outside it, comply finds none of the files.
+#[test]
+fn git_modes_refuse_a_working_directory_outside_the_work_tree() {
+    let repo = repo_staging_a_long_comment();
+    let outside = TempDir::new().unwrap();
+    common::comply()
+        .current_dir(outside.path())
+        .env("GIT_DIR", repo.path().join(".git"))
+        .env("GIT_WORK_TREE", repo.path())
+        .arg("--staged")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "the working directory is outside the repository",
+        ));
+}
+
+// A run below the root stays admitted.
+#[test]
+fn git_modes_run_from_a_dir_of_a_work_tree_set_by_env() {
+    let repo = repo_staging_a_long_comment();
+    common::comply()
+        .current_dir(repo.path().join("src"))
+        .env("GIT_DIR", repo.path().join(".git"))
+        .env("GIT_WORK_TREE", repo.path())
+        .arg("--staged")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "main.ts:1:1: error [comment-max-words]",
+        ));
+}
+
 /// Enables the two opt-in French copy rules.
 const COPY_RULES_TOML: &str = "[rules.french-nbsp-before-punctuation]\ndisabled = false\n\
     [rules.copy-apostrophe-style]\ndisabled = false\n";
