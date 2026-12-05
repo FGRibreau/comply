@@ -1437,9 +1437,15 @@ fn lsp_reads_the_deps_tree_below_the_repo_like_the_cli() {
         dir.path(),
         [
             ("package.json", r#"{"name":"outer"}"#),
-            ("other/package.json", r#"{"name":"other","dependencies":{"left-pad":"1.0.0"}}"#),
+            (
+                "other/package.json",
+                r#"{"name":"other","dependencies":{"left-pad":"1.0.0"}}"#,
+            ),
             ("depot/package.json", r#"{"name":"app"}"#),
-            ("depot/src/a.ts", "import pad from 'left-pad';\nexport const x = pad;\n"),
+            (
+                "depot/src/a.ts",
+                "import pad from 'left-pad';\nexport const x = pad;\n",
+            ),
         ]
         .map(|(path, content)| (path.to_string(), content)),
     );
