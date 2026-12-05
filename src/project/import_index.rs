@@ -48,6 +48,7 @@
 //!   modules (`mod foo;`) participate in the module graph.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use oxc_resolver::{
@@ -340,7 +341,11 @@ pub struct ImportIndex {
     /// canonicalization already performed during extraction, so cross-file
     /// rules look up `ctx.path`'s canonical form with an O(1) map hit instead
     /// of a per-file `std::fs::canonicalize` syscall.
+    /// Keyed by [`lookup_key`], so each spelling finds its entry.
     canonical: FxHashMap<PathBuf, PathBuf>,
+    /// The build's working directory.
+    /// Relative raw paths start there.
+    cwd: PathBuf,
     /// Distinct importing files per exporting (canonical) path. Precomputed
     /// reverse edge of `imports` so `get_importers` / `importer_count` are
     /// O(1) lookups rather than a full scan of every file's imports.
@@ -436,12 +441,13 @@ impl ImportIndex {
 
         // Raw → canonical map, reusing the canonicalization extract_for already
         // did. Lets cross-file rules canonicalize `ctx.path` with a map hit.
+        let cwd = std::env::current_dir().unwrap_or_default();
         let mut canonical: FxHashMap<PathBuf, PathBuf> =
             FxHashMap::with_capacity_and_hasher(per_file_raw.len(), Default::default());
         let per_file: Vec<(PathBuf, FileExtract)> = per_file_raw
             .into_iter()
             .map(|(raw, canon, extract)| {
-                canonical.insert(raw, canon.clone());
+                canonical.insert(lookup_key(&cwd, &raw).into_owned(), canon.clone());
                 (canon, extract)
             })
             .collect();
@@ -750,6 +756,7 @@ impl ImportIndex {
             bare_specifiers,
             cycles,
             canonical,
+            cwd,
             importers,
             min_indexed,
             namespace_imported,
@@ -868,7 +875,7 @@ impl ImportIndex {
     /// single-file path and unit tests that construct `CheckCtx` by hand.
     #[must_use]
     pub fn canonical(&self, path: &Path) -> PathBuf {
-        if let Some(c) = self.canonical.get(path) {
+        if let Some(c) = self.canonical.get(lookup_key(&self.cwd, path).as_ref()) {
             return c.clone();
         }
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -884,8 +891,11 @@ impl ImportIndex {
     /// already-canonical path is itself the correct key, and a non-indexed path
     /// matches no entry either way. Unlike [`ImportIndex::canonical`] this never
     /// hits the filesystem, so it is safe on the per-node accessor hot path.
+    /// Git's spelling in a diff mode finds the key too.
     fn canonical_key<'a>(&'a self, path: &'a Path) -> &'a Path {
-        self.canonical.get(path).map_or(path, PathBuf::as_path)
+        self.canonical
+            .get(lookup_key(&self.cwd, path).as_ref())
+            .map_or(path, PathBuf::as_path)
     }
 
     /// Total number of indexed files — the denominator for ratio-based rules.
@@ -5047,6 +5057,22 @@ fn lexical_normalize(p: &Path) -> PathBuf {
     pb
 }
 
+/// The key of `path` in the raw → canonical map.
+/// Relative paths start at `cwd`.
+/// `.` and `..` resolve lexically.
+/// The walk spells `./src/a.ts`, git `src/a.ts`.
+fn lookup_key<'a>(cwd: &Path, path: &'a Path) -> Cow<'a, Path> {
+    let is_key = path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if is_key {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(lexical_normalize(&cwd.join(path)))
+    }
+}
+
 /// TypeScript source extensions to try when an import specifier carries a
 /// JS-family extension. TypeScript ESM (`"module": "NodeNext"` / `"ESNext"`)
 /// requires writing the emitted `.js` extension in specifiers even when the
@@ -6922,6 +6948,38 @@ mod tests {
         assert_eq!(index.get_imports(&canonical).len(), 1);
         // An unrelated, unindexed path stays empty.
         assert!(index.get_imports(Path::new("/abs/other.ts")).is_empty());
+    }
+
+    // The walk spells `./app/x.ts`; git spells `app/x.ts`.
+    // Each spelling finds the entry, without a syscall.
+    #[test]
+    fn accessors_resolve_every_spelling_of_a_discovered_file() {
+        let cwd = PathBuf::from("/abs");
+        let canonical = PathBuf::from("/real/app/x.ts");
+        let mut importers = FxHashMap::default();
+        importers.insert(canonical.clone(), vec![PathBuf::from("/real/app/y.ts")]);
+        let mut canonical_map = FxHashMap::default();
+        let walked = lookup_key(&cwd, Path::new("./app/x.ts")).into_owned();
+        canonical_map.insert(walked, canonical.clone());
+        let index = ImportIndex {
+            importers,
+            canonical: canonical_map,
+            cwd,
+            ..Default::default()
+        };
+        for spelling in [
+            "app/x.ts",
+            "./app/x.ts",
+            "/abs/app/x.ts",
+            "/abs/lib/../app/x.ts",
+        ] {
+            assert_eq!(index.importer_count(Path::new(spelling)), 1, "{spelling}");
+            assert_eq!(
+                index.canonical(Path::new(spelling)),
+                canonical,
+                "{spelling}"
+            );
+        }
     }
 
     #[test]

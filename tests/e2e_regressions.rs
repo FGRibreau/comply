@@ -331,6 +331,149 @@ fn undeclared_dependency_reports_once_per_import_site_at_the_import() {
         .stderr(predicate::str::contains("comply: 5 violations found"));
 }
 
+/// A repo whose last commit holds `committed`.
+/// Its index holds `staged` on top.
+fn repo_with_staged(committed: &[(&str, &str)], staged: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let write = |files: &[(&str, &str)]| {
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        git(root, &["add", "-A"]);
+    };
+    write(committed);
+    git(root, &["commit", "-qm", "base"]);
+    write(staged);
+    dir
+}
+
+/// `path:line` of each `rule` finding of a staged scan.
+fn staged_scan_hits(root: &std::path::Path, rule: &str) -> Vec<String> {
+    let out = common::comply()
+        .current_dir(root)
+        .args(["--staged", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let findings: Vec<serde_json::Value> =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    findings
+        .iter()
+        .filter(|f| f["ruleId"] == rule)
+        .map(|f| format!("{}:{}", f["path"].as_str().unwrap_or_default(), f["line"]))
+        .collect()
+}
+
+// A staged scan indexes the project from its root.
+// Each rule below finds the staged file in that index.
+#[test]
+fn data_clumps_reads_imported_signatures_in_a_staged_scan() {
+    let lib =
+        "export function draw(x: number, y: number, z: number): number {\n  return x + y + z;\n}\n";
+    let main = "import { draw } from \"./lib\";\n\n\
+                export function move(x: number, y: number, z: number): number {\n  return draw(x, y, z);\n}\n";
+    let dir = repo_with_staged(
+        &[
+            ("package.json", "{}\n"),
+            ("lib.ts", lib),
+            ("main.ts", "export {};\n"),
+        ],
+        &[("main.ts", main)],
+    );
+    assert_eq!(staged_scan_hits(dir.path(), "data-clumps"), ["main.ts:3"]);
+}
+
+#[test]
+fn arguments_order_reads_imported_parameters_in_a_staged_scan() {
+    let lib =
+        "export function span(start: number, end: number): number {\n  return end - start;\n}\n";
+    let main = "import { span } from \"./lib\";\n\n\
+                export function width(start: number, end: number): number {\n  return span(end, start);\n}\n";
+    let dir = repo_with_staged(
+        &[("package.json", "{}\n"), ("src/lib.ts", lib)],
+        &[("src/main.ts", main)],
+    );
+    assert_eq!(
+        staged_scan_hits(dir.path(), "arguments-order"),
+        ["src/main.ts:4"]
+    );
+}
+
+#[test]
+fn module_dependencies_reads_imports_in_a_staged_scan() {
+    let toml = "[rules.module-dependencies]\nroot = \"src\"\n\n\
+                [rules.module-dependencies.modules]\nfailure = []\nlanguage = []\n";
+    let dir = repo_with_staged(
+        &[
+            ("comply.toml", toml),
+            ("src/language/c.ts", "export const c = 1;\n"),
+        ],
+        &[(
+            "src/failure/a.ts",
+            "import { c } from \"../language/c\";\n\nexport const a = c;\n",
+        )],
+    );
+    assert_eq!(
+        staged_scan_hits(dir.path(), "module-dependencies"),
+        ["src/failure/a.ts:1"]
+    );
+}
+
+#[test]
+fn no_array_callback_reference_reads_imported_arity_in_a_staged_scan() {
+    let shortcut = "export const getShortcutKey = (shortcut: string): string => shortcut;\n";
+    let consumer = "import { getShortcutKey } from \"./shortcut\";\n\n\
+                    const keys: string[] = [];\n\
+                    export const out = keys.map(getShortcutKey);\n\
+                    export const nums = keys.map(parseInt);\n";
+    let dir = repo_with_staged(
+        &[("package.json", "{}\n"), ("src/shortcut.ts", shortcut)],
+        &[("src/consumer.ts", consumer)],
+    );
+    assert_eq!(
+        staged_scan_hits(dir.path(), "no-array-callback-reference"),
+        ["src/consumer.ts:5"]
+    );
+}
+
+#[test]
+fn no_common_grab_bag_counts_exports_in_a_staged_scan() {
+    let utils: String = (0..25)
+        .map(|i| format!("export const value{i} = {i};\n"))
+        .collect();
+    let dir = repo_with_staged(&[("package.json", "{}\n")], &[("src/utils.ts", &utils)]);
+    assert_eq!(
+        staged_scan_hits(dir.path(), "no-common-grab-bag"),
+        ["src/utils.ts:1"]
+    );
+}
+
+#[test]
+fn ts_no_restricted_imports_resolves_imports_in_a_staged_scan() {
+    let toml = "[[rules.ts-no-restricted-imports.entries]]\npattern = \"src/ui/collapsible\"\n";
+    let dir = repo_with_staged(
+        &[
+            ("package.json", "{}\n"),
+            ("comply.toml", toml),
+            ("src/ui/collapsible.ts", "export const C = 1;\n"),
+        ],
+        &[(
+            "src/pages/a.ts",
+            "import { C } from \"../ui/collapsible\";\n\nexport const a = C;\n",
+        )],
+    );
+    assert_eq!(
+        staged_scan_hits(dir.path(), "ts-no-restricted-imports"),
+        ["src/pages/a.ts:1"]
+    );
+}
+
 /// Run git in `dir` and fail the test with its stderr if it does not succeed.
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
