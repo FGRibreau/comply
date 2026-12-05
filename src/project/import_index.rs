@@ -9175,6 +9175,34 @@ mod tests {
         );
     }
 
+    /// A symlinked directory hides each target from the in-memory pass.
+    /// The disk pass resolves each candidate kind, in priority order.
+    #[cfg(unix)]
+    #[test]
+    fn probe_path_resolves_through_a_symlinked_directory() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        let indexed = ["a.ts", "b.ts", "c.ts", "c.$id.tsx", "m.ts", "e/index.ts"];
+        let declarations = ["e/index.d.ts", "types/index.d.ts"];
+        for file in indexed.iter().chain(&declarations) {
+            let path = real.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let known: FxHashSet<PathBuf> = indexed.iter().map(|file| real.join(file)).collect();
+        let probe = |spec: &str| probe_path(&link.join(spec), &known);
+
+        assert_eq!(probe("a.ts"), Some(real.join("a.ts")));
+        assert_eq!(probe("a.js"), Some(real.join("a.ts")));
+        assert_eq!(probe("m.mjs"), None);
+        assert_eq!(probe("b"), Some(real.join("b.ts")));
+        assert_eq!(probe("c.$id"), Some(real.join("c.$id.tsx")));
+        assert_eq!(probe("e"), Some(real.join("e/index.ts")));
+        assert_eq!(probe("types"), Some(real.join("types/index.d.ts")));
+    }
+
     #[test]
     fn stylesheet_side_effect_import_forms_no_cycle() {
         // Regression for #7410: the standard component layout — `<comp>/index.ts`
