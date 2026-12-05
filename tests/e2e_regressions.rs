@@ -1118,7 +1118,10 @@ fn repo_with_a_case_per_site() -> TempDir {
         "src/env.ts",
         "export const env = process.env.UNDECLARED_VAR;\n",
     );
-    write("src/esm/package.json", r#"{"name":"esm","version":"1.0.0"}"#);
+    write(
+        "src/esm/package.json",
+        r#"{"name":"esm","version":"1.0.0"}"#,
+    );
     write(
         "src/esm/alias.ts",
         "import { real } from \"@app/real\";\nexport const a = real;\n",
@@ -1168,8 +1171,14 @@ fn repo_with_a_case_per_site() -> TempDir {
         "src/app/other.ts",
         "console.log(\"loaded\");\nexport const o = 1;\n",
     );
-    write("src/ngpkg/package.json", r#"{"name":"ngpkg","version":"1.0.0"}"#);
-    write("src/ngpkg/BUILD.bazel", "ng_package(name = \"npm_package\")\n");
+    write(
+        "src/ngpkg/package.json",
+        r#"{"name":"ngpkg","version":"1.0.0"}"#,
+    );
+    write(
+        "src/ngpkg/BUILD.bazel",
+        "ng_package(name = \"npm_package\")\n",
+    );
     write("src/ngpkg/index.ts", "export const api = 1;\n");
     write("src/story/Button.stories.ts", "export const Story = 1;\n");
     write("src/story/helper.ts", dev_import);
@@ -1250,8 +1259,16 @@ const SITE_CASES: &[(&str, &str, bool)] = &[
     // is_ng_package_entry_file: a Bazel ng_package barrel.
     ("src/ngpkg/index.ts", "dead-export", false),
     // The package entry is exempt, another module is not.
-    ("src/app/index.ts", "no-side-effects-in-initialization", false),
-    ("src/app/other.ts", "no-side-effects-in-initialization", true),
+    (
+        "src/app/index.ts",
+        "no-side-effects-in-initialization",
+        false,
+    ),
+    (
+        "src/app/other.ts",
+        "no-side-effects-in-initialization",
+        true,
+    ),
     // is_route_component: a component under `views`.
     ("src/views/List.vue", "vue-url-state-for-filters", true),
     // require-path-exists: a missing module inside the project.
@@ -1261,12 +1278,24 @@ const SITE_CASES: &[(&str, &str, bool)] = &[
     // nearest_crate_root: one block in two crates.
     ("src/twin.rs", "no-clones", false),
     // declares_executable_at: an `[[example]]` target.
-    ("src/sub/ex.rs", "rust-box-dyn-error-without-send-sync", false),
+    (
+        "src/sub/ex.rs",
+        "rust-box-dyn-error-without-send-sync",
+        false,
+    ),
     // declares_target_at: no crate root declares it.
     ("src/orphan.rs", "rust-orphan-module", true),
     // is_cargo_test_target: flagged in the crate, exempt in tests.
-    ("src/crate_b/src/lib.rs", "rust-const-for-static-no-interior-mut", true),
-    ("src/crate_b/tests/it.rs", "rust-const-for-static-no-interior-mut", false),
+    (
+        "src/crate_b/src/lib.rs",
+        "rust-const-for-static-no-interior-mut",
+        true,
+    ),
+    (
+        "src/crate_b/tests/it.rs",
+        "rust-const-for-static-no-interior-mut",
+        false,
+    ),
     // The root manifest declares a dependency nothing imports.
     ("package.json", "unused-dependency", true),
     // A crate inside another crate is not a release root.
