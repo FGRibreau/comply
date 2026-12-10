@@ -18,11 +18,20 @@ use tree_sitter::Node;
 
 /// True if `node` is a `block_mapping` whose key set identifies it as a
 /// Kubernetes manifest (has both `apiVersion` and `kind` at the top level).
+/// A kubeconfig is client configuration, not a cluster resource.
 #[must_use]
 pub fn is_k8s_manifest_mapping(node: Node, source: &[u8]) -> bool {
     node.kind() == "block_mapping"
         && has_key(node, source, "apiVersion")
         && has_key(node, source, "kind")
+        && !is_kubeconfig(node, source)
+}
+
+/// A kubeconfig declares `apiVersion: v1` and `kind: Config`.
+fn is_kubeconfig(mapping: Node, source: &[u8]) -> bool {
+    let scalar =
+        |key: &str| find_pair(mapping, source, key).and_then(|p| pair_scalar_value(p, source));
+    scalar("kind").as_deref() == Some("Config") && scalar("apiVersion").as_deref() == Some("v1")
 }
 
 /// Return the `block_mapping` inside a `document` node (skipping the
@@ -211,3 +220,23 @@ pub fn containers_of_pod_spec<'t>(
     }
     out
 }
+
+/// Fake kubeconfig shared by the k8s rule tests.
+#[cfg(test)]
+pub const KUBECONFIG_FIXTURE: &str = "apiVersion: v1
+kind: Config
+clusters:
+- name: demo
+  cluster:
+    server: https://k8s.example.test:6443
+contexts:
+- name: demo
+  context:
+    cluster: demo
+    user: demo
+current-context: demo
+users:
+- name: demo
+  user:
+    username: demo
+";

@@ -98,6 +98,17 @@ mod tests {
     }
 
     #[test]
+    fn ignores_kubeconfig() {
+        assert!(run(y::KUBECONFIG_FIXTURE).is_empty());
+    }
+
+    #[test]
+    fn flags_configmap_without_namespace() {
+        let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\ndata: {}";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
     fn ignores_namespace_kind() {
         let yaml = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod";
         assert!(run(yaml).is_empty());

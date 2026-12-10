@@ -71,6 +71,21 @@ mod tests {
     }
 
     #[test]
+    fn judges_the_manifest_next_to_a_kubeconfig() {
+        let yaml = format!(
+            "{}---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\n",
+            y::KUBECONFIG_FIXTURE
+        );
+        assert_eq!(run(&yaml).len(), 1);
+    }
+
+    #[test]
+    fn flags_secret_without_labels() {
+        let yaml = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: creds\ntype: Opaque";
+        assert_eq!(run(yaml).len(), 1);
+    }
+
+    #[test]
     fn allows_full_labels() {
         let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\n  labels:\n    app.kubernetes.io/name: app\n    app.kubernetes.io/instance: app-prod";
         assert!(run(yaml).is_empty());
