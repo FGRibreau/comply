@@ -227,12 +227,15 @@ fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
     let Some(root) = ctx.project.project_root.as_deref() else {
         return false;
     };
-    let Some(manifest_dir) = ctx.path.parent() else {
+    // Diff modes list cwd-relative paths. The root is spelled otherwise.
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let manifest = std::fs::canonicalize(ctx.path).unwrap_or_else(|_| ctx.path.to_path_buf());
+    let Some(manifest_dir) = manifest.parent() else {
         return false;
     };
     let mut candidate: Option<&Path> = manifest_dir.parent();
     while let Some(directory) = candidate {
-        if !directory.starts_with(root) {
+        if !directory.starts_with(&root) {
             return false;
         }
         if directory.join("Cargo.toml").is_file() {
@@ -353,5 +356,38 @@ mod tests {
         project.project_root = Some(dir.path().to_path_buf());
         let ctx = CheckCtx::for_test_with_project(&member_manifest, source, &project);
         assert!(Check.check(&ctx).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_member_whose_path_spells_the_root_another_way() {
+        // Diff modes and symlinks spell one directory two ways.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let workspace = dir.path().canonicalize().expect("canonical workspace");
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[profile.release]\nlto = \"fat\"\ncodegen-units = 1\n",
+        )
+        .expect("write root manifest");
+        std::fs::create_dir_all(workspace.join("crates/member")).expect("create member dir");
+        let source = "[package]\nname = \"member\"\nversion = \"0.1.0\"\n";
+        std::fs::write(workspace.join("crates/member/Cargo.toml"), source)
+            .expect("write member manifest");
+        let links = tempfile::TempDir::new().expect("tempdir");
+        let alias = links.path().join("alias");
+        std::os::unix::fs::symlink(&workspace, &alias).expect("symlink workspace");
+
+        for (root, base) in [(&alias, &workspace), (&workspace, &alias)] {
+            let mut project = crate::project::ProjectCtx::default();
+            project.project_root = Some(root.clone());
+            let manifest = base.join("crates/member/Cargo.toml");
+            let ctx = CheckCtx::for_test_with_project(&manifest, source, &project);
+            assert!(
+                Check.check(&ctx).is_empty(),
+                "root {} flagged {}",
+                root.display(),
+                manifest.display()
+            );
+        }
     }
 }

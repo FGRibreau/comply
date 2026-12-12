@@ -1733,3 +1733,61 @@ fn the_verdict_does_not_depend_on_the_launch_directory() {
         );
     }
 }
+
+const LTO_WORKSPACE_ROOT: &str = "[workspace]\nmembers = [\"crates/*\"]\n\n\
+                                  [profile.release]\nlto = \"fat\"\ncodegen-units = 1\n";
+
+#[test]
+fn a_workspace_member_keeps_the_root_release_profile_in_every_scan_mode() {
+    // Diff modes list cwd-relative paths. The root is spelled otherwise.
+    let dir = tree(&[
+        ("Cargo.toml", LTO_WORKSPACE_ROOT),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "crates/lib/Cargo.toml",
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "workspace"]);
+    let mut app = fs::read_to_string(root.join("crates/app/Cargo.toml")).unwrap();
+    app.push_str("description = \"staged\"\n");
+    fs::write(root.join("crates/app/Cargo.toml"), app).unwrap();
+    git(root, &["add", "-A"]);
+    let mut lib = fs::read_to_string(root.join("crates/lib/Cargo.toml")).unwrap();
+    lib.push_str("description = \"unstaged\"\n");
+    fs::write(root.join("crates/lib/Cargo.toml"), lib).unwrap();
+
+    let member = root.join("crates/app");
+    let runs: [(&Path, &[&str]); 7] = [
+        (root, &["."]),
+        (root, &["--staged"]),
+        (root, &["--working-tree"]),
+        (root, &["--last-commit"]),
+        (root, &["--commit", "HEAD"]),
+        (root, &["--range", "HEAD~1", "HEAD"]),
+        (&member, &["--staged"]),
+    ];
+    for (cwd, args) in runs {
+        let stdout = lint_from(cwd, args);
+        // The member lacks `[lints]`: this proves the scan reached it.
+        assert!(
+            stdout.contains("[rust-workspace-lints-shared] member crate"),
+            "comply {args:?} from {} linted no member:\n{stdout}",
+            cwd.display()
+        );
+        assert!(
+            !stdout.contains("cargo-release-profile-lto"),
+            "comply {args:?} from {} took a member for the root:\n{stdout}",
+            cwd.display()
+        );
+    }
+}
