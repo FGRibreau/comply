@@ -29,10 +29,14 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.sql"), src))
+        recorded(
+            src,
+            Check.check(&CheckCtx::for_test(Path::new("t.sql"), src)),
+        )
     }
 
     #[test]
@@ -55,6 +59,6 @@ mod tests {
             crate::project::default_static_project_ctx(),
         );
         let ctx = CheckCtx::for_test_with_file(path, "TRUNCATE TABLE users;", &file);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(recorded(ctx.source, Check.check(&ctx)).is_empty());
     }
 }

@@ -42,6 +42,7 @@ mod tests {
     use crate::project::ProjectCtx;
     use crate::rules::backend::{CheckCtx, TextCheck};
     use crate::rules::file_ctx::FileCtx;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use tempfile::TempDir;
 
@@ -75,7 +76,7 @@ mod tests {
             file: &file_ctx,
             lang: Language::TypeScript,
         };
-        let diags = super::text::Check.check(&ctx);
+        let diags = recorded(ctx.source, super::text::Check.check(&ctx));
         (dir, diags)
     }
 

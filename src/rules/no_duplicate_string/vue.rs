@@ -93,6 +93,7 @@ impl AstCheck for Check {
 mod tests {
     use super::*;
     use crate::files::{Language, SourceFile};
+    use crate::rules::test_helpers::recorded;
     use std::path::PathBuf;
 
     fn run(source: &str) -> Vec<Diagnostic> {
@@ -105,9 +106,12 @@ mod tests {
             path: PathBuf::from("t.vue"),
             language: Language::Vue,
         };
-        Check.check(
-            &crate::rules::backend::CheckCtx::for_test(&file.path, source),
-            &tree,
+        recorded(
+            source,
+            Check.check(
+                &crate::rules::backend::CheckCtx::for_test(&file.path, source),
+                &tree,
+            ),
         )
     }
 

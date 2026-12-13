@@ -133,13 +133,17 @@ fn assigned_by_into(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(
-            Path::new("/app/migrations/003.sql"),
+        recorded(
             src,
-        ))
+            Check.check(&CheckCtx::for_test(
+                Path::new("/app/migrations/003.sql"),
+                src,
+            )),
+        )
     }
 
     fn checked_update(check: &str) -> String {

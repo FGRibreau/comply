@@ -324,6 +324,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
 
     fn run(src: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, src, "t.tsx")
@@ -451,7 +452,7 @@ mod tests {
             file,
             lang: Language::Tsx,
         };
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

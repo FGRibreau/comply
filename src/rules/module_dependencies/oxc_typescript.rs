@@ -131,6 +131,7 @@ mod tests {
     use crate::config::Config;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_semantic::SemanticBuilder;
@@ -174,7 +175,7 @@ mod tests {
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: Language::TypeScript,
         };
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     const MATRIX_HEADER: &str =

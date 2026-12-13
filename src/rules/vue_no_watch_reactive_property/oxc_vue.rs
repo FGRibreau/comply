@@ -329,6 +329,7 @@ mod tests {
     use crate::config::Config;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
+    use crate::rules::test_helpers::recorded;
     use std::path::PathBuf;
 
     /// Run the rule on `target_rel` inside a tempdir holding `files`, with a real
@@ -362,9 +363,12 @@ mod tests {
             .set_language(&tree_sitter_vue_updated::language())
             .expect("vue grammar");
         let tree = parser.parse(&source, None).expect("parse");
-        let diags = Check.check(
-            &CheckCtx::for_test_with_project(&canon, &source, &project),
-            &tree,
+        let diags = recorded(
+            &source,
+            Check.check(
+                &CheckCtx::for_test_with_project(&canon, &source, &project),
+                &tree,
+            ),
         );
         (dir, diags)
     }
@@ -377,7 +381,10 @@ mod tests {
             .expect("vue grammar");
         let tree = parser.parse(&source, None).expect("parse");
         let path = PathBuf::from("t.vue");
-        Check.check(&CheckCtx::for_test(&path, &source), &tree)
+        recorded(
+            &source,
+            Check.check(&CheckCtx::for_test(&path, &source), &tree),
+        )
     }
 
     // --- Properties of a proven reactive proxy still flag ---
@@ -953,7 +960,10 @@ mod tests {
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parse");
         let path = PathBuf::from("t.vue");
-        let diags = Check.check(&CheckCtx::for_test(&path, source), &tree);
+        let diags = recorded(
+            source,
+            Check.check(&CheckCtx::for_test(&path, source), &tree),
+        );
         assert_eq!((diags[0].line, diags[0].column), (8, 5));
     }
 

@@ -249,6 +249,7 @@ fn bound_as_named_vmodel(src: &str, name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::rules::file_ctx::{FileCtx, PathSegments};
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(src: &str) -> Vec<Diagnostic> {
@@ -256,7 +257,7 @@ mod tests {
     }
 
     fn run_at(path: &str, src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), src))
+        recorded(src, Check.check(&CheckCtx::for_test(Path::new(path), src)))
     }
 
     #[test]
@@ -359,8 +360,15 @@ mod tests {
             ..FileCtx::default()
         };
         assert!(
-            Check.check(&CheckCtx::for_test_with_file(path, "const page = ref(1)", &file))
-                .is_empty()
+            recorded(
+                "const page = ref(1)",
+                Check.check(&CheckCtx::for_test_with_file(
+                    path,
+                    "const page = ref(1)",
+                    &file
+                ))
+            )
+            .is_empty()
         );
     }
 

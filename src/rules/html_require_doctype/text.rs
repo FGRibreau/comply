@@ -50,10 +50,14 @@ fn starts_with_doctype(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(name: &str, source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(name), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new(name), source)),
+        )
     }
 
     #[test]

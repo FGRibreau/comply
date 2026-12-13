@@ -49,12 +49,13 @@ impl TextCheck for Check {
 mod tests {
     use super::*;
     use crate::rules::backend::CheckCtx;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
         let path = Path::new("t.css");
         let ctx = CheckCtx::for_test(path, source);
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     #[test]

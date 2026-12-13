@@ -105,6 +105,7 @@ fn has_eslint_plugin_shape(expr: &Expression) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -125,7 +126,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     // Regression #2288: an eslint-plugin entry (identified by package name)

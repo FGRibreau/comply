@@ -338,6 +338,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 mod tests {
     use super::*;
     use crate::project::{Framework, ProjectCtx};
+    use crate::rules::test_helpers::recorded;
 
     fn run(source: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, source, "t.tsx")
@@ -629,7 +630,7 @@ export const loader = async () => {};
         let semantic =
             oxc_semantic::SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]
@@ -790,7 +791,7 @@ export const helper = () => {};
         let semantic =
             oxc_semantic::SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_full(&canon, source, &project, &file);
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

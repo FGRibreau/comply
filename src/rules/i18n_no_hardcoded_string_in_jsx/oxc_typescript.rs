@@ -102,6 +102,7 @@ mod tests {
     use crate::diagnostic::Diagnostic;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use tempfile::TempDir;
 
@@ -132,7 +133,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, SourceType::tsx()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

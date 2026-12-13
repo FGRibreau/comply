@@ -142,6 +142,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::rules::backend::CheckCtx;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_span::SourceType;
@@ -174,7 +175,7 @@ mod tests {
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: crate::files::Language::TypeScript,
         };
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

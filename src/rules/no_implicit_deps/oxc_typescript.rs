@@ -416,6 +416,7 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -443,7 +444,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     // Regression for issue #828: workspace package imports dep listed only in root.
@@ -1726,7 +1727,7 @@ export default {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     // Regression #1797: pnpm monorepos (wagmi) declare members in

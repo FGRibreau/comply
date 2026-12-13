@@ -71,6 +71,7 @@ mod tests {
     use super::*;
     use crate::rules::backend::CheckCtx;
     use crate::rules::file_ctx::FileCtx;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -89,7 +90,7 @@ mod tests {
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let file = FileCtx::default();
         let ctx = CheckCtx::for_test_full(Path::new(path), source, project, &file);
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

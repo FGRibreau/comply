@@ -263,6 +263,7 @@ mod tests {
     use crate::project::ProjectCtx;
     use crate::rules::backend::CheckCtx;
     use crate::rules::file_ctx::FileCtx;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -314,7 +315,7 @@ mod tests {
                 check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     #[test]

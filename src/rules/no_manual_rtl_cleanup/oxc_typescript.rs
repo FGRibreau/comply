@@ -94,6 +94,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -127,7 +128,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     const VITEST_PKG: &str = r#"{"name":"app","devDependencies":{"vitest":"^1"}}"#;

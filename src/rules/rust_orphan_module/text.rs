@@ -79,6 +79,7 @@ mod tests {
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
     use crate::rules::file_ctx::default_static_file_ctx;
+    use crate::rules::test_helpers::recorded;
 
     const CARGO_TOML: &str = "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
@@ -102,7 +103,7 @@ mod tests {
         let mut flagged = Vec::new();
         for (file, &(rel, src)) in sources.iter().zip(files) {
             let ctx = CheckCtx::for_test_full(&file.path, src, &project, default_static_file_ctx());
-            if !Check.check(&ctx).is_empty() {
+            if !recorded(ctx.source, Check.check(&ctx)).is_empty() {
                 let canonical = file.path.canonicalize().unwrap();
                 assert_eq!(canonical.strip_prefix(&root).unwrap(), Path::new(rel));
                 flagged.push(rel.to_owned());

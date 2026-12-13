@@ -77,6 +77,7 @@ impl OxcCheck for Check {
 mod tests {
     use super::*;
     use crate::rules::backend::OxcCheck;
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -95,7 +96,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     // Regression for issue #1072: `.spec.` benchmark imports in a `*-perf-tests`

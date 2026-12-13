@@ -646,6 +646,7 @@ mod tests {
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
     use crate::rules::file_ctx::FileCtx;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -681,7 +682,7 @@ mod tests {
             project: &project,
             file: &file_ctx, lang: crate::files::Language::TypeScript,
         };
-        let diags = Check.check(&ctx);
+        let diags = recorded(ctx.source, Check.check(&ctx));
         (dir, diags)
     }
 

@@ -6,6 +6,7 @@
 #![cfg(test)]
 
 use crate::diagnostic::Diagnostic;
+use crate::rules::test_helpers::recorded;
 
 fn run_vue(body: &str) -> Vec<Diagnostic> {
     let mut parser = tree_sitter::Parser::new();
@@ -17,7 +18,7 @@ fn run_vue(body: &str) -> Vec<Diagnostic> {
     let path = std::path::PathBuf::from("t.vue");
     let ctx = crate::rules::backend::CheckCtx::for_test(&path, &src);
     use crate::rules::backend::AstCheck;
-    super::vue::Check.check(&ctx, &tree)
+    recorded(ctx.source, super::vue::Check.check(&ctx, &tree))
 }
 
 fn run_oxc(src: &str) -> Vec<Diagnostic> {

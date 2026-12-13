@@ -53,6 +53,7 @@ crate::ast_check! { on ["call_expression"] => |node, source, ctx, diagnostics|
 mod tests {
     use super::*;
     use crate::rules::backend::CheckCtx;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run_with_path(source: &str, path: &str) -> Vec<Diagnostic> {
@@ -64,7 +65,10 @@ mod tests {
             .parse(source, None)
             .expect("parser should produce a tree");
         use crate::rules::backend::AstCheck;
-        Check.check(&CheckCtx::for_test(Path::new(path), source), &tree)
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new(path), source), &tree),
+        )
     }
 
     #[test]

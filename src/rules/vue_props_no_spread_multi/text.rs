@@ -36,10 +36,14 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("c.vue"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("c.vue"), source)),
+        )
     }
 
     #[test]
@@ -56,10 +60,13 @@ mod tests {
 
     #[test]
     fn skips_non_vue() {
-        let d = Check.check(&CheckCtx::for_test(
-            Path::new("f.ts"),
+        let d = recorded(
             "<div v-bind=\"a\" v-bind=\"b\"></div>",
-        ));
+            Check.check(&CheckCtx::for_test(
+                Path::new("f.ts"),
+                "<div v-bind=\"a\" v-bind=\"b\"></div>",
+            )),
+        );
         assert!(d.is_empty());
     }
 }

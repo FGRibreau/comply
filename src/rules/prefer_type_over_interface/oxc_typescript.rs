@@ -164,6 +164,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
 
     fn run_on(source: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, source, "t.ts")
@@ -199,7 +200,7 @@ mod tests {
         let parse_ret = OxcParser::new(&allocator, source, SourceType::ts()).parse();
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let ctx = CheckCtx::for_test_with_project(&canon, source, &project);
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     // Issue #1886: redux-toolkit's public-API interfaces in a library package.

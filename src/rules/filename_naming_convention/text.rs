@@ -505,10 +505,11 @@ mod tests {
     use super::*;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(path: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), ""))
+        recorded("", Check.check(&CheckCtx::for_test(Path::new(path), "")))
     }
 
     /// Build a `ProjectCtx` whose TS/JS file set is `stems` (each `<stem>.ts`
@@ -529,7 +530,14 @@ mod tests {
         }
         let refs: Vec<&SourceFile> = source_files.iter().collect();
         let project = ProjectCtx::for_test_with_files(&refs);
-        Check.check(&CheckCtx::for_test_with_project(Path::new(target), "", &project))
+        recorded(
+            "",
+            Check.check(&CheckCtx::for_test_with_project(
+                Path::new(target),
+                "",
+                &project,
+            )),
+        )
     }
 
     #[test]

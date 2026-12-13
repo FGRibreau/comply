@@ -101,6 +101,7 @@ crate::ast_check! { on ["macro_invocation"] => |node, source, ctx, diagnostics|
 mod tests {
     use super::*;
     use crate::rules::backend::AstCheck;
+    use crate::rules::test_helpers::recorded;
 
     fn run_path(path: &str, source: &str) -> Vec<Diagnostic> {
         use std::path::Path;
@@ -112,7 +113,7 @@ mod tests {
         let tree = parser
             .parse(source, None)
             .expect("parser should produce a tree");
-        Check.check(&ctx, &tree)
+        recorded(ctx.source, Check.check(&ctx, &tree))
     }
 
     #[test]

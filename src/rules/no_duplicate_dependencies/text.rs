@@ -413,11 +413,12 @@ fn read_string(bytes: &[u8], start: usize) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn check(content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new("package.json"), content);
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     // --- Reported: within-section and same-slot overlaps ---
@@ -549,7 +550,7 @@ mod tests {
   "devDependencies": { "foo": "", "baz": "" }
 }"#;
         let ctx = CheckCtx::for_test(Path::new("tsconfig.json"), src);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(recorded(ctx.source, Check.check(&ctx)).is_empty());
     }
 
     #[test]

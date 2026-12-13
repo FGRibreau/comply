@@ -1404,7 +1404,7 @@ mod tests {
             project: &project,
             file: &file_ctx, lang: crate::files::Language::TypeScript,
         };
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::recorded(ctx.source, Check.check(&ctx));
         (dir, diags)
     }
 
@@ -1444,7 +1444,7 @@ mod tests {
             file: &file_ctx,
             lang: crate::files::Language::TypeScript,
         };
-        (dir, Check.check(&ctx))
+        (dir, crate::rules::test_helpers::recorded(ctx.source, Check.check(&ctx)))
     }
 
     #[test]
@@ -1557,7 +1557,7 @@ mod tests {
             file: &file_ctx,
             lang: Language::TypeScript,
         };
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::recorded(ctx.source, Check.check(&ctx));
         assert!(
             diags.is_empty(),
             "library root above a marker-only manifest must exempt exports, got: {diags:?}"
@@ -1633,7 +1633,7 @@ mod tests {
             file: &file_ctx,
             lang: Language::TypeScript,
         };
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::recorded(ctx.source, Check.check(&ctx));
         assert!(
             diags.is_empty(),
             "symbol re-exported by a Bazel ng_package barrel must not be flagged dead, got: {diags:?}"
@@ -4274,7 +4274,7 @@ mod tests {
             file: &file_ctx,
             lang: crate::files::Language::TypeScript,
         };
-        let diags = Check.check(&ctx);
+        let diags = crate::rules::test_helpers::recorded(ctx.source, Check.check(&ctx));
         (dir, diags)
     }
 

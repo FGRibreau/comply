@@ -528,10 +528,14 @@ fn is_urn_or_protocol_identifier(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("t.ts"), source)),
+        )
     }
 
     /// Lint through the engine, which applies the file-scoped prefilter pass
@@ -562,7 +566,14 @@ mod tests {
             path_segments: PathSegments { in_test_dir: true, ..PathSegments::default() },
             ..FileCtx::default()
         };
-        Check.check(&CheckCtx::for_test_with_file(Path::new("t.ts"), source, &file))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test_with_file(
+                Path::new("t.ts"),
+                source,
+                &file,
+            )),
+        )
     }
 
     #[test]

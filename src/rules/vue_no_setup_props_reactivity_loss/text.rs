@@ -79,11 +79,15 @@ impl TextCheck for Check {
 mod tests {
     use super::*;
     use crate::project::ProjectCtx;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
     use tempfile::TempDir;
 
     fn run(src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("App.vue"), src))
+        recorded(
+            src,
+            Check.check(&CheckCtx::for_test(Path::new("App.vue"), src)),
+        )
     }
 
     /// Run the rule against a `.vue` file inside a tempdir whose `package.json`
@@ -97,7 +101,10 @@ mod tests {
         .unwrap();
         let vue_path = dir.path().join("App.vue");
         let project = ProjectCtx::empty();
-        Check.check(&CheckCtx::for_test_with_project(&vue_path, src, &project))
+        recorded(
+            src,
+            Check.check(&CheckCtx::for_test_with_project(&vue_path, src, &project)),
+        )
     }
 
     /// Like `run_with_vue`, but declares ONLY a `nuxt` dependency and no `vue` —
@@ -111,7 +118,10 @@ mod tests {
         .unwrap();
         let vue_path = dir.path().join("App.vue");
         let project = ProjectCtx::empty();
-        Check.check(&CheckCtx::for_test_with_project(&vue_path, src, &project))
+        recorded(
+            src,
+            Check.check(&CheckCtx::for_test_with_project(&vue_path, src, &project)),
+        )
     }
 
     /// Declares ONLY `@vue/compiler-sfc` in devDependencies and no direct
@@ -126,7 +136,10 @@ mod tests {
         .unwrap();
         let vue_path = dir.path().join("App.vue");
         let project = ProjectCtx::empty();
-        Check.check(&CheckCtx::for_test_with_project(&vue_path, src, &project))
+        recorded(
+            src,
+            Check.check(&CheckCtx::for_test_with_project(&vue_path, src, &project)),
+        )
     }
 
     #[test]

@@ -107,14 +107,21 @@ fn is_utility_shorthand_value(attr_lower: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("component.vue"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("component.vue"), source)),
+        )
     }
 
     fn run_named(name: &str, source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(name), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new(name), source)),
+        )
     }
 
     #[test]

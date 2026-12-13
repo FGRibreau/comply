@@ -30,6 +30,7 @@ impl AstCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::PathBuf;
 
     fn run(source: &str) -> Vec<Diagnostic> {
@@ -40,7 +41,7 @@ mod tests {
         let tree = parser.parse(source, None).expect("parse");
         let path = PathBuf::from("t.vue");
         let ctx = CheckCtx::for_test(&path, source);
-        Check.check(&ctx, &tree)
+        recorded(ctx.source, Check.check(&ctx, &tree))
     }
 
     #[test]

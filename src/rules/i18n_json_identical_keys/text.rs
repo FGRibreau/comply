@@ -89,6 +89,7 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use tempfile::TempDir;
 
@@ -108,7 +109,7 @@ mod tests {
         let path = dir.path().join("locales").join(filename);
         let content = fs::read_to_string(&path).unwrap();
         let ctx = crate::rules::backend::CheckCtx::for_test(&path, &content);
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     #[test]

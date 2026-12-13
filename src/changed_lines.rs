@@ -760,6 +760,16 @@ diff --git a/x.rs b/x.rs
             block("ui-antialiased-on-root", "t.css", "html {\n  color: red;\n  margin: 0;\n}\n".into(), 1, 4),
             block("css-font-family-quotes", "t.css", "body {\n  font-family: Helvetica Neue,\n    Arial,\n    sans-serif;\n}\n".into(), 2, 4),
             block("perf-font-face-display-swap", "t.css", "@font-face {\n  font-family: \"X\";\n  src: url(x.woff2);\n}\n".into(), 1, 4),
+            block("css-no-empty-block", "t.css", ".a {\n}\n.b {\n  color: red;\n}\n".into(), 1, 2),
+            block("use-vue-valid-template-root", "t.vue", "<template>\n  </template>\n".into(), 1, 2),
+            block("a11y-alt-text", "t.vue", "<template>\n  <img\n    :src=\"x\"\n  >\n</template>\n".into(), 2, 4),
+            block("axum-cors-regex-unanchored", "t.rs", "fn app() {\n    let cors = CorsLayer::new().allow_origin(AllowOrigin::predicate(|o, _| {\n        Regex::new(r\"^https://.*\\.example\\.com\").unwrap().is_match(o.as_bytes())\n    }));\n}\n".into(), 2, 4),
+            block("rust-const-for-static-no-interior-mut", "t.rs", "static TEMPLATE: &str = r\"\nresolver: lts-14.27\n\";\nfn f() {}\n".into(), 1, 3),
+            block("rust-no-allow-without-reason", "t.rs", "#[allow(\n    foo,\n    bar,\n)]\nfn f() {}\n".into(), 1, 4),
+            block("rust-select-in-loop-unpinned", "t.rs", "async fn run(conn: &mut Conn, rx: &mut Receiver<u32>) {\n    loop {\n        tokio::select! {\n            frame = read_frame(&mut conn) => { handle(frame); }\n            Some(msg) = rx.recv() => { send(msg); }\n        }\n    }\n}\n".into(), 3, 6),
+            block("rust-unsafe-ffi-isolation", "t.rs", "#[link(name = \"foo\")]\nextern \"C\" {\n    fn foo();\n}\nfn f() {}\n".into(), 2, 4),
+            // comply-ignore: sql-no-now-in-transaction — fixture of this rule.
+            block("sql-no-now-in-transaction", "t.rs", "fn f() { let q = r#\"BEGIN;\nINSERT INTO log (ts) VALUES (NOW());\nCOMMIT;\"#; }\n".into(), 1, 3),
         ]
     }
 
@@ -874,6 +884,20 @@ diff --git a/x.rs b/x.rs
                 1,
                 7,
             ),
+            // The project's config turns this rule on.
+            case(
+                "require-readable-spacing",
+                files(&[
+                    (
+                        "comply.toml",
+                        "[rules.require-readable-spacing]\ndisabled = false\n".into(),
+                    ),
+                    ("t.ts", "x();\nif (a) {\n  b();\n}\n\ny();\n".into()),
+                ]),
+                "t.ts",
+                2,
+                4,
+            ),
             case(
                 "no-duplicate-comments",
                 files(&[
@@ -887,10 +911,72 @@ diff --git a/x.rs b/x.rs
         ]
     }
 
+    /// Cases for the Kubernetes manifests, one file each.
+    /// Rules that flag the same node share a manifest.
+    fn k8s_block_cases() -> Vec<BlockCase> {
+        let deployment = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        image: nginx:1.0\n";
+        let manifest = |kind: &str, body: &str| format!("apiVersion: apps/v1\nkind: {kind}\n{body}");
+        let host_path = |path: &str| {
+            format!("apiVersion: v1\nkind: Pod\nspec:\n  volumes:\n  - name: host\n    hostPath:\n      path: {path}\n  containers:\n  - name: app\n    image: nginx:1.0\n")
+        };
+        let role = |rules: &str| {
+            format!("apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nrules:\n{rules}")
+        };
+        let containers = [
+            "k8s-disallow-privilege-escalation",
+            "k8s-require-drop-all-caps",
+            "k8s-require-liveness-probe",
+            "k8s-require-read-only-root",
+            "k8s-require-readiness-probe",
+            "k8s-require-resource-limits",
+            "k8s-require-resource-requests",
+            "k8s-require-run-as-non-root",
+        ];
+        let mut cases: Vec<BlockCase> = containers
+            .into_iter()
+            .map(|rule| block(rule, "k.yaml", deployment.into(), 7, 8))
+            .collect();
+        let bare = manifest("Deployment", "spec: {}\n");
+        cases.extend(
+            ["k8s-require-network-policy", "k8s-require-pod-disruption-budget"]
+                .map(|rule| block(rule, "k.yaml", bare.clone(), 1, 3)),
+        );
+        cases.extend(
+            [
+                ("k8s-no-docker-sock-mount", "/var/run/docker.sock"),
+                ("k8s-no-sensitive-host-mounts", "/etc"),
+                ("k8s-no-writable-host-mount", "/data"),
+            ]
+            .map(|(rule, path)| block(rule, "k.yaml", host_path(path), 5, 7)),
+        );
+        // A wildcard list spans its lines only in block style.
+        cases.extend([
+            ("k8s-rbac-no-create-pods", "- resources: [\"pods\"]\n  verbs: [\"create\"]\n", 4, 5),
+            ("k8s-rbac-no-secret-access", "- resources: [\"secrets\"]\n  verbs: [\"get\"]\n", 4, 5),
+            ("k8s-rbac-no-wildcard-resources", "- resources:\n  - \"*\"\n  verbs: [\"get\"]\n", 4, 5),
+            ("k8s-rbac-no-wildcard-verbs", "- resources: [\"pods\"]\n  verbs:\n  - \"*\"\n", 5, 6),
+        ]
+        .map(|(rule, rules, anchor, last)| block(rule, "k.yaml", role(rules), anchor, last)));
+        cases.extend([
+            block("k8s-priority-class-name", "k.yaml", deployment.into(), 1, 8),
+            block("k8s-require-standard-labels", "k.yaml", manifest("Deployment", "metadata:\n  name: app\n"), 1, 4),
+            block("k8s-rolling-update-zero-unavailable", "k.yaml", manifest("Deployment", "spec:\n  replicas: 3\n"), 1, 4),
+            block("k8s-dnsconfig-options", "k.yaml", "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - name: app\n    image: nginx:1.0\n".into(), 1, 6),
+            block("k8s-mismatching-selector", "k.yaml", manifest("Deployment", "spec:\n  selector:\n    matchLabels:\n      app: foo\n  template:\n    metadata:\n      labels:\n        app: bar\n    spec:\n      containers:\n      - name: app\n        image: nginx:1.0\n"), 5, 6),
+            block("k8s-no-plaintext-secret-in-git", "k.yaml", "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\ndata:\n  password: aHVudGVyMg==\n".into(), 5, 6),
+            block("k8s-dangling-hpa", "k.yaml", "apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: web-hpa\nspec:\n  scaleTargetRef:\n    apiVersion: apps/v1\n    kind: Deployment\n    name: web\n  minReplicas: 2\n  maxReplicas: 5\n".into(), 7, 9),
+            block("k8s-dangling-network-policy", "k.yaml", "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: deny\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n".into(), 7, 8),
+            block("k8s-dangling-network-policy-peer", "k.yaml", "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow\nspec:\n  podSelector: {}\n  ingress:\n  - from:\n    - podSelector:\n        matchLabels:\n          app: web\n".into(), 10, 11),
+            block("k8s-env-value-from-resolves", "k.yaml", "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\nspec:\n  containers:\n  - name: app\n    image: nginx\n    env:\n    - name: DB_PASSWORD\n      valueFrom:\n        secretKeyRef:\n          name: db-secret\n          key: password\n".into(), 13, 14),
+        ]);
+        cases
+    }
+
     /// Every case of the block inventory.
     fn all_block_cases() -> Vec<BlockCase> {
         let mut cases = ts_block_cases();
         cases.extend(other_block_cases());
+        cases.extend(k8s_block_cases());
         cases.extend(cross_file_block_cases());
         cases
     }
@@ -953,6 +1039,33 @@ diff --git a/x.rs b/x.rs
                 "t.rs",
                 "fn f(a: u8) {\n    if a == 1 {\n        g();\n    } else if a == 2 {\n        g();\n    }\n}\n",
             ),
+            (
+                "a11y-alt-text",
+                "t.tsx",
+                "export const A = () => <img\n  src=\"x\"\n/>;\n",
+            ),
+            (
+                "sql-no-now-in-transaction",
+                "t.ts",
+                // comply-ignore: sql-no-now-in-transaction — fixture of this rule.
+                "export const q = `BEGIN;\nINSERT INTO log (ts) VALUES (NOW());\nCOMMIT;`;\n",
+            ),
+            // Their React backends span blocks, in tests only.
+            (
+                "react-no-interleaved-layout-rw",
+                "t.tsx",
+                "function thrash() {\n  const w = el.offsetWidth;\n  el.style.width = w + \"px\";\n  const h = el.offsetHeight;\n}\n",
+            ),
+            (
+                "react-no-reset-all-state-on-prop-change",
+                "t.tsx",
+                "useEffect(() => {\n  setName('');\n  setEmail('');\n  setAge(0);\n}, [userId]);\n",
+            ),
+            (
+                "react-no-use-client-without-client-api",
+                "t.tsx",
+                "\"use client\";\nexport function Title() { return <h1>Hi</h1>; }\n",
+            ),
         ]
     }
 
@@ -975,7 +1088,7 @@ diff --git a/x.rs b/x.rs
             }
         }
         let refs: Vec<&crate::files::SourceFile> = files.iter().collect();
-        let config = crate::config::Config::default();
+        let config = crate::config::Config::load_from(root).unwrap();
         let project = Arc::new(crate::project::ProjectCtx::load(&refs, &config));
         let filter = [rule.to_string()];
         let mut found =
@@ -1036,21 +1149,19 @@ diff --git a/x.rs b/x.rs
     /// The base could not tell its old debt.
     #[test]
     fn a_span_keeps_a_finding_only_for_a_rule_with_a_family() {
+        // Lines start at bytes 0, 2, 4, 6 and 8.
         let dir = tempfile::TempDir::new().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let rule = "css-no-empty-block";
-        assert!(
-            crate::diff_baseline::family(rule).is_none(),
-            "pick a rule without a family"
-        );
-        let source = "a {\n\n\n}\n".to_owned();
-        let (mut kept, _) = lint_files(&root, rule, &[("t.css".to_owned(), source)]);
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        let target = root.join("t.css");
-        retain_in_diff(&mut kept, &changed_on(&target, 1), Path::new(""));
+        std::fs::write(dir.path().join("b.ts"), "a\nb\nc\nd\ne\n").unwrap();
+        let rule = "a-rule-without-a-family";
+        assert!(crate::diff_baseline::family(rule).is_none());
+        // Lines 2 to 4, anchored on line 2.
+        let mut kept = vec![Diagnostic {
+            rule_id: rule.into(),
+            ..spanned("b.ts", "block", (2, 5))
+        }];
+        retain_in_diff(&mut kept, &changed_on(Path::new("b.ts"), 2), dir.path());
         assert_eq!(kept.len(), 1, "the anchor line keeps it");
-        // A line changed inside the block, on line 3 of 4.
-        retain_in_diff(&mut kept, &changed_on(&target, 3), Path::new(""));
+        retain_in_diff(&mut kept, &changed_on(Path::new("b.ts"), 3), dir.path());
         assert!(kept.is_empty(), "{kept:?}");
     }
 
@@ -1157,6 +1268,143 @@ diff --git a/x.rs b/x.rs
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Longest wait for the child run of the unit tests.
+    const CHILD_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+    /// Reruns these tests, each rule harness recording its findings.
+    /// A finding over several lines needs a family.
+    /// Only a spanless case excuses its rule.
+    #[test]
+    fn every_block_a_rule_fixture_finds_has_a_family() {
+        use crate::rules::test_helpers::SPAN_RECORD_ENV;
+        use std::collections::BTreeMap;
+        if std::env::var_os(SPAN_RECORD_ENV).is_some() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let record = dir.path().join("spans.tsv");
+        let log_path = dir.path().join("child.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--quiet")
+            .env(SPAN_RECORD_ENV, &record)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let status = wait_timeout::ChildExt::wait_timeout(&mut child, CHILD_RUN_TIMEOUT).unwrap();
+        if status.is_none() {
+            child.kill().unwrap();
+            panic!("the child run outlasted {CHILD_RUN_TIMEOUT:?}");
+        }
+        // A failing fixture still records; its own test reports it.
+        let output = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            output.contains("test result:"),
+            "the child run stopped:\n{output}"
+        );
+        assert!(
+            !output.contains("span record"),
+            "a record write failed:\n{output}"
+        );
+        let record_text = std::fs::read_to_string(&record).unwrap();
+        assert!(!record_text.is_empty(), "no harness recorded a finding");
+        let spanless: Vec<&str> = spanless_cases().iter().map(|(rule, ..)| *rule).collect();
+        let mut silent: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+        for row in record_text.lines() {
+            let fields: Vec<&str> = row.split('\t').collect();
+            let [rule, first, last, extension] = fields[..] else {
+                panic!("a malformed record row: {row:?}");
+            };
+            let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+            let excused = crate::diff_baseline::family(rule).is_some() || spanless.contains(&rule);
+            if last > first && !excused {
+                let blocks = silent
+                    .entry(rule)
+                    .or_default()
+                    .entry(extension)
+                    .or_default();
+                *blocks = blocks.saturating_add(1);
+            }
+        }
+        let listed: Vec<String> = silent
+            .iter()
+            .map(|(rule, blocks)| format!("{rule}: blocks by extension {blocks:?}"))
+            .collect();
+        assert!(
+            listed.is_empty(),
+            "block rules without a family: {listed:#?}"
+        );
+    }
+
+    /// Offsets of the `.check(&` and `.run_on_semantic(&` calls in `source`.
+    /// No `recorded(` of their statement wraps them.
+    fn unrecorded_calls(source: &str) -> Vec<usize> {
+        [".check(&", ".run_on_semantic(&"]
+            .iter()
+            .flat_map(|call| source.match_indices(call).map(|(at, _)| at))
+            .filter(|&at| {
+                let before = &source[..at];
+                before
+                    .rfind("recorded(")
+                    .is_none_or(|open| before[open..].contains(';'))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unrecorded_calls_reads_the_statement_around_the_call() {
+        assert!(unrecorded_calls("recorded(src, Check.check(&ctx))").is_empty());
+        assert!(
+            unrecorded_calls("let d = recorded(\n    src,\n    C.run_on_semantic(&s, &ctx),\n);")
+                .is_empty()
+        );
+        assert_eq!(
+            unrecorded_calls("recorded(src, x); Check.check(&ctx)").len(),
+            1
+        );
+        assert_eq!(unrecorded_calls("Check.check(&ctx)").len(), 1);
+        assert!(unrecorded_calls(r#"run("z.string().check(z.minLength(1))")"#).is_empty());
+    }
+
+    /// The span record sees a rule only through `recorded`.
+    /// So each direct call in rule tests goes through it.
+    #[test]
+    fn every_direct_check_call_in_rule_tests_is_recorded() {
+        let rules_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&rules_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else {
+                files.push(path);
+            }
+        }
+        // The harness wraps its own calls.
+        files.retain(|p| {
+            p.extension().is_some_and(|e| e == "rs") && !p.ends_with("test_helpers.rs")
+        });
+        let mut offenders = Vec::new();
+        for path in &files {
+            let source = std::fs::read_to_string(path).unwrap();
+            let tests_from = match source.find("#[cfg(test)]") {
+                _ if path.ends_with("tests.rs") => 0,
+                Some(at) => at,
+                None => continue,
+            };
+            let tests = &source[tests_from..];
+            for at in unrecorded_calls(tests) {
+                let line = source[..tests_from + at].lines().count();
+                offenders.push(format!("{}:{line}", path.display()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "direct calls outside `recorded`: {offenders:#?}"
+        );
+    }
+
     /// Runs `git` in `root` and returns what it prints.
     fn git_in(root: &Path, args: &[&str]) -> Vec<u8> {
         let out = std::process::Command::new("git")
@@ -1247,7 +1495,7 @@ diff --git a/x.rs b/x.rs
         if diag_in_diff(cand, &changed) {
             return Some(format!("{label}: the diff changes the anchor line"));
         }
-        let config = crate::config::Config::default();
+        let config = crate::config::Config::load_from(&root).unwrap();
         let scope = crate::diff_baseline::Scope {
             mode: &ScanMode::WorkingTree,
             changed: &changed,

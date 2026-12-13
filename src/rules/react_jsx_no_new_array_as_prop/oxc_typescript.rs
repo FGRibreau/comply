@@ -120,6 +120,7 @@ mod tests {
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
     use crate::rules::file_ctx::{FileCtx, PathSegments};
+    use crate::rules::test_helpers::recorded;
     
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
@@ -155,7 +156,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     fn test_file_ctx() -> FileCtx {

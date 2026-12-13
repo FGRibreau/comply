@@ -198,6 +198,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::files::Language;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -297,7 +298,7 @@ message = "b"
             lang: Language::Tsx,
         };
         crate::oxc_helpers::with_oxc_parse(src, path, |semantic| {
-            Check.run_on_semantic(semantic, &ctx)
+            recorded(ctx.source, Check.run_on_semantic(semantic, &ctx))
         });
     }
     #[test]

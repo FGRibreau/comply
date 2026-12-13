@@ -246,10 +246,14 @@ fn has_ancestor_manifest(ctx: &CheckCtx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("Cargo.toml"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("Cargo.toml"), source)),
+        )
     }
 
     #[test]
@@ -330,8 +334,13 @@ mod tests {
 
     #[test]
     fn allows_non_cargo_toml_file() {
-        let diagnostics =
-            Check.check(&CheckCtx::for_test(Path::new("rustfmt.toml"), "[workspace]\n"));
+        let diagnostics = recorded(
+            "[workspace]\n",
+            Check.check(&CheckCtx::for_test(
+                Path::new("rustfmt.toml"),
+                "[workspace]\n",
+            )),
+        );
         assert!(diagnostics.is_empty());
     }
 
@@ -352,6 +361,6 @@ mod tests {
         let mut project = crate::project::ProjectCtx::default();
         project.project_root = Some(dir.path().to_path_buf());
         let ctx = CheckCtx::for_test_with_project(&member_manifest, source, &project);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(recorded(ctx.source, Check.check(&ctx)).is_empty());
     }
 }

@@ -200,10 +200,14 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("auth.ts"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("auth.ts"), source)),
+        )
     }
 
     #[test]
@@ -261,7 +265,10 @@ mod tests {
     #[test]
     fn allows_ci_setup_script() {
         let src = "console.log(`export HOOK0_SECRET=\"${token}\"`);";
-        let diags = Check.check(&CheckCtx::for_test(Path::new("ci-setup.mjs"), src));
+        let diags = recorded(
+            src,
+            Check.check(&CheckCtx::for_test(Path::new("ci-setup.mjs"), src)),
+        );
         assert!(diags.is_empty());
     }
 }

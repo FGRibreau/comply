@@ -51,6 +51,7 @@ impl OxcCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
 
     fn run_with_path(source: &str, fake_path: &str) -> Vec<Diagnostic> {
         // Parse as TSX so the parser accepts JSX syntax, but present the
@@ -69,7 +70,7 @@ mod tests {
         for node in semantic.nodes().iter() {
             Check.run(node, &ctx, &semantic, &mut diagnostics);
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     #[test]

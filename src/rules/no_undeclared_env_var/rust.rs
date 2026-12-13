@@ -71,6 +71,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use crate::rules::test_helpers::run_rule;
     use tempfile::TempDir;
 
@@ -156,8 +157,7 @@ mod tests {
             config: &cfg,
             ..CheckCtx::for_test(&path, src)
         };
-        let found: Vec<(usize, String)> = Check
-            .check(&ctx, &tree)
+        let found: Vec<(usize, String)> = recorded(ctx.source, Check.check(&ctx, &tree))
             .into_iter()
             .map(|d| (d.line, d.message))
             .collect();

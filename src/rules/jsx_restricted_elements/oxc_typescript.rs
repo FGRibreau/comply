@@ -263,6 +263,7 @@ mod tests {
     use crate::config::Config;
     use crate::diagnostic::Diagnostic;
     use crate::files::Language;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -461,7 +462,10 @@ forbid_attr = "title"
             lang: Language::Tsx,
         };
         crate::oxc_helpers::with_oxc_parse(src, path, |semantic| {
-            crate::rules::backend::OxcCheck::run_on_semantic(&super::Check, semantic, &ctx)
+            recorded(
+                ctx.source,
+                crate::rules::backend::OxcCheck::run_on_semantic(&super::Check, semantic, &ctx),
+            )
         });
     }
 }

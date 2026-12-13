@@ -102,10 +102,14 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("package.json"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("package.json"), source)),
+        )
     }
 
     #[test]
@@ -143,7 +147,10 @@ mod tests {
   "dependencies": { "zod": "1" },
   "devDependencies": { "zod": "1" }
 }"#;
-        let diags = Check.check(&CheckCtx::for_test(Path::new("index.ts"), src));
+        let diags = recorded(
+            src,
+            Check.check(&CheckCtx::for_test(Path::new("index.ts"), src)),
+        );
         assert!(diags.is_empty());
     }
 }

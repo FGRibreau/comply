@@ -260,6 +260,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
 
     fn run(s: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, s, "t.css")
@@ -539,7 +540,7 @@ mod tests {
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: crate::files::Language::Css,
         };
-        Check.check(&ctx, &tree)
+        recorded(ctx.source, Check.check(&ctx, &tree))
     }
 
     #[test]

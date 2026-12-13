@@ -78,6 +78,7 @@ impl TextCheck for Check {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::rules::test_helpers::recorded;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -85,7 +86,10 @@ mod tests {
 
     /// Run under the default config — no `scripts` configured.
     fn run_default(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("package.json"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("package.json"), source)),
+        )
     }
 
     /// Build a config that sets `scripts = [...]` for the rule, then run the
@@ -114,7 +118,7 @@ mod tests {
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: crate::files::Language::Json,
         };
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     #[test]
@@ -201,6 +205,6 @@ mod tests {
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: crate::files::Language::Json,
         };
-        assert!(Check.check(&ctx).is_empty());
+        assert!(recorded(ctx.source, Check.check(&ctx)).is_empty());
     }
 }

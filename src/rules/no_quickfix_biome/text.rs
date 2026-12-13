@@ -73,10 +73,11 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
 
     fn check(path: &str, content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new(path), content);
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     // --- INVALID (Biome fixtures: fires) ---

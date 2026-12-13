@@ -192,17 +192,24 @@ impl crate::rules::test_helpers::RunRule for Check {
         project: &crate::project::ProjectCtx,
         file: &crate::rules::file_ctx::FileCtx,
     ) -> Vec<Diagnostic> {
-        self.check(&CheckCtx::for_test_full(path, src, project, file))
+        crate::rules::test_helpers::recorded(
+            src,
+            self.check(&CheckCtx::for_test_full(path, src, project, file)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run_at(source: &str, path: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new(path), source)),
+        )
     }
 
     #[test]

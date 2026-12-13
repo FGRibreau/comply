@@ -113,6 +113,7 @@ mod tests {
     use super::*;
     use crate::project::ProjectCtx;
     use crate::rules::file_ctx::FileCtx;
+    use crate::rules::test_helpers::recorded;
 
     fn next_project() -> ProjectCtx {
         let mut project = ProjectCtx::empty();
@@ -140,7 +141,7 @@ mod tests {
         let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
         let project = next_project();
         let ctx = CheckCtx::for_test_full(Path::new("t.tsx"), source, &project, file);
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

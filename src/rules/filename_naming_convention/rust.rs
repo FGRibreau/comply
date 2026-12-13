@@ -166,14 +166,18 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(path: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), ""))
+        recorded("", Check.check(&CheckCtx::for_test(Path::new(path), "")))
     }
 
     fn run_with_source(path: &str, source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new(path), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new(path), source)),
+        )
     }
 
     #[test]
@@ -312,10 +316,16 @@ mod tests {
         let module = dir.path().join("src/my-module.rs");
 
         let project = crate::project::ProjectCtx::empty();
-        let target_diags = Check.check(&CheckCtx::for_test_with_project(&target, "", &project));
+        let target_diags = recorded(
+            "",
+            Check.check(&CheckCtx::for_test_with_project(&target, "", &project)),
+        );
         assert!(target_diags.is_empty());
 
-        let module_diags = Check.check(&CheckCtx::for_test_with_project(&module, "", &project));
+        let module_diags = recorded(
+            "",
+            Check.check(&CheckCtx::for_test_with_project(&module, "", &project)),
+        );
         assert_eq!(module_diags.len(), 1);
     }
 

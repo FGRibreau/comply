@@ -48,6 +48,7 @@ impl AstCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
 
     fn run(source: &str) -> Vec<Diagnostic> {
         let mut parser = tree_sitter::Parser::new();
@@ -56,7 +57,10 @@ mod tests {
             .expect("vue grammar");
         let tree = parser.parse(source, None).expect("parse");
         let path = std::path::PathBuf::from("component.vue");
-        Check.check(&CheckCtx::for_test(&path, source), &tree)
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(&path, source), &tree),
+        )
     }
 
     #[test]

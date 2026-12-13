@@ -165,6 +165,7 @@ fn decode_escape(bytes: &[u8], i: usize) -> (char, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn check(content: &str) -> Vec<Diagnostic> {
@@ -173,7 +174,7 @@ mod tests {
 
     fn check_at(path: &str, content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new(path), content);
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     // --- Biome invalid.json fixture: every key is empty or whitespace-only ---

@@ -85,10 +85,14 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("t.ts"), source)),
+        )
     }
 
     #[test]
@@ -125,6 +129,6 @@ mod tests {
         };
         let src = r#"queryClient.setQueryData(["sentinel"], "preserved");"#;
         let ctx = CheckCtx::for_test_with_file(Path::new("t.test.tsx"), src, &file);
-        assert!(Check.check(&ctx).is_empty());
+        assert!(recorded(ctx.source, Check.check(&ctx)).is_empty());
     }
 }

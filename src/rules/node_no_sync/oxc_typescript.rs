@@ -153,6 +153,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 mod tests {
     use super::*;
     use crate::rules::backend::CheckCtx;
+    use crate::rules::test_helpers::recorded;
     use crate::rules::test_helpers::{run_rule, run_rule_gated};
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
@@ -175,7 +176,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     // ── Issue #1348: CLI-tool packages (package.json declares `bin`) ──────

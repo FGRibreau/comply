@@ -92,6 +92,7 @@ impl AstCheck for Check {
 mod tests {
     use super::*;
     use crate::rules::backend::CheckCtx;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run_at(path: &str, src: &str) -> Vec<Diagnostic> {
@@ -102,7 +103,7 @@ mod tests {
         let tree = parser.parse(src, None).unwrap();
         let path = Path::new(path);
         let ctx = CheckCtx::for_test(path, src);
-        Check.check(&ctx, &tree)
+        recorded(ctx.source, Check.check(&ctx, &tree))
     }
 
     #[test]

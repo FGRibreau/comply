@@ -33,6 +33,50 @@ use oxc_allocator::Allocator;
 use oxc_parser::Parser as OxcParser;
 use oxc_semantic::SemanticBuilder;
 
+/// Names the file where harness runs record their findings.
+/// `changed_lines` sets it on a child run of the tests.
+pub const SPAN_RECORD_ENV: &str = "COMPLY_SPAN_RECORD";
+
+/// The record file, when the variable names one.
+static SPAN_RECORD: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> =
+    std::sync::LazyLock::new(|| {
+        let path = std::env::var_os(SPAN_RECORD_ENV)?;
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path);
+        Some(std::sync::Mutex::new(file.expect("open the span record")))
+    });
+
+/// Records each finding of `found` as `rule\tfirst\tlast\textension`.
+/// Its lines come from its span, or else its anchor.
+/// Returns `found`, so a harness can wrap its result.
+pub(crate) fn recorded(src: &str, found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let Some(record) = SPAN_RECORD.as_ref() else {
+        return found;
+    };
+    let line_of = |byte: usize| {
+        let before = src.as_bytes().get(..byte).unwrap_or(src.as_bytes());
+        memchr::memchr_iter(b'\n', before).count().saturating_add(1)
+    };
+    let record_text: String = found
+        .iter()
+        .map(|d| {
+            let (first, last) = d.span.map_or((d.line, d.line), |(offset, len)| {
+                let end = offset.saturating_add(len.saturating_sub(1));
+                (line_of(offset), line_of(end))
+            });
+            let extension = d.path.extension().and_then(|e| e.to_str()).unwrap_or("-");
+            format!("{}\t{first}\t{last}\t{extension}\n", d.rule_id)
+        })
+        .collect();
+    let mut file = record
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::io::Write::write_all(&mut *file, record_text.as_bytes()).expect("write the span record");
+    found
+}
+
 // ── RunRule unified entry points ──────────────────────────────────────
 
 /// Backend-agnostic test-dispatch trait. Each rule's backend file implements
@@ -62,7 +106,8 @@ pub(crate) fn run_ast_check(
     let Some(tree) = crate::parsing::parse_with_grammar(&mut parser, lang, src.as_bytes()) else {
         return vec![];
     };
-    check.check(&CheckCtx::for_test_full(path, src, project, file), &tree)
+    let found = check.check(&CheckCtx::for_test_full(path, src, project, file), &tree);
+    recorded(src, found)
 }
 
 /// Internal: run an OxcCheck with explicit context.
@@ -102,7 +147,7 @@ fn run_oxc_check_in(check: &dyn OxcCheck, ctx: &CheckCtx) -> Vec<Diagnostic> {
     let semantic = SemanticBuilder::new().build(&parse_ret.program).semantic;
     let kinds = check.interested_kinds();
     if kinds.is_empty() {
-        return check.run_on_semantic(&semantic, ctx);
+        return recorded(ctx.source, check.run_on_semantic(&semantic, ctx));
     }
     let mut diagnostics = Vec::new();
     for node in semantic.nodes().iter() {
@@ -110,7 +155,7 @@ fn run_oxc_check_in(check: &dyn OxcCheck, ctx: &CheckCtx) -> Vec<Diagnostic> {
             check.run(node, ctx, &semantic, &mut diagnostics);
         }
     }
-    diagnostics
+    recorded(ctx.source, diagnostics)
 }
 
 /// Run an OxcCheck on TypeScript `src` under a project `comply.toml`.
@@ -324,7 +369,7 @@ pub fn run_rule_by_id(id: &str, src: &str, path: impl AsRef<Path>) -> Vec<Diagno
     match backend {
         Backend::TreeSitter(check) => run_ast_check(check.as_ref(), src, path, project, file),
         Backend::Oxc(check) => run_oxc_check(check.as_ref(), src, path, project, file),
-        Backend::Text(check) => check.check(&CheckCtx::for_test(path, src)),
+        Backend::Text(check) => recorded(src, check.check(&CheckCtx::for_test(path, src))),
         _ => vec![],
     }
 }

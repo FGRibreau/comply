@@ -101,6 +101,7 @@ mod tests {
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
     use crate::rules::backend::{CheckCtx, OxcCheck};
+    use crate::rules::test_helpers::recorded;
     use oxc_allocator::Allocator;
     use oxc_parser::Parser as OxcParser;
     use oxc_semantic::SemanticBuilder;
@@ -142,7 +143,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     #[test]

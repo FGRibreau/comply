@@ -146,11 +146,12 @@ fn literal_len(bytes: &[u8], start: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn check(content: &str) -> Vec<Diagnostic> {
         let ctx = CheckCtx::for_test(Path::new("/data.json"), content);
-        Check.check(&ctx)
+        recorded(ctx.source, Check.check(&ctx))
     }
 
     // --- Biome valid fixtures: object / array roots do not fire ---

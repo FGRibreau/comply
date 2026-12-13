@@ -312,7 +312,10 @@ pub fn lint_in_memory(
         language,
     };
     let mut worker = WorkerState::new();
-    dispatch_with_lang(&file, source, &ld, &mut worker, config, project)
+    let found = dispatch_with_lang(&file, source, &ld, &mut worker, config, project);
+    #[cfg(test)]
+    let found = crate::rules::test_helpers::recorded(source, found);
+    found
 }
 
 /// Lint in-memory text using a pre-built `LangDispatch`.

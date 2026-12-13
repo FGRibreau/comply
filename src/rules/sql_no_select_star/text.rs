@@ -39,14 +39,21 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("t.ts"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("t.ts"), source)),
+        )
     }
 
     fn run_vue(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("Comp.vue"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("Comp.vue"), source)),
+        )
     }
 
     #[test]

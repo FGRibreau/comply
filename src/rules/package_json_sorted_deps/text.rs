@@ -98,14 +98,21 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("package.json"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("package.json"), source)),
+        )
     }
 
     fn run_other(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("index.ts"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("index.ts"), source)),
+        )
     }
 
     #[test]

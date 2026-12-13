@@ -244,6 +244,7 @@ mod tests {
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
     use crate::rules::file_ctx::FileCtx;
+    use crate::rules::test_helpers::recorded;
 
     /// Index `files` under a project root; run on the last.
     fn run_in_project(comply_toml: Option<&str>, files: &[(&str, &str)]) -> Vec<Diagnostic> {
@@ -292,7 +293,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     #[test]

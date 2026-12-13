@@ -72,6 +72,7 @@ impl OxcCheck for Check {
 mod tests {
     use super::*;
     use crate::diagnostic::Diagnostic;
+    use crate::rules::test_helpers::recorded;
 
     /// Run the check against `source` with a real `ProjectCtx` rooted at a
     /// tempdir whose `package.json` is `pkg_json` — exercises the
@@ -111,7 +112,7 @@ mod tests {
                 Check.run(node, &ctx, &semantic, &mut diagnostics);
             }
         }
-        diagnostics
+        recorded(ctx.source, diagnostics)
     }
 
     #[test]

@@ -219,6 +219,7 @@ mod tests {
     use crate::config::Config;
     use crate::files::{Language, SourceFile};
     use crate::project::ProjectCtx;
+    use crate::rules::test_helpers::recorded;
 
     /// `package.json` of a Next.js app — the SSR/RSC context where the rule is
     /// meant to fire. Positive cases run under this manifest.
@@ -246,7 +247,10 @@ mod tests {
         let config = Config::default();
         let project = ProjectCtx::load(&refs, &config);
         let canon = std::fs::canonicalize(&file_path).unwrap();
-        Check.check(&CheckCtx::for_test_with_project(&canon, source, &project))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test_with_project(&canon, source, &project)),
+        )
     }
 
     /// Positive cases run under a Next.js app, where `"use client"` and the

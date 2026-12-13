@@ -67,10 +67,14 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run(source: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("component.vue"), source))
+        recorded(
+            source,
+            Check.check(&CheckCtx::for_test(Path::new("component.vue"), source)),
+        )
     }
 
     #[test]
@@ -202,10 +206,13 @@ mod tests {
 
     #[test]
     fn skips_non_vue() {
-        let diags = Check.check(&CheckCtx::for_test(
-            Path::new("file.ts"),
+        let diags = recorded(
             "<img src=\"x\" />",
-        ));
+            Check.check(&CheckCtx::for_test(
+                Path::new("file.ts"),
+                "<img src=\"x\" />",
+            )),
+        );
         assert!(diags.is_empty());
     }
 }

@@ -44,9 +44,13 @@ fn extract_v_if(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
     fn run(src: &str) -> Vec<Diagnostic> {
-        Check.check(&CheckCtx::for_test(Path::new("Comp.vue"), src))
+        recorded(
+            src,
+            Check.check(&CheckCtx::for_test(Path::new("Comp.vue"), src)),
+        )
     }
     #[test]
     fn flags_negated_v_if() {

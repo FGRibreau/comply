@@ -169,6 +169,7 @@ impl crate::rules::test_helpers::RunRule for Check {
 mod tests {
     use super::*;
     use crate::diagnostic::Diagnostic;
+    use crate::rules::test_helpers::recorded;
 
     fn run(source: &str) -> Vec<Diagnostic> {
         crate::rules::test_helpers::run_rule(&Check, source, "Page.tsx")
@@ -199,7 +200,7 @@ mod tests {
             file: crate::rules::file_ctx::default_static_file_ctx(),
             lang: crate::files::Language::Tsx,
         };
-        Check.run_on_semantic(&semantic, &ctx)
+        recorded(ctx.source, Check.run_on_semantic(&semantic, &ctx))
     }
 
     #[test]

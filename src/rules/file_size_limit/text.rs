@@ -41,11 +41,15 @@ impl TextCheck for Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::test_helpers::recorded;
     use std::path::Path;
 
     fn run_with_path(path: &str, lines: usize) -> Vec<Diagnostic> {
         let source: String = (0..lines).map(|i| format!("line {i}\n")).collect();
-        Check.check(&CheckCtx::for_test(Path::new(path), &source))
+        recorded(
+            &source,
+            Check.check(&CheckCtx::for_test(Path::new(path), &source)),
+        )
     }
 
     #[test]
