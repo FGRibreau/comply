@@ -1271,16 +1271,17 @@ diff --git a/x.rs b/x.rs
     /// Longest wait for the child run of the unit tests.
     const CHILD_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
+    /// The findings of a rerun of these tests.
+    /// Each finding is one row.
+    /// The rerun happens once, for every test that reads it.
+    fn child_record() -> &'static str {
+        static RECORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        RECORD.get_or_init(run_child)
+    }
+
     /// Reruns these tests, each rule harness recording its findings.
-    /// A finding over several lines needs a family.
-    /// Only a spanless case excuses its rule.
-    #[test]
-    fn every_block_a_rule_fixture_finds_has_a_family() {
+    fn run_child() -> String {
         use crate::rules::test_helpers::SPAN_RECORD_ENV;
-        use std::collections::BTreeMap;
-        if std::env::var_os(SPAN_RECORD_ENV).is_some() {
-            return;
-        }
         let dir = tempfile::TempDir::new().unwrap();
         let record = dir.path().join("spans.tsv");
         let log_path = dir.path().join("child.log");
@@ -1309,6 +1310,18 @@ diff --git a/x.rs b/x.rs
         );
         let record_text = std::fs::read_to_string(&record).unwrap();
         assert!(!record_text.is_empty(), "no harness recorded a finding");
+        record_text
+    }
+
+    /// A finding over several lines needs a family.
+    /// Only a spanless case excuses its rule.
+    #[test]
+    fn every_block_a_rule_fixture_finds_has_a_family() {
+        use std::collections::BTreeMap;
+        if std::env::var_os(crate::rules::test_helpers::SPAN_RECORD_ENV).is_some() {
+            return;
+        }
+        let record_text = child_record();
         let spanless: Vec<&str> = spanless_cases().iter().map(|(rule, ..)| *rule).collect();
         let mut silent: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
         for row in record_text.lines() {
@@ -1335,6 +1348,65 @@ diff --git a/x.rs b/x.rs
             listed.is_empty(),
             "block rules without a family: {listed:#?}"
         );
+    }
+
+    /// In-process rules that no test finds.
+    /// The list was frozen with this guard.
+    const RULES_WITHOUT_A_FINDING: &str = include_str!("rules_without_a_finding.txt");
+
+    /// Entries of that list. It only goes down.
+    const RULES_WITHOUT_A_FINDING_CEILING: usize = 504;
+
+    /// A test finds each in-process rule.
+    /// The frozen list holds the exceptions.
+    /// A listed rule has none, and the list never grows.
+    #[test]
+    fn every_rule_outside_the_frozen_list_has_a_finding() {
+        use crate::rules::backend::Backend;
+        use std::collections::BTreeSet;
+        if std::env::var_os(crate::rules::test_helpers::SPAN_RECORD_ENV).is_some() {
+            return;
+        }
+        let found: BTreeSet<&str> = child_record()
+            .lines()
+            .filter_map(|row| row.split('\t').next())
+            .collect();
+        let listed: BTreeSet<&str> = RULES_WITHOUT_A_FINDING
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        let defs = crate::rules::all_rule_defs_static();
+        let mut failures: Vec<String> = listed
+            .iter()
+            .filter(|id| !defs.iter().any(|def| def.meta.id == **id))
+            .map(|id| format!("{id}: listed, but no rule has this id"))
+            .collect();
+        for def in defs {
+            let id = def.meta.id;
+            let in_process = def.backends.iter().any(|(_, backend)| {
+                matches!(
+                    backend,
+                    Backend::Oxc(_) | Backend::TreeSitter(_) | Backend::Text(_)
+                )
+            });
+            let unseen = in_process && !found.contains(id);
+            if unseen && !listed.contains(id) {
+                failures.push(format!("{id}: no test finds it; write one, never list it"));
+            }
+            if !unseen && listed.contains(id) {
+                failures.push(format!("{id}: a test finds it now; drop it from the list"));
+            }
+        }
+        if listed.len() > RULES_WITHOUT_A_FINDING_CEILING {
+            failures.push(format!(
+                "the list grew to {}: write a test that finds the rule instead",
+                listed.len()
+            ));
+        }
+        if listed.len() < RULES_WITHOUT_A_FINDING_CEILING {
+            failures.push(format!("the list shrank: lower the ceiling to {}", listed.len()));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Offsets of the `.check(&` and `.run_on_semantic(&` calls in `source`.
