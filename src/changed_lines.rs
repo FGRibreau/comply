@@ -963,6 +963,8 @@ diff --git a/x.rs b/x.rs
         rule: &str,
         sources: &[(String, String)],
     ) -> (Vec<Diagnostic>, Arc<crate::project::ProjectCtx>) {
+        // The project root is `root`, as in a real checkout.
+        std::fs::write(root.join("package.json"), "{}\n").unwrap();
         let mut files = Vec::new();
         for (name, source) in sources {
             let path = root.join(name);
