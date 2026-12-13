@@ -1140,6 +1140,90 @@ fn clippy_that_cannot_compile_is_an_error_not_all_clear() {
         .stderr(predicate::str::contains("mismatched types"));
 }
 
+/// `dep::extra` exists only under the `extra` feature.
+fn feature_gated_dep(dir: &Path) {
+    fs::create_dir_all(dir.join("dep/src")).unwrap();
+    fs::write(
+        dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dep/src/lib.rs"),
+        "//! Dep.\n\n/// Returns one.\n#[cfg(feature = \"extra\")]\npub fn extra() -> u32 {\n    1\n}\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn clippy_compiles_a_binary_without_its_dev_dependency_features() {
+    // `--all-targets` also turns on `dep/extra` from the dev-dependencies.
+    // The binary then built. `cargo build` fails on it with E0425.
+    // comply said "all clear" on that binary.
+    let dir = TempDir::new().unwrap();
+    feature_gated_dep(dir.path());
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("app/src")).unwrap();
+    fs::write(
+        dir.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndep = { path = \"../dep\" }\n\n\
+         [dev-dependencies]\ndep = { path = \"../dep\", features = [\"extra\"] }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app/src/main.rs"),
+        "//! App.\n\nfn main() {\n    println!(\"{}\", dep::extra());\n}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "."]);
+
+    common::comply()
+        .current_dir(dir.path())
+        .args(["--staged", "--diff-only"])
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("all clear").not())
+        .stderr(predicate::str::contains("cargo clippy could not compile"))
+        .stderr(predicate::str::contains("cannot find function `extra`"));
+}
+
+#[test]
+fn clippy_compiles_a_crate_with_its_default_features() {
+    // `--all-features` turned `dep/extra` on, a feature `cargo build` leaves off.
+    let dir = TempDir::new().unwrap();
+    feature_gated_dep(dir.path());
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [workspace]\n\n\
+         [features]\nextra = [\"dep/extra\"]\n\n\
+         [dependencies]\ndep = { path = \"dep\" }\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "//! Lib.\n\n/// Returns one.\npub fn one() -> u32 {\n    dep::extra()\n}\n",
+    )
+    .unwrap();
+
+    common::comply()
+        .arg(dir.path())
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("all clear").not())
+        .stderr(predicate::str::contains("cargo clippy could not compile"))
+        .stderr(predicate::str::contains("cannot find function `extra`"));
+}
+
 /// `include!` loads code using `codec` from `OUT_DIR`, like `include_proto!`.
 /// The `mac` derive emits `::rt::Thing`, like strum.
 /// `idle` is used nowhere.
