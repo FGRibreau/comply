@@ -26,7 +26,7 @@ fn report(ctx: &CheckCtx, span: Span, name: &str, diagnostics: &mut Vec<Diagnost
     diagnostics.push(Diagnostic::at_offset(
         Arc::clone(&ctx.path_arc),
         ctx.source,
-        (span.start as usize, span.end as usize),
+        (span.start as usize, span.size() as usize),
         super::META.id,
         super::message(name),
         super::META.severity,
@@ -116,6 +116,19 @@ mod tests {
             (3, super::super::message("QUX")),
         ];
         assert_eq!(found, expected);
+    }
+
+    /// A finding spans its read, not the lines after it.
+    #[test]
+    fn a_finding_spans_its_read() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(".env.example"), "OTHER=\n").unwrap();
+        let src = "const bar = process.env.BAR;\nconst z = 1;\n";
+        let spans: Vec<_> = run_rule(&Check, src, dir.path().join("server.ts"))
+            .into_iter()
+            .map(|d| d.span.and_then(|(at, len)| src.get(at..at.saturating_add(len))))
+            .collect();
+        assert_eq!(spans, [Some("process.env.BAR")]);
     }
 
     #[test]
