@@ -129,6 +129,11 @@ mod tests {
     use tempfile::TempDir;
 
     fn run_in_project(dir: &std::path::Path, file_rel: &str, source: &str) -> Vec<Diagnostic> {
+        // A package.json marks `dir` as the project root.
+        let manifest = dir.join("package.json");
+        if !manifest.exists() {
+            fs::write(&manifest, "{\"name\": \"app\"}").unwrap();
+        }
         let file_path = dir.join(file_rel);
         fs::create_dir_all(file_path.parent().unwrap()).unwrap();
         fs::write(&file_path, source).unwrap();

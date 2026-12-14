@@ -20,6 +20,9 @@
 //!
 //!    `--all-features` compiles every feature-gated item, so a test target
 //!    that calls one still builds and gets linted.
+//!    A second run, without `--all-targets` nor `--all-features`, compiles
+//!    the library and binaries as `cargo build` does: building the tests
+//!    turns on the dev-dependencies' features in the binary as well.
 //!
 //!    The [`sqlx`] module picks where `sqlx::query!` reads query types.
 //!
@@ -118,22 +121,32 @@ pub fn lint_files(
                 } else {
                     vec!["--workspace".to_owned()]
                 };
-                let source = sqlx::Source::first(&root);
-                let run =
-                    |source| invoke_clippy(&root, &packages, &lint_args, &clippy_conf_dir, source);
-                let output = run(source)?;
-                let output = match sqlx::cache_miss(&root, source, &output.stdout)? {
-                    None => output,
+                let run = |source, targets| {
+                    invoke_clippy(
+                        &root,
+                        &packages,
+                        &lint_args,
+                        &clippy_conf_dir,
+                        source,
+                        targets,
+                    )
+                };
+                let first = sqlx::Source::first(&root);
+                let output = run(first, Targets::All)?;
+                let (source, output) = match sqlx::cache_miss(&root, first, &output.stdout)? {
+                    None => (first, output),
                     Some(miss) => {
-                        let online = run(sqlx::Source::Database)?;
+                        let online = run(sqlx::Source::Database, Targets::All)?;
                         ensure_analyzed(&root, &online).map_err(|refusal| miss.explain(refusal))?;
-                        online
+                        (sqlx::Source::Database, online)
                     }
                 };
                 ensure_analyzed(&root, &output)?;
+                let shipped = run(source, Targets::Shipped)?;
+                ensure_analyzed(&root, &shipped)?;
                 usage.record(&output.stdout, &output.stderr, &root);
                 diagnostics.extend(parse_clippy_jsonl(
-                    &output.stdout,
+                    &[output.stdout, shipped.stdout].concat(),
                     &root,
                     &file_filter,
                     &remap,
@@ -277,13 +290,15 @@ fn invoke_clippy(
     lint_args: &[String],
     clippy_conf_dir: &Path,
     source: sqlx::Source,
+    targets: Targets,
 ) -> Result<std::process::Output> {
     let manifest = workspace.join("Cargo.toml");
     let mut cmd = Command::new("cargo");
     cmd.arg("clippy").args(packages);
+    if targets == Targets::All {
+        cmd.args(["--all-targets", "--all-features"]);
+    }
     cmd.args([
-        "--all-targets",
-        "--all-features",
         "--message-format=json",
         "--quiet",
         // `cargo_reports` reads cargo's lint reports as plain text.
@@ -310,6 +325,18 @@ fn invoke_clippy(
     // fired and when the build failed, which tells the two apart only in the
     // JSON stream. `ensure_analyzed` reads that stream and owns the judgement.
     Ok(output)
+}
+
+/// Which build of the packages one clippy run compiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Targets {
+    /// Every target with every feature, so tests and gated items get linted.
+    /// Building the tests also turns on the dev-dependencies' features.
+    All,
+    /// The library and binaries with default features, as `cargo build`
+    /// compiles them. A binary that needs a feature only a dev-dependency or
+    /// `--all-features` turns on fails here, never under [`Targets::All`].
+    Shipped,
 }
 
 /// How many build errors the refusal quotes.
