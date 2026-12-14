@@ -122,7 +122,14 @@ pub fn lint_files(
                     vec!["--workspace".to_owned()]
                 };
                 let run = |source, targets| {
-                    invoke_clippy(&root, &packages, &lint_args, &clippy_conf_dir, source, targets)
+                    invoke_clippy(
+                        &root,
+                        &packages,
+                        &lint_args,
+                        &clippy_conf_dir,
+                        source,
+                        targets,
+                    )
                 };
                 let first = sqlx::Source::first(&root);
                 let output = run(first, Targets::All)?;

@@ -5096,6 +5096,23 @@ impl ProjectCtx {
         self.has_vitest_config(path)
     }
 
+    /// Where a config-file walk from `path` stops.
+    /// It is the project root, else the nearest `package.json` directory.
+    /// Canonical: a symlinked or relative root still stops the walk.
+    fn config_walk_bound(&self, path: &Path) -> Option<PathBuf> {
+        let bound = self.project_root.clone().or_else(|| {
+            let mut d = path.parent();
+            loop {
+                let dir = d?;
+                if dir.join("package.json").is_file() {
+                    break Some(dir.to_path_buf());
+                }
+                d = dir.parent();
+            }
+        })?;
+        Some(std::fs::canonicalize(&bound).unwrap_or(bound))
+    }
+
     /// True when a `vitest.config.*` (or `vite.config.*` declaring a `test`
     /// block) sits between `path`'s directory and the project root. Only the
     /// dedicated `vitest.config.*` name is treated as a signal — a plain
@@ -5113,18 +5130,7 @@ impl ProjectCtx {
             "vitest.workspace.js",
         ];
 
-        // Upper bound for the config-file walk: the explicit project root, else
-        // the first ancestor that owns a `package.json`. Never escapes upward.
-        let stop_at: Option<PathBuf> = self.project_root.clone().or_else(|| {
-            let mut d = path.parent();
-            loop {
-                let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
-                    break Some(dir.to_path_buf());
-                }
-                d = dir.parent();
-            }
-        });
+        let stop_at = self.config_walk_bound(path);
 
         let mut dir = path.parent();
         while let Some(d) = dir {
@@ -5134,7 +5140,7 @@ impl ProjectCtx {
             {
                 return true;
             }
-            if stop_at.as_deref() == Some(d) {
+            if ends_config_walk(stop_at.as_deref(), d) {
                 break;
             }
             dir = d.parent();
@@ -5166,18 +5172,7 @@ impl ProjectCtx {
             "vite.config.cjs",
         ];
 
-        // Upper bound for the config-file walk: the explicit project root, else
-        // the first ancestor that owns a `package.json`. Never escapes upward.
-        let stop_at: Option<PathBuf> = self.project_root.clone().or_else(|| {
-            let mut d = path.parent();
-            loop {
-                let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
-                    break Some(dir.to_path_buf());
-                }
-                d = dir.parent();
-            }
-        });
+        let stop_at = self.config_walk_bound(path);
 
         let mut dir = path.parent();
         while let Some(d) = dir {
@@ -5192,7 +5187,7 @@ impl ProjectCtx {
                     return true;
                 }
             }
-            if stop_at.as_deref() == Some(d) {
+            if ends_config_walk(stop_at.as_deref(), d) {
                 break;
             }
             dir = d.parent();
@@ -5309,18 +5304,7 @@ impl ProjectCtx {
             return true;
         }
 
-        // Upper bound for the config-file walk: the explicit project root, else
-        // the first ancestor that owns a `package.json`. Never escapes upward.
-        let stop_at: Option<PathBuf> = self.project_root.clone().or_else(|| {
-            let mut d = path.parent();
-            loop {
-                let Some(dir) = d else { break None };
-                if dir.join("package.json").is_file() {
-                    break Some(dir.to_path_buf());
-                }
-                d = dir.parent();
-            }
-        });
+        let stop_at = self.config_walk_bound(path);
 
         let mut dir = path.parent();
         while let Some(d) = dir {
@@ -5335,7 +5319,7 @@ impl ProjectCtx {
                     return true;
                 }
             }
-            if stop_at.as_deref() == Some(d) {
+            if ends_config_walk(stop_at.as_deref(), d) {
                 break;
             }
             dir = d.parent();
@@ -7198,6 +7182,11 @@ fn nearest_parsed_at<T>(
             .or_insert_with(|| Arc::clone(&arc));
     }
     Some(arc)
+}
+
+/// Whether a walk bounded by canonical `bound` stops after `dir`.
+fn ends_config_walk(bound: Option<&Path>, dir: &Path) -> bool {
+    bound.is_some_and(|bound| std::fs::canonicalize(dir).is_ok_and(|dir| dir == bound))
 }
 
 fn detect_project_root(files: &[&SourceFile]) -> Option<PathBuf> {
@@ -11873,5 +11862,56 @@ model Envelope {
         let ctx = ProjectCtx::empty();
         assert!(ctx.is_declared_entry_source(&dir.path().join("bin/run.ts")));
         assert!(!ctx.is_declared_entry_source(&dir.path().join("bin/helper.ts")));
+    }
+
+    /// The project `outer/proj/`, reached through `link` to `outer/`.
+    /// `outer/` holds `outer_config`, which is not the project's.
+    /// Returns the context and the file under both spellings.
+    fn project_behind_symlink(
+        dir: &TempDir,
+        outer_config: (&str, &str),
+    ) -> (ProjectCtx, [PathBuf; 2]) {
+        use crate::files::{Language, SourceFile};
+        let outer = dir.path().join("outer");
+        std::fs::create_dir_all(outer.join("proj/src")).unwrap();
+        std::fs::write(outer.join(outer_config.0), outer_config.1).unwrap();
+        std::fs::write(outer.join("proj/package.json"), "{\"name\": \"proj\"}").unwrap();
+        std::fs::write(outer.join("proj/src/comp.tsx"), "export const x = 1;").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&outer, &link).unwrap();
+        let source_file = SourceFile {
+            path: link.join("proj/src/comp.tsx"),
+            language: Language::Tsx,
+        };
+        let ctx = ProjectCtx::load(&[&source_file], &Config::default());
+        let canonical = std::fs::canonicalize(&source_file.path).unwrap();
+        (ctx, [source_file.path, canonical])
+    }
+
+    #[test]
+    fn react_compiler_config_above_a_symlinked_root_is_not_the_projects() {
+        // The root was spelled through the link.
+        // The walk used the real path, so it never met the root.
+        // It went on up to `outer/`.
+        let dir = TempDir::new().unwrap();
+        let (ctx, files) = project_behind_symlink(
+            &dir,
+            (
+                "babel.config.js",
+                "module.exports = { plugins: ['babel-plugin-react-compiler'] };",
+            ),
+        );
+        for file in files {
+            assert!(!ctx.uses_react_compiler(&file), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn vitest_config_above_a_symlinked_root_is_not_the_projects() {
+        let dir = TempDir::new().unwrap();
+        let (ctx, files) = project_behind_symlink(&dir, ("vitest.config.ts", "export default {};"));
+        for file in files {
+            assert!(!ctx.uses_vitest(&file), "{}", file.display());
+        }
     }
 }
